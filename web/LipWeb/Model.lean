@@ -1,5 +1,5 @@
 import Forms.Model
-import Lean
+import Lean.Data.Json
 
 namespace LipWeb
 

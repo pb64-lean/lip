@@ -1,5 +1,4 @@
 import LipWeb.Model
-import Std.Time.DateTime
 
 namespace LipWeb.Util
 

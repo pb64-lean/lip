@@ -1,5 +1,5 @@
 import Http.Client
-import Lean
+import Lean.Data.Json
 import LipWeb.Json
 import LipWeb.Model
 import LipWeb.Util

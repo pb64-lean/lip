@@ -1,7 +1,7 @@
 import LipWeb.Model
 import LipWeb.Util
 import LipWeb.Json
-import Lean
+import Lean.Data.Json
 
 namespace LipWeb.State
 
@@ -536,7 +536,14 @@ def applyEvent (model : Model) (ev : Json) : Model :=
     else model
   | "scheduled_messages" =>
     let op := JsonCodec.getStr ev "op"
-    if op == "add" || op == "update" then
+    if op == "add" then
+      let batch := (JsonCodec.getArr ev "scheduled_messages").filterMap JsonCodec.decodeScheduled
+      let single := (ev.getObjVal? "scheduled_message" |>.toOption.bind JsonCodec.decodeScheduled).toList.toArray
+      let items := if batch.isEmpty then single else batch
+      let scheduledMessages := items.foldl (init := model.scheduledMessages) fun acc sm =>
+        (acc.filter (·.id != sm.id)).push sm
+      { model with scheduledMessages }
+    else if op == "update" then
       match ev.getObjVal? "scheduled_message" |>.toOption.bind JsonCodec.decodeScheduled with
       | some sm =>
         { model with scheduledMessages := (model.scheduledMessages.filter (·.id != sm.id)).push sm }

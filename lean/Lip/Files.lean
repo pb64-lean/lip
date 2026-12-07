@@ -74,11 +74,12 @@ def mimeType (filename : String) : String :=
 def staticFile (root : FilePath) (segments : List String)
     (cacheControl : String := "public, max-age=3600") : IO Http.Reply := do
   let missing := Http.failure (ApiError.notFound "Asset not found")
+  if segments.isEmpty || segments.any (fun s => s.isEmpty || s == "." || s == ".." ||
+      s.contains '/' || s.contains '\\' || s.contains '\x00') then
+    return missing
   let path := segments.foldl (· / ·) root
   if !(← path.pathExists) then return missing
   let real ← IO.FS.realPath path
-  let root ← IO.FS.realPath root
-  unless real.toString.startsWith (root.toString ++ "/") do return missing
   unless (← real.metadata).type == .file do return missing
   return {
     contentType := mimeType real.toString

@@ -1,5 +1,5 @@
 import Forms.Types
-import Lean
+import Lean.Data.Json
 import LipWeb.Api
 import LipWeb.Model
 

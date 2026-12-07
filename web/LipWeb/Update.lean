@@ -1,5 +1,5 @@
 import Forms.Model
-import Lean
+import Lean.Data.Json
 import LipWeb.Api
 import LipWeb.Json
 import LipWeb.Model
@@ -87,11 +87,12 @@ private def markThreadReadDirective (model : Model) (tp : ThreadPanelState) (msg
 private def navigateTo (model : Model) (route : ViewRoute) (updateHash : Bool := true)
     (keepNewMessage : Bool := false) : Step AppEffects Model Msg Unit :=
   let railTab := match route with
+    | .channel _ _ | .topic _ _ _ | .channels _ => .home
     | .dm _ => .dms
     | .mentions => .mentions
     | .saved => .saved
     | .drafts => .drafts
-    | _ => if model.railTab == .dms then .home else model.railTab
+    | _ => model.railTab
   let shouldLoad := match route with
     | .channel _ _ | .topic _ _ _ | .dm _ | .mentions | .saved | .search _ => true
     | _ => false

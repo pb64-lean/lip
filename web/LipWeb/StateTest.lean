@@ -147,6 +147,24 @@ def testEventReduction : IO Unit := do
   assertEq "message deleted" m5.messages.size 0
   assertEq "feed empty" m5.feedMessageIds #[]
 
+  -- Scheduled message add array event
+  let schedEv := Json.mkObj [
+    ("id", toJson (5 : Int)),
+    ("type", toJson "scheduled_messages"),
+    ("op", toJson "add"),
+    ("scheduled_messages", Json.arr #[Json.mkObj [
+      ("scheduled_message_id", toJson (7 : Nat)),
+      ("type", toJson "stream"),
+      ("to", toJson (1 : Nat)),
+      ("topic", toJson ""),
+      ("content", toJson "Later note"),
+      ("scheduled_delivery_timestamp", toJson (1800000000 : Nat))
+    ]])
+  ]
+  let m6 := State.applyEvent m5 schedEv
+  assertEq "scheduled added" m6.scheduledMessages.size 1
+  assertEq "scheduled content" (m6.scheduledMessages[0]!.content) "Later note"
+
 def main : IO Unit := do
   testHashRouting
   testThreadTopicGeneration

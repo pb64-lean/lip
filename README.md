@@ -6,16 +6,15 @@ Channel timelines use Zulip topics. Starting a Slack-style thread moves the sele
 
 ## Build and test
 
-Install Bazel 8.5 or newer, elan with Lean 4.31.0, and a C toolchain. Password operations use OpenSSL 3.2 or newer. Bazel is the primary build and test entry point.
+Install Bazel 8.5 or newer with Nix (for the pinned Lean 4.34.0, `lean-wasm` Emscripten 6.0.9, and Playwright 1.63.0 browser toolchains) and a C toolchain. Password operations use OpenSSL 3.2 or newer. Bazel is the primary build and test entry point.
 
 ```sh
-elan toolchain install leanprover/lean4:v4.31.0
 bazel build //...
 bazel test //...
 bazel run //:lean_lsp
 ```
 
-The executable is `bazel-bin/cmd/lip/lip`. Use `elan run leanprover/lean4:v4.31.0 lake build` for a Lake build and editor support.
+The server executable is `bazel-bin/cmd/lip/lip`, and the self-contained Lean WebAssembly frontend (`lean-wasm` / `lean-web`) is built to `bazel-bin/web/site`. `bazel test //...` runs the three server suites (`//lean/Test:*`), the frontend unit suite (`//web:state_test`), and the two-user Playwright Chromium end-to-end suite (`//web:browser_test`).
 
 ## Run
 
@@ -42,9 +41,18 @@ curl --user alice@example.test \
 
 The server owns a single data file. Pass `--data FILE` and `--uploads DIR` to choose paths for chat state and attachment bytes. Back up both paths together while the server is stopped. State changes use an atomic snapshot replacement, and one process at a time may open the data file. Each process keeps its event queues and presence in memory. Clients register a new queue after a restart.
 
-## NYC Lean Chat frontend
+## NYC Lean Chat frontend (`lean-wasm`)
 
-Prepare the web root using Python 3 with Jinja2 and the [Zulip 13.3 release archive](https://download.zulip.com/server/zulip-server-13.3.tar.gz). The preparation tool downloads and verifies the published NYC Lean Chat asset overlay. Use the same command without `--nyc-lean` for the upstream frontend.
+Lip ships a native Lean WebAssembly port of the customized NYC Lean Chat frontend (`web/`), built with `lean-wasm` and `lean-web`. It implements the NYC Lean visual shell (framed navy/cream/orange theme, light/dark/auto color schemes, `Bricolage Grotesque` & `Lato` typography, far-left navigation rail, and `<768px` mobile pill bar) and Slack-mode workflows (collapsed channel timelines with thread summaries, "Reply in thread" topic creation, right-hand thread panel with "Also send to #channel", DM rail view with previews, "New message" `To:` recipient bar, reactions, inline editing, file uploads, search, drafts, scheduled messages, and real-time event long-polling).
+
+```sh
+bazel build //cmd/lip:lip //web:site
+bazel-bin/cmd/lip/lip serve --web-root bazel-bin/web/site --port 8080
+```
+
+### Legacy Zulip 13.3 JS bundle (optional)
+
+You can also serve the prepared Zulip 13.3 JS bundle using Python 3 with Jinja2 and the [Zulip 13.3 release archive](https://download.zulip.com/server/zulip-server-13.3.tar.gz). The preparation tool downloads and verifies the published NYC Lean Chat asset overlay. Use the same command without `--nyc-lean` for the upstream frontend.
 
 ```sh
 curl -fLO https://download.zulip.com/server/zulip-server-13.3.tar.gz

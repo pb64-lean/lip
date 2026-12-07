@@ -77,6 +77,12 @@ private def iconClock : Html Msg :=
   svgIcon "0 0 24 24" ["M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z", "M12 6v6l4 2"] 15
 private def iconBack : Html Msg :=
   svgIcon "0 0 24 24" ["M15 18l-6-6 6-6"] 20
+private def iconLink : Html Msg :=
+  svgIcon "0 0 24 24" ["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"] 15
+private def iconSmile : Html Msg :=
+  svgIcon "0 0 24 24" ["M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z", "M8 14s1.5 2 4 2 4-2 4-2", "M9 9h.01", "M15 9h.01"] 15
+private def iconLock : Html Msg :=
+  svgIcon "0 0 24 24" ["M19 11H5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2z", "M7 11V7a5 5 0 0 1 10 0v4"] 13
 
 private def avatarEl (userId : Nat) (fullName : String) (sizeCls : String := "") : Html Msg :=
   let bg := Util.avatarColor userId
@@ -242,7 +248,7 @@ private def viewHomeSidebarList (model : Model) : Html Msg :=
         (if unread > 0 then " is-unread" else "") ++
         (if ch.isMuted then " is-muted" else "")
       (toString ch.id, btn classes (.navigate (.channel ch.id none)) [
-        span "nyc-sidebar-hash" (if ch.isPrivate then "🔒" else "#"),
+        if ch.isPrivate then el "span" [cls "nyc-sidebar-hash"] [] [iconLock] else span "nyc-sidebar-hash" "#",
         span "nyc-sidebar-row-name" ch.name,
         if unread > 0 then span "nyc-unread-pill" (toString unread) else .fragment []
       ] [attr "data-channel-id" (toString ch.id)])),
@@ -385,7 +391,7 @@ private def viewMessageRow (model : Model) (msg : Message) (showSender : Bool) (
       .fragment (Util.quickReactions.toList.map fun (ename, ecode, glyph) =>
         btn "nyc-action-btn" (.toggleReaction msg.id ename ecode "unicode_emoji") [.text glyph]
           [attr "title" s!"React with :{ename}:", attr "aria-label" s!"React {ename}"] true),
-      btn "nyc-action-btn" (.openEmojiPicker msg.id inThread) [.text "☺+"]
+      btn "nyc-action-btn" (.openEmojiPicker msg.id inThread) [iconSmile]
         [attr "title" "Add reaction", attr "aria-label" "Add reaction"] true
     ] ++ (if !inThread && msg.msgType == "stream" then [
       btn "nyc-action-btn" (.replyInThread msg.id) [iconThread]
@@ -461,7 +467,7 @@ private def viewComposer (model : Model) (target : String) (placeholder : String
         btn "nyc-fmt-btn" (onFormat "bold") [.text "B"] [attr "title" "Bold"],
         btn "nyc-fmt-btn" (onFormat "italic") [.text "I"] [attr "title" "Italic", attr "style" "font-style:italic"],
         btn "nyc-fmt-btn" (onFormat "strike") [.text "S"] [attr "title" "Strikethrough", attr "style" "text-decoration:line-through"],
-        btn "nyc-fmt-btn" (onFormat "link") [.text "🔗"] [attr "title" "Link"],
+        btn "nyc-fmt-btn" (onFormat "link") [iconLink] [attr "title" "Link"],
         btn "nyc-fmt-btn" (onFormat "ol") [.text "1."] [attr "title" "Numbered list"],
         btn "nyc-fmt-btn" (onFormat "ul") [.text "•"] [attr "title" "Bulleted list"],
         btn "nyc-fmt-btn" (onFormat "quote") [.text "❝"] [attr "title" "Quote"],
@@ -492,7 +498,7 @@ private def viewComposer (model : Model) (target : String) (placeholder : String
       div "nyc-compose-bottom-bar" ([
         btn "nyc-attach-btn" (.triggerUpload target) [.text "+"]
           [attr "title" (if model.uploading then "Uploading…" else "Upload file"), attr "aria-label" "Upload file"],
-        btn "nyc-fmt-btn" (.toggleEmojiInsert target) [.text "☺"] [attr "title" "Insert emoji"] true,
+        btn "nyc-fmt-btn" (.toggleEmojiInsert target) [iconSmile] [attr "title" "Insert emoji"] true,
         btn "nyc-fmt-btn" (.toggleMentionPicker target) [.text "@"] [attr "title" "Mention user"] true
       ] ++ (if isMain then [
         btn "nyc-fmt-btn" .toggleComposerPreview [.text (if model.composerPreview.isSome then "Hide preview" else "Preview")] [attr "title" "Toggle Markdown preview"],
@@ -582,10 +588,11 @@ private def viewConversationFeed (model : Model) : Html Msg :=
     let mut prevDay : Option Nat := none
     let mut prevSender : Option Nat := none
     let mut prevTs : Nat := 0
+    let mut prevHadSummary : Bool := false
     for msg in visible do
       let dKey := Util.dayKey msg.timestamp
       let needDay := prevDay != some dKey
-      let needSender := needDay || showContext || prevSender != some msg.senderId ||
+      let needSender := needDay || showContext || prevHadSummary || prevSender != some msg.senderId ||
         (msg.timestamp >= prevTs && msg.timestamp - prevTs > 600)
       let summary? := match model.route with
         | .channel sid _ => State.threadSummaryFor model sid msg
@@ -619,6 +626,7 @@ private def viewConversationFeed (model : Model) : Html Msg :=
       prevDay := some dKey
       prevSender := some msg.senderId
       prevTs := msg.timestamp
+      prevHadSummary := summary?.isSome
     return acc.reverse
   div "nyc-feed" [
     if !model.feedFoundOldest && !model.feedMessageIds.isEmpty then

@@ -1545,6 +1545,7 @@ a:hover { text-decoration: underline; }
 
   .nyc-compose-format-bar,
   .nyc-schedule-btn { display: none; }
+  .nyc-main { padding-bottom: 80px; }
 
   .slack-thread-panel {
     position: fixed;

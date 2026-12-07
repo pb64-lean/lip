@@ -1,6 +1,6 @@
 import LipWeb.Model
 import LipWeb.Util
-import Lean
+import Lean.Data.Json
 
 namespace LipWeb.JsonCodec
 
