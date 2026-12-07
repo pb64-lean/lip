@@ -1,0 +1,37 @@
+load("@rules_lean//lean:defs.bzl", "lean_test")
+
+lean_test(
+    name = "channels_test",
+    size = "small",
+    srcs = ["Channels.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        "//lean/Lip:api",
+        "//lean/Lip:channels",
+        "//lean/Lip:store",
+    ],
+)
+
+lean_test(
+    name = "messages_test",
+    size = "small",
+    srcs = ["Messages.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        "//lean/Lip:api",
+        "//lean/Lip:messages",
+        "//lean/Lip:store",
+    ],
+)
+
+lean_test(
+    name = "scheduled_test",
+    size = "small",
+    srcs = ["Scheduled.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        "//lean/Lip:api",
+        "//lean/Lip:scheduled",
+        "//lean/Lip:store",
+    ],
+)

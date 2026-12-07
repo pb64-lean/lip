@@ -1,0 +1,122 @@
+import Lip.App
+
+namespace Lip.Server
+open Lean Std.Async System
+
+structure Options where
+  command : String := "serve"
+  host : String := "127.0.0.1"
+  port : Nat := 8080
+  data : FilePath := "lip-state.json"
+  uploads : FilePath := "lip-uploads"
+  origin : Option String := none
+  webRoot : Option FilePath := none
+  realmName : String := "Lip"
+  admin : Bool := false
+  help : Bool := false
+  positional : List String := []
+
+private def usage : String :=
+  "Usage: lip serve [--host IPV4] [--port PORT] [--data FILE]\n" ++
+  "                 [--realm NAME] [--origin URL] [--web-root DIR] [--uploads DIR]\n" ++
+  "       lip add-user [--data FILE] [--realm NAME] [--admin] EMAIL FULL_NAME\n" ++
+  "       lip api-key [--data FILE] EMAIL\n" ++
+  "Set LIP_PASSWORD for add-user. The first user is the organization owner.\n"
+
+def parseOptions (args : List String) : Except String Options :=
+  match args with
+  | head :: tail =>
+    if ["serve", "add-user", "api-key"].contains head then go tail { command := head }
+    else go args {}
+  | [] => .ok {}
+where
+  go : List String → Options → Except String Options
+    | [], opts => .ok opts
+    | "--help" :: rest, opts => go rest { opts with help := true }
+    | "--host" :: value :: rest, opts => go rest { opts with host := value }
+    | "--port" :: value :: rest, opts => do
+      let some port := value.toNat? | throw "Port must be an integer in 0..65535"
+      unless port <= 65535 do throw "Port must be an integer in 0..65535"
+      go rest { opts with port }
+    | "--data" :: value :: rest, opts => go rest { opts with data := FilePath.mk value }
+    | "--uploads" :: value :: rest, opts => go rest { opts with uploads := FilePath.mk value }
+    | "--origin" :: value :: rest, opts => go rest { opts with origin := some value }
+    | "--web-root" :: value :: rest, opts => go rest { opts with webRoot := some (FilePath.mk value) }
+    | "--realm" :: value :: rest, opts => go rest { opts with realmName := value }
+    | "--admin" :: rest, opts => go rest { opts with admin := true }
+    | value :: rest, opts =>
+      if value.startsWith "-" then .error s!"Unknown option or missing argument: {value}"
+      else go rest { opts with positional := opts.positional ++ [value] }
+
+private def validateOrigin (source : String) : Bool :=
+  let host := if source.startsWith "https://" then (source.drop 8).toString
+    else if source.startsWith "http://" then (source.drop 7).toString else ""
+  !host.isEmpty && host.toList.all (fun c => c.toNat < 128 && (c.isAlphanum || ".:-[]".contains c))
+
+private def webFiles (config : Options) : IO (Option FilePath × Option String) := do
+  let some dir := config.webRoot | return (none, none)
+  let staticDir := dir / "static"
+  unless (← staticDir.isDir) do throw (IO.userError "The web root must contain a static directory")
+  let template ← IO.FS.readFile (dir / "home.html")
+  match Web.home template Json.null config.realmName "http://localhost" "" with
+  | .error error => throw (IO.userError error)
+  | .ok _ => return (some staticDir, some template)
+
+private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
+    (staticDir : Option FilePath) (homeTemplate : Option String) : Async Unit := do
+  let app : App := {
+    store, staticDir, homeTemplate, origin := config.origin, uploads := config.uploads
+    presence := ← Std.Mutex.new (0, {})
+    passwordWorkers := ← Std.Semaphore.new 4
+  }
+  let server ← Std.Http.Server.serve (.v4 { addr := host, port := config.port.toUInt16 }) app Http.config
+  try
+    if let some address := server.localAddr then
+      IO.println s!"Lip listening on http://{address}"
+      (← IO.getStdout).flush
+    repeat
+      try Scheduled.runDue store catch error => IO.eprintln s!"Scheduled delivery failed: {error}"
+      let sleep ← Selector.sleep (Std.Time.Millisecond.Offset.ofInt 1000)
+      let stopped ← Selectable.one #[⟨server.waitShutdownSelector, fun _ => pure true⟩,
+        ⟨sleep, fun _ => pure false⟩]
+      if stopped then break
+  catch error =>
+    server.shutdownAndWait
+    throw error
+
+private def run (config : Options) : IO UInt32 := do
+  if config.help then IO.print usage; return 0
+  if config.origin.any (!validateOrigin ·) then
+    throw (IO.userError "--origin must be an HTTP or HTTPS origin without a path")
+  let realmName := config.realmName.trimAscii.toString
+  if realmName.isEmpty || realmName.length > 100 then throw (IO.userError "Invalid organization name")
+  match config.command, config.positional with
+  | "serve", [] =>
+    let some host := Std.Net.IPv4Addr.ofString config.host | throw (IO.userError "Invalid IPv4 listener address")
+    let (staticDir, homeTemplate) ← webFiles config
+    let store ← Store.open (some config.data) { realmName }
+    (serve config store host staticDir homeTemplate).block
+    return 0
+  | "add-user", [email, fullName] =>
+    let some password ← IO.getEnv "LIP_PASSWORD" | throw (IO.userError "Set LIP_PASSWORD to create a user")
+    let store ← Store.open (some config.data) { realmName }
+    let state ← store.read
+    let role := if state.users.isEmpty then 100 else if config.admin then 200 else 400
+    match ← Auth.addUser store none email fullName password role with
+    | .error error => throw (IO.userError error.msg)
+    | .ok user => IO.println s!"Created user {user.id} ({user.email})"; return 0
+  | "api-key", [email] =>
+    unless ← config.data.pathExists do throw (IO.userError "Data file does not exist")
+    let store ← Store.open (some config.data) { realmName }
+    let some user := (← store.read).userByEmail? email | throw (IO.userError "No such user")
+    IO.println user.apiKey
+    return 0
+  | _, _ => IO.eprint usage; return 2
+
+def main (args : List String) : IO UInt32 := do
+  match parseOptions args with
+  | .error error => IO.eprintln error; return 2
+  | .ok options =>
+    try run options catch error => IO.eprintln error; return (1 : UInt32)
+
+end Lip.Server

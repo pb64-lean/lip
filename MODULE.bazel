@@ -1,0 +1,16 @@
+"""Pinned build rules and Lean toolchain for Lip."""
+
+module(name = "lip", version = "0.1.0", bazel_compatibility = [">=8.5.0"])
+
+bazel_dep(name = "rules_lean", version = "0.1.0")
+archive_override(
+    module_name = "rules_lean",
+    integrity = "sha256-uOKwWzQTFRRrLlL70Vl/LYGln6g+Kx7in5bGr01GkV8=",
+    strip_prefix = "rules_lean-945812c9b672f4eda9ac9ea87c2129d7a6842ce6",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/945812c9b672f4eda9ac9ea87c2129d7a6842ce6.tar.gz"],
+)
+
+lean = use_extension("@rules_lean//lean:extensions.bzl", "lean", dev_dependency = True)
+lean.local_toolchain(name = "lean4", expected_version = "4.31.0")
+use_repo(lean, "lean4_toolchain")
+register_toolchains("@lean4_toolchain//:all", dev_dependency = True)

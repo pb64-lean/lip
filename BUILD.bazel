@@ -1,0 +1,10 @@
+load("@rules_lean//lean:defs.bzl", "lean_lsp_server")
+
+exports_files(["lean-toolchain"])
+
+alias(name = "lip", actual = "//cmd/lip:lip")
+
+lean_lsp_server(
+    name = "lean_lsp",
+    deps = ["//lean:lip"],
+)

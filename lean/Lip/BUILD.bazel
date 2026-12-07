@@ -1,0 +1,112 @@
+load("@rules_lean//lean:defs.bzl", "lean_library")
+
+package(default_visibility = ["//lean/Test:__pkg__"])
+lean_library(
+    name = "model",
+    srcs = ["Model.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "store",
+    srcs = ["Store.lean"],
+    strip_module_prefix = "lean",
+    deps = [":model"],
+)
+
+lean_library(
+    name = "api",
+    srcs = ["Api.lean"],
+    strip_module_prefix = "lean",
+    deps = [":model"],
+)
+
+lean_library(
+    name = "auth",
+    srcs = ["Auth.lean"],
+    strip_module_prefix = "lean",
+    deps = [":api", ":store"],
+)
+
+lean_library(
+    name = "markdown",
+    srcs = ["Markdown.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "channels",
+    srcs = ["Channels.lean"],
+    strip_module_prefix = "lean",
+    deps = [":api", ":markdown", ":store"],
+)
+
+lean_library(
+    name = "messages",
+    srcs = ["Messages.lean"],
+    strip_module_prefix = "lean",
+    deps = [":api", ":markdown", ":preferences", ":store"],
+)
+
+lean_library(
+    name = "preferences",
+    srcs = ["Preferences.lean"],
+    strip_module_prefix = "lean",
+    deps = [":api", ":store"],
+)
+
+lean_library(
+    name = "scheduled",
+    srcs = ["Scheduled.lean"],
+    strip_module_prefix = "lean",
+    deps = [":auth", ":messages"],
+)
+
+lean_library(
+    name = "http",
+    srcs = ["Http.lean"],
+    strip_module_prefix = "lean",
+    deps = [":api"],
+)
+
+lean_library(
+    name = "files",
+    srcs = ["Files.lean"],
+    strip_module_prefix = "lean",
+    deps = [":http", ":store"],
+)
+
+lean_library(
+    name = "users",
+    srcs = ["Users.lean"],
+    strip_module_prefix = "lean",
+    deps = [":auth"],
+)
+
+lean_library(
+    name = "web",
+    srcs = ["Web.lean", "WebDefaults.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "realm",
+    srcs = ["Realm.lean"],
+    strip_module_prefix = "lean",
+    deps = [":auth", ":channels", ":messages", ":preferences", ":scheduled", ":users", ":web"],
+)
+
+lean_library(
+    name = "app",
+    srcs = ["App.lean"],
+    strip_module_prefix = "lean",
+    deps = [":files", ":realm", ":web"],
+)
+
+lean_library(
+    name = "server",
+    srcs = ["Server.lean"],
+    strip_module_prefix = "lean",
+    visibility = ["//lean:__pkg__", "//cmd/lip:__pkg__"],
+    deps = [":app"],
+)

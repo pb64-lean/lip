@@ -1,0 +1,7 @@
+/.lake/
+/.bazelrc.local
+/bazel-*
+/lip-state.json
+/lip-state.json.*
+/lip-uploads/
+/lip-web/

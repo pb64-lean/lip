@@ -148,7 +148,7 @@ def realm : List (String × Json) := [
       ("id", num 1)
     ])
   ]),
-  ("realm_avatar_changes_disabled", off),
+  ("realm_avatar_changes_disabled", on),
   ("realm_bot_domain", str ""),
   ("realm_can_access_all_users_group", num 3),
   ("realm_can_add_custom_emoji_group", num 2),
@@ -185,7 +185,7 @@ def realm : List (String × Json) := [
   ("realm_disallow_disposable_email_addresses", on),
   ("realm_domains", emptyList),
   ("realm_email_auth_enabled", on),
-  ("realm_email_changes_disabled", off),
+  ("realm_email_changes_disabled", on),
   ("realm_emails_restricted_to_domains", off),
   ("realm_embedded_bots", emptyList),
   ("realm_empty_topic_display_name", str "general chat"),
@@ -238,7 +238,7 @@ def realm : List (String × Json) := [
   ("realm_welcome_message_custom_text", str ""),
   ("realm_workplace_users_group", num 2),
   ("realm_zulip_update_announcements_stream_id", num (-1)),
-  ("server_avatar_changes_disabled", off),
+  ("server_avatar_changes_disabled", on),
   ("server_can_summarize_topics", off),
   ("server_emoji_data_url", str "/static/generated/emoji/emoji_api.json"),
   ("server_google_meet_app_internal", off),

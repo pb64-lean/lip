@@ -1,0 +1,8 @@
+load("@rules_lean//lean:defs.bzl", "lean_binary")
+
+lean_binary(
+    name = "lip",
+    srcs = ["Main.lean"],
+    deps = ["//lean/Lip:server"],
+    visibility = ["//visibility:public"],
+)
