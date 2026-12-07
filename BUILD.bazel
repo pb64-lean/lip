@@ -1,10 +1,18 @@
+load("@lean_web_npm//:defs.bzl", "npm_link_all_packages")
 load("@rules_lean//lean:defs.bzl", "lean_lsp_server")
 
 exports_files(["lean-toolchain"])
 
+npm_link_all_packages(name = "node_modules")
+
 alias(name = "lip", actual = "//cmd/lip:lip")
+alias(name = "web", actual = "//web:dist")
 
 lean_lsp_server(
     name = "lean_lsp",
-    deps = ["//lean:lip"],
+    testonly = True,
+    deps = [
+        "//lean:lip",
+        "//web:Main",
+    ],
 )

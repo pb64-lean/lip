@@ -1,0 +1,83 @@
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
+load("@lean_web//bazel/lean_web:defs.bzl", "lean_document", "wasm_application")
+load("@rules_lean//lean:defs.bzl", "lean_library")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "static_assets",
+    srcs = glob(["static/**"]),
+)
+
+lean_library(
+    name = "Page",
+    srcs = ["Page.lean"],
+    strip_module_prefix = "web",
+    deps = ["@lean_web//lean/Web/Render"],
+)
+
+lean_document(
+    name = "page",
+    declaration = "LipWeb.document",
+    imports = ["Page"],
+    deps = [":Page"],
+)
+
+lean_library(
+    name = "Main",
+    srcs = ["Main.lean"],
+    strip_module_prefix = "web",
+    deps = [
+        "@lean_web//lean/Web/Browser/Application:Application",
+        "@lean_web//lean/Web/Http:Client",
+        "@lean_web//lean/Web/Syntax",
+        "@lean_web//lean/Web/Wasm",
+    ],
+)
+
+ts_project(
+    name = "nyc_host",
+    srcs = ["runtime/nyc_host.mts"],
+    declaration = True,
+    transpiler = "tsc",
+    tsconfig = {
+        "compilerOptions": {
+            "target": "ES2022",
+            "module": "NodeNext",
+            "moduleResolution": "NodeNext",
+            "strict": True,
+            "verbatimModuleSyntax": True,
+            "noEmitOnError": True,
+        },
+    },
+)
+
+wasm_application(
+    name = "dist",
+    bundle_id = "lip.nyc-lean-chat",
+    capabilities = [
+        "fetch",
+        "files",
+        "dom",
+        "timer",
+        "monotonic-clock",
+        "storage",
+        "extension:lip.hashchange",
+        "extension:lip.hash.get",
+        "extension:lip.hash.set",
+        "extension:lip.dom.scrollToBottom",
+        "extension:lip.dom.focus",
+        "extension:lip.dom.click",
+        "extension:lip.dom.hasFocus",
+        "extension:lip.dom.applyColorScheme",
+        "extension:lip.clipboard.writeText",
+        "extension:lip.nav.redirect",
+    ],
+    declaration = "LipWeb.settings",
+    deps = [":Main"],
+    host_modules = {":nyc_host": "nyc_host.mjs"},
+    imports = ["Main"],
+    source_maps = True,
+    styles = ["styles/nyc.css"],
+    template = ":page",
+)

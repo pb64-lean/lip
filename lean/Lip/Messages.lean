@@ -341,7 +341,7 @@ private def messageMuted (state : ChatState) (userId : Nat) (message : Message) 
       (jget sub.settings "is_muted").getD false)
 
 private def parseDate (raw : String) : Option Nat :=
-  let zoned := (Std.Time.ZonedDateTime.fromISO8601String raw).toOption.map (·.toTimestamp)
+  let zoned := (Std.Time.DateTime.fromISO8601String raw).toOption.map (·.toTimestamp)
   let plain := (Std.Time.PlainDateTime.fromDateTimeString (raw.replace "T" " ")).toOption
     |>.map (·.toTimestampWithZone Std.Time.TimeZone.UTC)
   let date := (Std.Time.PlainDate.fromSQLDateString raw).toOption.map (·.toTimestampWithZone Std.Time.TimeZone.UTC)

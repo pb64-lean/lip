@@ -1,16 +1,107 @@
-"""Pinned build rules and Lean toolchain for Lip."""
+"""Pinned build rules, Lean toolchain, and lean-wasm/lean-web frontend deps for Lip."""
 
 module(name = "lip", version = "0.1.0", bazel_compatibility = [">=8.5.0"])
 
+bazel_dep(name = "aspect_rules_js", version = "3.4.1", dev_dependency = True)
+bazel_dep(name = "aspect_rules_ts", version = "3.10.1", dev_dependency = True)
+
+bazel_dep(name = "lean-web", version = "0.1.0", repo_name = "lean_web")
+local_path_override(
+    module_name = "lean-web",
+    path = "../lean-web",
+)
+
+bazel_dep(name = "lean-wasm", version = "0.1.0")
+local_path_override(
+    module_name = "lean-wasm",
+    path = "../lean-wasm",
+)
+
+typescript = use_extension("@aspect_rules_ts//ts:extensions.bzl", "typescript", dev_dependency = True)
+typescript.deps(version_from = "@lean_web//:package.json")
+use_repo(typescript, "npm_typescript")
+
+npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm", dev_dependency = True)
+use_repo(npm, "lean_web_npm")
+
+# Bzlmod applies overrides only from the root module.
+bazel_dep(name = "http-lean", version = "0.1.0", repo_name = "http_lean")
+git_override(
+    module_name = "http-lean",
+    commit = "ef0930c6450e831770edae79796fcba2fd427822",
+    remote = "https://github.com/pb64-lean/http-lean.git",
+)
+
+bazel_dep(name = "lean-process", version = "0.1.0", repo_name = "lean_process")
+local_path_override(
+    module_name = "lean-process",
+    path = "../lean-process",
+)
+
+local_path_override(
+    module_name = "ws-lean",
+    path = "../ws-lean",
+)
+
+git_override(
+    module_name = "http2-lean",
+    commit = "4dfaa5686ccdc3e90251d7146496a9708d2752d1",
+    remote = "https://github.com/pb64-lean/http2-lean.git",
+)
+
+git_override(
+    module_name = "tls13-lean",
+    commit = "4fa14fe068d9ea17c85294a6a27c224b2de5cddb",
+    remote = "https://github.com/pb64-lean/tls13-lean.git",
+    patches = ["//third_party:tls13-lean.patch"],
+    patch_strip = 1,
+)
+
 bazel_dep(name = "rules_lean", version = "0.1.0")
-archive_override(
+local_path_override(
     module_name = "rules_lean",
-    integrity = "sha256-uOKwWzQTFRRrLlL70Vl/LYGln6g+Kx7in5bGr01GkV8=",
-    strip_prefix = "rules_lean-945812c9b672f4eda9ac9ea87c2129d7a6842ce6",
-    urls = ["https://github.com/pb64-lean/rules_lean/archive/945812c9b672f4eda9ac9ea87c2129d7a6842ce6.tar.gz"],
+    path = "../rules_lean",
 )
 
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean", dev_dependency = True)
-lean.local_toolchain(name = "lean4", expected_version = "4.31.0")
+lean.nix_toolchain(
+    name = "lean4",
+    attr = "lean4_upstream_std",
+    nix_file = "@rules_lean//:nixpkgs.nix",
+    nix_file_deps = [
+        "@rules_lean//:nixpkgs.json",
+        "@rules_lean//:patches/0001-http-duplex.patch",
+        "@rules_lean//:patches/0002-http-upgrade.patch",
+        "@rules_lean//:patches/0003-signal-selector.patch",
+    ],
+)
 use_repo(lean, "lean4_toolchain")
 register_toolchains("@lean4_toolchain//:all", dev_dependency = True)
+
+wasm_runtime = use_extension(
+    "@lean-wasm//bazel/lean_wasm:extensions.bzl",
+    "lean_wasm",
+    dev_dependency = True,
+)
+wasm_runtime.runtime(
+    name = "lip_wasm_runtime",
+    host_lean = "@lean4_toolchain//:bin/lean",
+    nix_file = "@lean-wasm//bazel/lean_wasm:runtime.nix",
+    nix_file_deps = [
+        "@lean-wasm//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0010-http-duplex.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0011-http-upgrade.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0012-signal-selector.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch",
+    ],
+)
+use_repo(wasm_runtime, "lip_wasm_runtime")
+register_toolchains("@lip_wasm_runtime//:toolchain", dev_dependency = True)

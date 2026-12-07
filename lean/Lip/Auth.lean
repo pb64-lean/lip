@@ -96,7 +96,7 @@ def person (user : User) : Json :=
   let fields := [
   ("user_id", toJson user.id), ("full_name", toJson user.fullName),
   ("email", toJson user.email), ("delivery_email", toJson user.email),
-  ("date_joined", toJson (Std.Time.DateTime.ofTimestamp
+  ("date_joined", toJson (Std.Time.DateTime.ofTimestampWithZone
     (Std.Time.Timestamp.ofSecondsSinceUnixEpoch (Std.Time.Second.Offset.ofInt user.joinedAt))
     Std.Time.TimeZone.UTC).toISO8601String),
   ("avatar_url", toJson (user.avatarUrl.getD "/static/images/default-avatar.png")), ("avatar_version", toJson (1 : Nat)),

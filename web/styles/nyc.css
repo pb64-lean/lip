@@ -1,0 +1,9 @@
+:root {
+  color-scheme: light dark;
+  --nyc-font-display: "Bricolage Grotesque", "Lato", sans-serif;
+  --nyc-font-text: "Lato", system-ui, -apple-system, sans-serif;
+}
+body {
+  margin: 0;
+  font-family: var(--nyc-font-text);
+}

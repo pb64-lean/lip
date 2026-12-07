@@ -1,0 +1,202 @@
+diff --git a/Tls/Handshake.lean b/Tls/Handshake.lean
+--- a/Tls/Handshake.lean
++++ b/Tls/Handshake.lean
+@@ -2019,8 +2019,7 @@
+     ∃ body, frame finishedType body = .ok msg := by
+   unfold encodeFinished at h
+   obtain ⟨hc, h⟩ | ⟨hc, h⟩ := ite_ok_cases h
+-  · obtain ⟨_, _, h⟩ := bind_ok_ex h
+-    exact ⟨_, h⟩
++  · exact ⟨_, h⟩
+   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+     cases hu
+ 
+@@ -2038,7 +2037,6 @@
+   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+     cases hu
+   · obtain ⟨_, _, h⟩ := bind_ok_ex h
+-    obtain ⟨_, _, h⟩ := bind_ok_ex h
+     exact ⟨_, h⟩
+ 
+ private theorem encodeEncryptedExtensions_frame {alpnSelected : Option String}
+@@ -2050,11 +2048,9 @@
+     rw [halpn] at h
+     obtain ⟨_, _, h⟩ := bind_ok_ex h
+     obtain ⟨_, _, h⟩ := bind_ok_ex h
+-    obtain ⟨_, _, h⟩ := bind_ok_ex h
+     exact ⟨_, h⟩
+   | none =>
+     rw [halpn] at h
+-    obtain ⟨_, _, h⟩ := bind_ok_ex h
+     obtain ⟨_, _, h⟩ := bind_ok_ex h
+     exact ⟨_, h⟩
+ 
+@@ -2077,15 +2073,12 @@
+     ∃ body, frame clientHelloType body = .ok msg := by
+   unfold encodeClientHello at h
+   obtain ⟨hc1, h⟩ | ⟨hc1, h⟩ := ite_ok_cases h
+-  · obtain ⟨_, _, h⟩ := bind_ok_ex h
+-    obtain ⟨hc2, h⟩ | ⟨hc2, h⟩ := ite_ok_cases h
++  · obtain ⟨hc2, h⟩ | ⟨hc2, h⟩ := ite_ok_cases h
+     · obtain ⟨_, _, h⟩ := bind_ok_ex h
+-      obtain ⟨_, _, h⟩ := bind_ok_ex h
+       obtain ⟨hc3, h⟩ | ⟨hc3, h⟩ := ite_ok_cases h
+       · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+         cases hu
+       · obtain ⟨_, _, h⟩ := bind_ok_ex h
+-        obtain ⟨_, _, h⟩ := bind_ok_ex h
+         obtain ⟨_, _, h⟩ := bind_ok_ex h
+         obtain ⟨_, _, h⟩ := bind_ok_ex h
+         obtain ⟨_, _, h⟩ := bind_ok_ex h
+@@ -2117,7 +2110,6 @@
+       obtain ⟨_, _, h⟩ := bind_ok_ex h
+       obtain ⟨_, _, h⟩ := bind_ok_ex h
+       obtain ⟨_, _, h⟩ := bind_ok_ex h
+-      obtain ⟨_, _, h⟩ := bind_ok_ex h
+       exact ⟨_, h⟩
+   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+     cases hu
+@@ -2132,7 +2124,6 @@
+   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+     cases hu
+   · obtain ⟨_, _, h⟩ := bind_ok_ex h
+-    obtain ⟨_, _, h⟩ := bind_ok_ex h
+     obtain ⟨_, _, h⟩ := bind_ok_ex h
+     obtain ⟨_, _, h⟩ := bind_ok_ex h
+     obtain ⟨_, _, h⟩ := bind_ok_ex h
+@@ -2282,8 +2273,7 @@
+                               encoded := msg.encoded } := by
+   unfold encodeFinished at h
+   obtain ⟨hsz, h⟩ | ⟨hsz, h⟩ := ite_ok_cases h
+-  · obtain ⟨_, _, h⟩ := bind_ok_ex h
+-    obtain ⟨hlt, hmsg⟩ := frame_spec h
++  · obtain ⟨hlt, hmsg⟩ := frame_spec h
+     have hty : msg.msgType = finishedType := by rw [hmsg]
+     have hbd : msg.body = verifyData := by rw [hmsg]
+     unfold parseFinished
+@@ -2388,7 +2378,6 @@
+   obtain ⟨hemp, h⟩ | ⟨hemp, h⟩ := ite_ok_cases h
+   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+     cases hu
+-  obtain ⟨_, _, h⟩ := bind_ok_ex h
+   obtain ⟨V, hV, h⟩ := bind_ok_ex h
+   obtain ⟨hszlt, hVeq⟩ := encodeVector16_ok hV
+   obtain ⟨hlt, hmsg⟩ := frame_spec h
+@@ -3186,7 +3175,6 @@
+     parseEncryptedExtensions msg =
+       .ok { extensions := #[], encoded := msg.encoded } := by
+   unfold encodeEncryptedExtensions at h
+-  obtain ⟨u, hu, h⟩ := bind_ok_ex h
+   obtain ⟨V, hV, h⟩ := bind_ok_ex h
+   obtain ⟨hszlt, hVeq⟩ := encodeVector16_ok hV
+   obtain ⟨hlt, hmsg⟩ := frame_spec h
+@@ -3202,7 +3190,6 @@
+             encoded := msg.encoded } := by
+   unfold encodeEncryptedExtensions at h
+   obtain ⟨A, hA, h⟩ := bind_ok_ex h
+-  obtain ⟨u, hu, h⟩ := bind_ok_ex h
+   obtain ⟨V, hV, h⟩ := bind_ok_ex h
+   obtain ⟨hszlt, hVeq⟩ := encodeVector16_ok hV
+   obtain ⟨hlt, hmsg⟩ := frame_spec h
+@@ -3211,7 +3198,6 @@
+   · obtain ⟨_, hu', _⟩ := bind_ok_ex hA
+     cases hu'
+   obtain ⟨V8, _, hA⟩ := bind_ok_ex hA
+-  obtain ⟨V16, _, hA⟩ := bind_ok_ex hA
+   obtain ⟨D, _, hA⟩ := bind_ok_ex hA
+   obtain ⟨hDsz, hAeq⟩ := encodeExtension_eq hA
+   refine ⟨D, ?_⟩
+@@ -3263,7 +3249,6 @@
+   obtain ⟨_, _, h⟩ := bind_ok_ex h
+   obtain ⟨_, _, h⟩ := bind_ok_ex h
+   obtain ⟨_, _, h⟩ := bind_ok_ex h
+-  obtain ⟨_, _, h⟩ := bind_ok_ex h
+   obtain ⟨hlt, hmsg⟩ := frame_spec h
+   refine ⟨by rw [hmsg], ?_⟩
+   simp only [hmsg]
+@@ -3283,7 +3268,6 @@
+   · obtain ⟨hc2, h⟩ | ⟨hc2, h⟩ := ite_ok_cases h
+     · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+       cases hu
+-    obtain ⟨_, _, h⟩ := bind_ok_ex h
+     obtain ⟨_, _, h⟩ := bind_ok_ex h
+     obtain ⟨_, _, h⟩ := bind_ok_ex h
+     obtain ⟨_, _, h⟩ := bind_ok_ex h
+@@ -5707,7 +5691,6 @@
+   obtain ⟨hc, h⟩ | ⟨hc, h⟩ := ite_ok_cases h
+   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+     cases hu
+-  obtain ⟨_, _, h⟩ := bind_ok_ex h
+   obtain ⟨SV, hSV, h⟩ := bind_ok_ex h
+   obtain ⟨KS, hKS, h⟩ := bind_ok_ex h
+   obtain ⟨SIDV, hSIDV, h⟩ := bind_ok_ex h
+@@ -5899,7 +5882,6 @@
+   obtain ⟨hc, h⟩ | ⟨hc, h⟩ := ite_ok_cases h
+   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+     cases hu
+-  obtain ⟨_, _, h⟩ := bind_ok_ex h
+   obtain ⟨SV, hSV, h⟩ := bind_ok_ex h
+   obtain ⟨KX, hKX, h⟩ := bind_ok_ex h
+   obtain ⟨hKXsz, rfl⟩ := encodeVector16_ok hKX
+diff --git a/TLS13/X509/Certificate.lean b/TLS13/X509/Certificate.lean
+--- a/TLS13/X509/Certificate.lean
++++ b/TLS13/X509/Certificate.lean
+@@ -810,7 +810,6 @@
+   obtain ⟨hc, h⟩ | ⟨hc, h⟩ := ite_ok_cases h
+   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+     cases hu
+-  obtain ⟨_, _, h⟩ := bind_ok_ex h
+   obtain ⟨p3, _, h⟩ := bind_ok_ex h
+   obtain ⟨signatureValue, afterSignature⟩ := p3
+   obtain ⟨signatureAlgorithm, _, h⟩ := bind_ok_ex h
+@@ -820,7 +819,6 @@
+   obtain ⟨hc2, h⟩ | ⟨hc2, h⟩ := ite_ok_cases h
+   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+     cases hu
+-  obtain ⟨_, _, h⟩ := bind_ok_ex h
+   obtain ⟨p5, _, h⟩ := bind_ok_ex h
+   obtain ⟨validityValue, afterValidity⟩ := p5
+   obtain ⟨validity, _, h⟩ := bind_ok_ex h
+@@ -831,23 +829,20 @@
+   obtain ⟨spkiValue, afterSPKI⟩ := p7
+   obtain ⟨subjectPublicKeyInfo, _, h⟩ := bind_ok_ex h
+   obtain ⟨r, _, h⟩ := bind_ok_ex h
+-  obtain ⟨extensions, issuerUniqueID, lastOptionalTag, reader,
+-    subjectUniqueID⟩ := r
++  obtain ⟨reader, issuerUniqueID, subjectUniqueID, extensions, lastOptionalTag⟩ := r
+   obtain ⟨hc3, h⟩ | ⟨hc3, h⟩ := ite_ok_cases h
+   · cases hsan : extensions.subjectAltName with
+     | some san =>
+       rw [hsan] at h
+       obtain ⟨hc4, h⟩ | ⟨hc4, h⟩ := ite_ok_cases h
+-      · obtain ⟨_, _, h⟩ := bind_ok_ex h
+-        rw [← pure_eq_ok h]
++      · rw [← pure_eq_ok h]
+       · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+         cases hu
+     | none =>
+       rw [hsan] at h
+       obtain ⟨_, hu, _⟩ := bind_ok_ex h
+       cases hu
+-  · obtain ⟨_, _, h⟩ := bind_ok_ex h
+-    rw [← pure_eq_ok h]
++  · rw [← pure_eq_ok h]
+ 
+ /-- Dissect a successful `Certificate.decode` down to the cursor step that
+ framed the TBSCertificate. -/
+@@ -872,14 +867,12 @@
+   obtain ⟨_, _, h⟩ := bind_ok_ex h
+   obtain ⟨hcalg, h⟩ | ⟨hcalg, h⟩ := ite_ok_cases h
+   · obtain ⟨_, _, h⟩ := bind_ok_ex h
+-    obtain ⟨_, _, h⟩ := bind_ok_ex h
+     obtain ⟨signatureBits, _, h⟩ := bind_ok_ex h
+     obtain ⟨signature, _, h⟩ := bind_ok_ex h
+     obtain ⟨hemp, h⟩ | ⟨hemp, h⟩ := ite_ok_cases h
+     · obtain ⟨_, hu, _⟩ := bind_ok_ex h
+       cases hu
+-    · obtain ⟨_, _, h⟩ := bind_ok_ex h
+-      have hrec := pure_eq_ok h
++    · have hrec := pure_eq_ok h
+       refine ⟨certificateValue, tbsValue, reader1, hdec, hread, ?_, ?_⟩
+       · rw [← hrec]
+       · rw [← hrec]
