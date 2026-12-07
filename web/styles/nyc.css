@@ -1,9 +1,1606 @@
+/* NYC Lean Chat — Authentic Slack-mode Zulip theme for Lean WASM */
+
 :root {
   color-scheme: light dark;
+  --nyc-ink: hsl(203deg 80% 25%);
+  --nyc-accent: hsl(15deg 76% 53%);
+  --nyc-accent-strong: hsl(15deg 76% 46%);
+  --nyc-accent-strong-hover: hsl(15deg 76% 40%);
+  --nyc-accent-amber: hsl(38deg 93% 54%);
   --nyc-font-display: "Bricolage Grotesque", "Lato", sans-serif;
   --nyc-font-text: "Lato", system-ui, -apple-system, sans-serif;
+  --nyc-color-frame: light-dark(hsl(203deg 82% 17%), hsl(205deg 60% 12%));
+  --nyc-color-on-frame: hsl(35deg 58% 93%);
+  --nyc-color-on-frame-muted: hsl(35deg 40% 93% / 74%);
+  --nyc-color-sidebar: light-dark(hsl(203deg 80% 25%), hsl(205deg 66% 7%));
+  --nyc-color-sidebar-rule: hsl(35deg 58% 93% / 16%);
+  --nyc-color-sidebar-hover: hsl(35deg 58% 93% / 12%);
+  --nyc-color-frame-tint: light-dark(hsl(203deg 50% 37%), hsl(203deg 48% 26%));
+  --nyc-color-active: var(--nyc-color-frame-tint);
+  --nyc-color-on-active: hsl(36deg 60% 97%);
+  --nyc-color-reading: light-dark(hsl(0deg 0% 100%), hsl(214deg 12% 12%));
+  --nyc-color-raised: light-dark(hsl(0deg 0% 100%), hsl(214deg 9% 15%));
+  --nyc-color-text: light-dark(hsl(300deg 2% 11%), hsl(210deg 3% 82%));
+  --nyc-color-text-muted: light-dark(hsl(0deg 0% 38%), hsl(210deg 3% 62%));
+  --nyc-color-rule: light-dark(hsl(0deg 0% 0% / 13%), hsl(0deg 0% 100% / 13%));
+  --nyc-color-hover: light-dark(hsl(0deg 0% 0% / 5%), hsl(0deg 0% 100% / 6%));
+  --nyc-color-field-border: light-dark(hsl(0deg 0% 0% / 20%), hsl(0deg 0% 100% / 20%));
+  --nyc-color-field-border-focus: light-dark(hsl(0deg 0% 0% / 38%), hsl(0deg 0% 100% / 38%));
+  --nyc-color-link: light-dark(var(--nyc-accent-strong), hsl(15deg 85% 66%));
+  --nyc-color-thread-label: light-dark(var(--nyc-accent-strong), hsl(15deg 85% 66%));
+  --nyc-color-code-bg: light-dark(hsl(210deg 20% 96%), hsl(214deg 14% 18%));
+  --nyc-color-mention-bg: light-dark(hsl(203deg 75% 45% / 12%), hsl(203deg 75% 60% / 20%));
+  --nyc-color-mention-fg: light-dark(hsl(203deg 80% 30%), hsl(203deg 80% 76%));
+  --nyc-panel-radius: 10px;
+  --nyc-frame-gap: 6px;
+  --nyc-topbar-height: 40px;
+  --nyc-header-height: 49px;
+  --nyc-rail-width: 68px;
+  --nyc-sidebar-width: 260px;
+  --nyc-thread-width: min(30em, 38vw);
 }
-body {
+
+:root.nyc-theme-light { color-scheme: light; }
+:root.nyc-theme-dark { color-scheme: dark; }
+:root.nyc-theme-auto { color-scheme: light dark; }
+
+* { box-sizing: border-box; }
+
+html, body, #app {
+  height: 100%;
   margin: 0;
+  padding: 0;
+  overflow: hidden;
   font-family: var(--nyc-font-text);
+  font-size: 15px;
+  line-height: 22px;
+  color: var(--nyc-color-text);
+  background: var(--nyc-color-frame);
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, textarea, select {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button { cursor: pointer; }
+a { color: var(--nyc-color-link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* Loading / Error splash */
+.nyc-splash {
+  display: grid;
+  place-items: center;
+  height: 100vh;
+  background: var(--nyc-color-frame);
+  color: var(--nyc-color-on-frame);
+  text-align: center;
+  padding: 24px;
+}
+.nyc-splash-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  max-width: 360px;
+}
+.nyc-splash-card img { width: 52px; height: 52px; border-radius: 12px; }
+.nyc-splash-title { font-family: var(--nyc-font-display); font-size: 22px; font-weight: 800; margin: 0; }
+.nyc-splash-err { color: hsl(15deg 90% 72%); font-size: 14px; }
+
+/* Root Framed Shell */
+.nyc-shell {
+  display: grid;
+  grid-template-rows: var(--nyc-topbar-height) minmax(0, 1fr);
+  grid-template-columns: var(--nyc-rail-width) minmax(0, 1fr);
+  height: 100vh;
+  width: 100vw;
+  background: var(--nyc-color-frame);
+  padding-right: var(--nyc-frame-gap);
+  padding-bottom: var(--nyc-frame-gap);
+}
+
+/* Top Frame Bar */
+.nyc-topbar {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px 0 calc(var(--nyc-rail-width) + 8px);
+  color: var(--nyc-color-on-frame);
+  gap: 12px;
+}
+
+.nyc-search-form {
+  flex: 1 1 auto;
+  display: flex;
+  justify-content: center;
+}
+
+.nyc-search-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(736px, 48vw);
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  background: var(--nyc-color-frame-tint);
+  color: var(--nyc-color-on-active);
+  border: 1px solid hsl(35deg 58% 93% / 14%);
+  transition: background 0.12s, border-color 0.12s;
+}
+.nyc-search-box:focus-within {
+  background: hsl(203deg 50% 42%);
+  border-color: hsl(35deg 58% 93% / 38%);
+}
+.nyc-search-icon { flex: 0 0 auto; opacity: 0.85; display: flex; }
+.nyc-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--nyc-color-on-active);
+  font-size: 13px;
+}
+.nyc-search-input::placeholder { color: hsl(36deg 60% 97% / 75%); }
+.nyc-search-clear {
+  border: 0;
+  background: transparent;
+  color: var(--nyc-color-on-active);
+  opacity: 0.75;
+  padding: 0 2px;
+  font-size: 15px;
+  line-height: 1;
+}
+.nyc-search-clear:hover { opacity: 1; }
+
+.nyc-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  position: relative;
+}
+.nyc-topbar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nyc-color-on-frame);
+}
+.nyc-topbar-btn:hover { background: var(--nyc-color-sidebar-hover); }
+
+/* Far-Left Navigation Rail */
+.slack-rail {
+  grid-column: 1;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 6px 0 12px;
+  gap: 14px;
+  color: var(--nyc-color-on-frame);
+  user-select: none;
+  position: relative;
+}
+
+.slack-rail-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  padding: 0;
+  border-radius: 10px;
+  background: transparent;
+  margin-bottom: 2px;
+}
+.slack-rail-brand img { width: 36px; height: 36px; border-radius: 9px; display: block; }
+
+.slack-rail-nav {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+}
+
+.slack-rail-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  color: var(--nyc-color-on-frame-muted);
+  padding: 0;
+  width: 56px;
+}
+.slack-rail-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  transition: background 0.12s, color 0.12s;
+}
+.slack-rail-item:hover .slack-rail-icon { background: var(--nyc-color-sidebar-hover); color: var(--nyc-color-on-frame); }
+.slack-rail-item.is-active { color: var(--nyc-color-on-frame); }
+.slack-rail-item.is-active .slack-rail-icon {
+  background: var(--nyc-color-frame-tint);
+  color: var(--nyc-color-on-active);
+}
+.slack-rail-label {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 13px;
+  letter-spacing: 0.01em;
+}
+.slack-rail-badge {
+  position: absolute;
+  top: -2px;
+  right: 6px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--nyc-accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 17px;
+  text-align: center;
+}
+
+.slack-rail-mobile-search { display: none; }
+
+.slack-rail-bottom {
+  margin-top: auto;
+  position: relative;
+}
+.slack-rail-avatar-btn {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 22%;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.slack-rail-avatar-btn:hover { outline: 2px solid hsl(35deg 58% 93% / 35%); }
+
+/* Main Inner Framed Workspace */
+.nyc-workspace {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  border-radius: var(--nyc-panel-radius);
+  overflow: hidden;
+  background: var(--nyc-color-reading);
+  box-shadow: 0 0 0 1px hsl(35deg 58% 93% / 8%);
+}
+
+/* Navy Left Sidebar */
+.nyc-sidebar {
+  flex: 0 0 var(--nyc-sidebar-width);
+  width: var(--nyc-sidebar-width);
+  display: flex;
+  flex-direction: column;
+  background: var(--nyc-color-sidebar);
+  color: var(--nyc-color-on-frame);
+  border-right: 1px solid var(--nyc-color-sidebar-rule);
+  min-height: 0;
+}
+
+.nyc-sidebar-header {
+  height: var(--nyc-header-height);
+  flex: 0 0 var(--nyc-header-height);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px 0 16px;
+  border-bottom: 1px solid var(--nyc-color-sidebar-rule);
+}
+.nyc-brand-mobile-logo { display: none; width: 26px; height: 26px; border-radius: 6px; }
+.nyc-brand-name {
+  font-family: var(--nyc-font-display);
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  color: var(--nyc-color-on-frame);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.slack-new-message-button {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--nyc-color-on-frame);
+}
+.slack-new-message-button:hover,
+.slack-new-message-button.is-active {
+  background: var(--nyc-color-sidebar-hover);
+}
+
+.nyc-sidebar-filter {
+  padding: 10px 12px 6px;
+}
+.nyc-sidebar-filter input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--nyc-color-sidebar-rule);
+  background: hsl(0deg 0% 0% / 14%);
+  color: var(--nyc-color-on-frame);
+  font-size: 14px;
+  outline: none;
+}
+.nyc-sidebar-filter input::placeholder { color: var(--nyc-color-on-frame-muted); }
+.nyc-sidebar-filter input:focus { border-color: hsl(35deg 58% 93% / 38%); }
+
+.nyc-sidebar-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 6px 8px 16px;
+}
+
+.nyc-sidebar-section-label {
+  padding: 10px 8px 4px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--nyc-color-on-frame-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.nyc-sidebar-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nyc-color-on-frame-muted);
+  text-align: left;
+  font-size: 14.5px;
+  line-height: 20px;
+}
+.nyc-sidebar-row:hover {
+  background: var(--nyc-color-sidebar-hover);
+  color: var(--nyc-color-on-frame);
+}
+.nyc-sidebar-row.is-unread {
+  color: var(--nyc-color-on-active);
+  font-weight: 700;
+}
+.nyc-sidebar-row.is-muted { opacity: 0.6; }
+.nyc-sidebar-row.is-active {
+  background: var(--nyc-color-active);
+  color: var(--nyc-color-on-active);
+  font-weight: 700;
+}
+.nyc-sidebar-hash {
+  flex: 0 0 16px;
+  text-align: center;
+  font-weight: 700;
+  opacity: 0.8;
+}
+.nyc-sidebar-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nyc-unread-pill {
+  flex: 0 0 auto;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: var(--nyc-accent);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 800;
+  line-height: 18px;
+  text-align: center;
+}
+
+.nyc-add-channels-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-top: 2px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nyc-color-on-frame-muted);
+  font-size: 14px;
+  text-align: left;
+}
+.nyc-add-channels-btn:hover {
+  background: var(--nyc-color-sidebar-hover);
+  color: var(--nyc-color-on-frame);
+}
+.nyc-add-plus {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background: var(--nyc-color-sidebar-hover);
+  font-weight: 700;
+  font-size: 14px;
+}
+
+/* Dedicated DM List View in Left Sidebar (#slack-dm-list) */
+.slack-dm-row {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--nyc-color-on-frame);
+  text-align: left;
+  font-size: 14px;
+  line-height: 19px;
+}
+.slack-dm-row:hover { background: var(--nyc-color-sidebar-hover); }
+.slack-dm-row.is-active { background: var(--nyc-color-active); color: var(--nyc-color-on-active); }
+.slack-dm-avatars { position: relative; flex: 0 0 36px; width: 36px; height: 36px; }
+.slack-dm-avatars-group .nyc-avatar { position: absolute; width: 24px; height: 24px; font-size: 10px; border-radius: 5px; }
+.slack-dm-avatars-group .nyc-avatar-second { top: 12px; left: 12px; box-shadow: 0 0 0 2px var(--nyc-color-sidebar); }
+.slack-dm-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.slack-dm-heading { display: flex; align-items: baseline; gap: 8px; }
+.slack-dm-name { flex: 1 1 auto; min-width: 0; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slack-dm-time { flex: 0 0 auto; font-size: 12px; color: var(--nyc-color-on-frame-muted); }
+.slack-dm-preview-line { display: flex; align-items: center; gap: 6px; }
+.slack-dm-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--nyc-color-on-frame-muted);
+  font-size: 13px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.slack-dm-row.is-unread .slack-dm-preview { color: var(--nyc-color-on-active); font-weight: 700; }
+.slack-dm-empty { padding: 14px 12px; color: var(--nyc-color-on-frame-muted); font-size: 14px; }
+
+/* Middle Reading Pane */
+.nyc-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--nyc-color-reading);
+  position: relative;
+}
+
+.nyc-view-header {
+  height: var(--nyc-header-height);
+  flex: 0 0 var(--nyc-header-height);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--nyc-color-rule);
+  background: var(--nyc-color-reading);
+}
+.nyc-mobile-back-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nyc-color-text);
+}
+.nyc-view-title-group {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.nyc-view-title {
+  margin: 0;
+  font-family: var(--nyc-font-display);
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  color: var(--nyc-color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nyc-view-desc {
+  color: var(--nyc-color-text-muted);
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.slack-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.slack-header-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--nyc-color-rule);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nyc-color-text-muted);
+  font-size: 13px;
+  font-weight: 700;
+}
+.slack-header-btn:hover,
+.slack-header-btn.is-active {
+  background: var(--nyc-color-hover);
+  color: var(--nyc-color-text);
+}
+
+/* Status Toast Banner */
+.nyc-status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 16px;
+  background: hsl(203deg 75% 45% / 12%);
+  border-bottom: 1px solid var(--nyc-color-rule);
+  font-size: 13.5px;
+}
+.nyc-status-banner button {
+  border: 0;
+  background: transparent;
+  color: var(--nyc-color-text-muted);
+  font-weight: 700;
+}
+
+/* New Message "To:" Bar */
+.slack-new-message-bar {
+  position: relative;
+  border-bottom: 1px solid var(--nyc-color-rule);
+  background: var(--nyc-color-reading);
+  z-index: 20;
+}
+.slack-new-message-to-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 45px;
+  padding: 6px 16px;
+}
+.slack-new-message-to-label {
+  color: var(--nyc-color-text-muted);
+  font-size: 14px;
+  margin-right: 4px;
+}
+.slack-new-message-recipient {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 6px 0 4px;
+  border-radius: 5px;
+  background: hsl(206deg 80% 50% / 18%);
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.slack-new-message-recipient-remove {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  padding: 0 2px;
+  font-size: 14px;
+  line-height: 1;
+}
+.slack-new-message-recipient-remove:hover { opacity: 1; }
+.slack-new-message-input {
+  flex: 1 1 180px;
+  min-width: 120px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: 14.5px;
+}
+.slack-new-message-close {
+  border: 0;
+  background: transparent;
+  color: var(--nyc-color-text-muted);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 13px;
+}
+.slack-new-message-close:hover { background: var(--nyc-color-hover); color: var(--nyc-color-text); }
+.slack-new-message-suggestions {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  top: 100%;
+  max-width: 480px;
+  background: var(--nyc-color-raised);
+  border: 1px solid var(--nyc-color-field-border);
+  border-radius: 8px;
+  box-shadow: 0 10px 28px rgb(0 0 0 / 18%);
+  padding: 6px;
+  z-index: 30;
+}
+.slack-new-message-suggestion {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+}
+.slack-new-message-suggestion:hover { background: var(--nyc-color-hover); }
+.slack-new-message-suggestion-meta {
+  color: var(--nyc-color-text-muted);
+  font-size: 12.5px;
+  margin-left: auto;
+}
+
+/* Message Feed */
+.nyc-feed {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 0 18px;
+}
+
+.nyc-load-older {
+  display: flex;
+  justify-content: center;
+  padding: 8px 16px;
+}
+.nyc-btn-subtle {
+  padding: 5px 12px;
+  border: 1px solid var(--nyc-color-rule);
+  border-radius: 7px;
+  background: var(--nyc-color-raised);
+  color: var(--nyc-color-text-muted);
+  font-size: 13px;
+  font-weight: 700;
+}
+.nyc-btn-subtle:hover { background: var(--nyc-color-hover); color: var(--nyc-color-text); }
+
+.slack-channel-intro {
+  padding: 28px 20px 14px;
+}
+.slack-channel-intro-name {
+  margin: 0 0 4px;
+  font-family: var(--nyc-font-display);
+  font-size: 26px;
+  font-weight: 800;
+  line-height: 1.2;
+}
+.slack-channel-intro-text {
+  margin: 0;
+  font-size: 15px;
+  color: var(--nyc-color-text-muted);
+}
+
+/* Date Divider Pill */
+.nyc-date-divider {
+  display: flex;
+  align-items: center;
+  margin: 14px 0 8px;
+  gap: 12px;
+}
+.nyc-date-divider::before,
+.nyc-date-divider::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--nyc-color-rule);
+}
+.nyc-date-pill {
+  padding: 2px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--nyc-color-rule);
+  background: var(--nyc-color-reading);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--nyc-color-text);
+  white-space: nowrap;
+}
+
+/* Message Context Header (shown in Search / Mentions / Saved) */
+.nyc-msg-context {
+  padding: 10px 20px 2px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--nyc-color-text-muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.nyc-msg-context button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--nyc-color-link);
+  font-weight: 700;
+  font-size: 12.5px;
+}
+
+/* Message Row */
+.nyc-message-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  column-gap: 10px;
+  padding: 3px 20px;
+}
+.nyc-message-row.has-sender { padding-top: 8px; }
+.nyc-message-row:hover { background: var(--nyc-color-hover); }
+.nyc-message-row.slack-open-thread-root {
+  background: hsl(38deg 93% 54% / 14%);
+}
+.nyc-message-row.slack-open-thread-root:hover {
+  background: hsl(38deg 93% 54% / 19%);
+}
+
+/* Avatar */
+.nyc-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 22%;
+  color: #f7eee0;
+  font-weight: 800;
+  font-size: 14px;
+  flex-shrink: 0;
+  user-select: none;
+}
+.nyc-avatar-sm { width: 22px; height: 22px; font-size: 10px; border-radius: 22%; }
+.nyc-avatar-xs { width: 20px; height: 20px; font-size: 9px; border-radius: 22%; }
+.nyc-msg-avatar-col { grid-column: 1; grid-row: 1 / span 4; display: flex; justify-content: flex-end; }
+
+.nyc-msg-hover-time {
+  font-size: 11px;
+  color: var(--nyc-color-text-muted);
+  line-height: 22px;
+  white-space: nowrap;
+  visibility: hidden;
+}
+.nyc-message-row:hover .nyc-msg-hover-time { visibility: visible; }
+
+.nyc-msg-header {
+  grid-column: 2;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.nyc-msg-sender {
+  font-weight: 900;
+  font-size: 15px;
+  color: var(--nyc-color-text);
+}
+.nyc-msg-time {
+  font-size: 12px;
+  color: var(--nyc-color-text-muted);
+}
+.nyc-msg-star-badge {
+  color: hsl(41deg 100% 47%);
+  font-size: 13px;
+}
+
+.nyc-msg-body {
+  grid-column: 2;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.nyc-msg-body p { margin: 0 0 4px; }
+.nyc-msg-body p:last-child { margin-bottom: 0; }
+.nyc-msg-body.is-edited .nyc-msg-raw p:last-child::after {
+  content: " (edited)";
+  font-size: 12px;
+  color: var(--nyc-color-text-muted);
+}
+.nyc-msg-body code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--nyc-color-code-bg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.88em;
+}
+.nyc-msg-body .codehilite pre {
+  margin: 6px 0;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--nyc-color-code-bg);
+  border: 1px solid var(--nyc-color-rule);
+  overflow-x: auto;
+}
+.nyc-msg-body .codehilite pre code { padding: 0; background: transparent; }
+.nyc-msg-body blockquote {
+  margin: 4px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--nyc-color-field-border);
+  color: var(--nyc-color-text-muted);
+}
+.nyc-msg-body ul, .nyc-msg-body ol { margin: 4px 0; padding-left: 22px; }
+.nyc-msg-body .user-mention {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--nyc-color-mention-bg);
+  color: var(--nyc-color-mention-fg);
+  font-weight: 700;
+}
+.nyc-msg-body .highlight {
+  background: hsl(45deg 95% 58% / 40%);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+.nyc-msg-body .message_inline_image {
+  margin: 6px 0;
+}
+.nyc-msg-body .message_inline_image img {
+  max-width: min(360px, 100%);
+  max-height: 260px;
+  border-radius: 8px;
+  border: 1px solid var(--nyc-color-rule);
+  display: block;
+}
+
+/* Reactions Row */
+.nyc-reactions {
+  grid-column: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+}
+.nyc-reaction-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--nyc-color-rule);
+  background: var(--nyc-color-hover);
+  font-size: 13px;
+  line-height: 1;
+}
+.nyc-reaction-pill:hover { border-color: var(--nyc-color-field-border-focus); }
+.nyc-reaction-pill.is-reacted {
+  border-color: var(--nyc-accent);
+  background: hsl(15deg 76% 53% / 14%);
+  color: var(--nyc-color-text);
+  font-weight: 700;
+}
+.nyc-reaction-count { font-size: 12px; }
+
+/* Thread Summary Card (.slack-thread-summary) */
+.slack-thread-summary {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(100%, 44em);
+  margin: 4px 0 4px -6px;
+  padding: 4px 10px 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  font-size: 13.5px;
+  text-align: left;
+}
+.slack-thread-summary:hover {
+  background: var(--nyc-color-reading);
+  border-color: var(--nyc-color-rule);
+}
+.slack-thread-summary-avatars { display: flex; gap: 4px; }
+.slack-thread-summary-count { font-weight: 700; color: var(--nyc-color-thread-label); }
+.slack-thread-summary-unread {
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--nyc-accent);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+.slack-thread-summary-view {
+  margin-left: auto;
+  color: var(--nyc-color-text-muted);
+  font-size: 12.5px;
+  opacity: 0;
+  transition: opacity 0.1s;
+}
+.slack-thread-summary:hover .slack-thread-summary-view { opacity: 1; }
+
+/* Floating Hover Action Bar */
+.nyc-hover-actions {
+  position: absolute;
+  top: -14px;
+  right: 16px;
+  display: none;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border: 1px solid var(--nyc-color-rule);
+  border-radius: 8px;
+  background: var(--nyc-color-raised);
+  box-shadow: 0 3px 12px rgb(0 0 0 / 12%);
+  z-index: 12;
+}
+.nyc-message-row:hover .nyc-hover-actions,
+.nyc-message-row:focus-within .nyc-hover-actions,
+.nyc-message-row.has-open-menu .nyc-hover-actions {
+  display: flex;
+}
+.nyc-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nyc-color-text-muted);
+  font-size: 14px;
+}
+.nyc-action-btn:hover { background: var(--nyc-color-hover); color: var(--nyc-color-text); }
+.nyc-action-btn.is-starred { color: hsl(41deg 100% 47%); }
+
+/* Popover Menus */
+.nyc-popover-menu {
+  position: absolute;
+  top: 32px;
+  right: 0;
+  min-width: 196px;
+  padding: 6px;
+  border: 1px solid var(--nyc-color-field-border);
+  border-radius: 9px;
+  background: var(--nyc-color-raised);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 22%);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nyc-popover-up { top: auto; bottom: 44px; left: 8px; right: auto; }
+.nyc-popover-right { top: 34px; right: 0; left: auto; }
+.nyc-popover-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nyc-color-text);
+  font-size: 13.5px;
+  text-align: left;
+}
+.nyc-popover-item:hover { background: var(--nyc-color-hover); }
+.nyc-popover-item.is-danger { color: hsl(4deg 70% 50%); }
+.nyc-popover-sep { height: 1px; background: var(--nyc-color-rule); margin: 4px 0; }
+
+/* Inline Message Editor */
+.nyc-inline-edit {
+  grid-column: 2;
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid var(--nyc-color-field-border-focus);
+  border-radius: 8px;
+  background: var(--nyc-color-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.nyc-inline-edit textarea {
+  width: 100%;
+  min-height: 68px;
+  border: 0;
+  outline: 0;
+  resize: vertical;
+  background: transparent;
+}
+.nyc-inline-edit-actions { display: flex; gap: 8px; justify-content: flex-end; }
+
+/* Typing Bar */
+.nyc-typing-bar {
+  min-height: 20px;
+  padding: 0 20px 2px;
+  font-size: 12.5px;
+  color: var(--nyc-color-text-muted);
+}
+
+/* Always-open Split-Toolbar Composer */
+.nyc-compose-wrap {
+  flex: 0 0 auto;
+  padding: 0 16px 12px;
+  background: var(--nyc-color-reading);
+  position: relative;
+}
+.nyc-compose-card {
+  border: 1px solid var(--nyc-color-field-border);
+  border-radius: 9px;
+  background: var(--nyc-color-raised);
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+}
+.nyc-compose-card:focus-within { border-color: var(--nyc-color-field-border-focus); }
+
+.nyc-compose-format-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  background: var(--nyc-color-hover);
+  border-bottom: 1px solid var(--nyc-color-rule);
+  border-radius: 8px 8px 0 0;
+}
+.nyc-fmt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 26px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--nyc-color-text-muted);
+  font-size: 13px;
+  font-weight: 700;
+}
+.nyc-fmt-btn:hover { background: var(--nyc-color-hover); color: var(--nyc-color-text); }
+
+.nyc-compose-textarea {
+  width: 100%;
+  min-height: 44px;
+  max-height: 220px;
+  padding: 8px 12px;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  font-size: 15px;
+  line-height: 22px;
+}
+
+.nyc-compose-preview {
+  margin: 0 12px 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px dashed var(--nyc-color-rule);
+  background: var(--nyc-color-hover);
+  font-size: 14px;
+}
+
+.nyc-compose-bottom-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px 6px;
+}
+.nyc-attach-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--nyc-color-hover);
+  color: var(--nyc-color-text-muted);
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.nyc-attach-btn:hover { color: var(--nyc-color-text); background: var(--nyc-color-rule); }
+
+.nyc-hidden-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.nyc-compose-send-group {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.nyc-send-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--nyc-accent-strong);
+  color: #fff;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.nyc-send-btn:hover { background: var(--nyc-accent-strong-hover); }
+.nyc-send-btn:disabled {
+  background: var(--nyc-color-hover);
+  color: var(--nyc-color-text-muted);
+  cursor: default;
+}
+.nyc-schedule-btn {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--nyc-color-rule);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nyc-color-text-muted);
+  font-size: 13px;
+}
+.nyc-schedule-btn:hover { background: var(--nyc-color-hover); color: var(--nyc-color-text); }
+.nyc-compose-error { color: hsl(4deg 70% 50%); font-size: 13px; padding: 0 4px 4px; }
+
+/* Picker Popovers above composer (@mention / emoji) */
+.nyc-picker-popover {
+  position: absolute;
+  bottom: 100%;
+  left: 16px;
+  margin-bottom: 6px;
+  width: 280px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--nyc-color-field-border);
+  border-radius: 9px;
+  background: var(--nyc-color-raised);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 20%);
+  z-index: 35;
+}
+.nyc-emoji-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 4px;
+}
+.nyc-emoji-cell {
+  height: 36px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font-size: 20px;
+}
+.nyc-emoji-cell:hover { background: var(--nyc-color-hover); }
+
+/* Right Column: Thread Panel (#slack-thread-panel) */
+.slack-thread-panel {
+  flex: 0 0 var(--nyc-thread-width);
+  width: var(--nyc-thread-width);
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--nyc-color-rule);
+  background: var(--nyc-color-reading);
+  min-height: 0;
+  position: relative;
+}
+.slack-thread-header {
+  height: var(--nyc-header-height);
+  flex: 0 0 var(--nyc-header-height);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--nyc-color-rule);
+}
+.slack-thread-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.slack-thread-title-text { font-family: var(--nyc-font-display); font-size: 17px; font-weight: 800; }
+.slack-thread-channel {
+  font-size: 13.5px;
+  color: var(--nyc-color-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.slack-thread-close {
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nyc-color-text-muted);
+  font-size: 18px;
+}
+.slack-thread-close:hover { background: var(--nyc-color-hover); color: var(--nyc-color-text); }
+
+.slack-thread-messages {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 0;
+}
+.slack-thread-messages .nyc-message-row { padding: 3px 14px; }
+.slack-thread-messages .nyc-message-row.has-sender { padding-top: 8px; }
+.slack-thread-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--nyc-color-text-muted);
+}
+.slack-thread-divider::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--nyc-color-rule);
+}
+.slack-thread-also-send {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px 2px;
+  font-size: 13px;
+  color: var(--nyc-color-text-muted);
+  cursor: pointer;
+}
+
+/* Right Member / Buddy Sidebar */
+.nyc-right-sidebar {
+  flex: 0 0 240px;
+  width: 240px;
+  border-left: 1px solid var(--nyc-color-rule);
+  background: var(--nyc-color-reading);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.nyc-right-header {
+  height: var(--nyc-header-height);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--nyc-color-rule);
+  font-weight: 800;
+  font-size: 14px;
+}
+.nyc-right-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nyc-member-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  font-size: 14px;
+}
+.nyc-member-row:hover { background: var(--nyc-color-hover); }
+.nyc-presence-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.nyc-presence-active { background: hsl(145deg 65% 42%); }
+.nyc-presence-idle { background: hsl(38deg 90% 52%); }
+.nyc-presence-offline { border: 2px solid var(--nyc-color-text-muted); opacity: 0.55; }
+.nyc-member-status { font-size: 12px; color: var(--nyc-color-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Auxiliary Pages (Channels Browser, Drafts/Scheduled/Reminders, Settings) */
+.nyc-page-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 20px 24px 32px;
+  max-width: 820px;
+}
+.nyc-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--nyc-color-rule);
+  padding-bottom: 8px;
+}
+.nyc-tab-btn {
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nyc-color-text-muted);
+  font-weight: 700;
+  font-size: 14px;
+}
+.nyc-tab-btn.is-active {
+  background: var(--nyc-color-hover);
+  color: var(--nyc-color-text);
+}
+
+.nyc-card {
+  padding: 14px 16px;
+  border: 1px solid var(--nyc-color-rule);
+  border-radius: 9px;
+  background: var(--nyc-color-raised);
+  margin-bottom: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.nyc-card-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.nyc-card-title { font-weight: 800; font-size: 15px; }
+.nyc-card-meta { font-size: 13px; color: var(--nyc-color-text-muted); }
+
+.nyc-btn-primary {
+  padding: 7px 14px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--nyc-accent-strong);
+  color: #fff;
+  font-weight: 700;
+  font-size: 13.5px;
+}
+.nyc-btn-primary:hover { background: var(--nyc-accent-strong-hover); }
+.nyc-btn-danger {
+  padding: 7px 14px;
+  border: 0;
+  border-radius: 7px;
+  background: hsl(4deg 68% 48%);
+  color: #fff;
+  font-weight: 700;
+  font-size: 13.5px;
+}
+
+.nyc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 12px;
+}
+.nyc-field label { font-size: 13.5px; font-weight: 700; }
+.nyc-field input, .nyc-field textarea, .nyc-field select {
+  padding: 8px 10px;
+  border: 1px solid var(--nyc-color-field-border);
+  border-radius: 7px;
+  background: var(--nyc-color-reading);
+}
+.nyc-theme-pills { display: flex; gap: 8px; }
+.nyc-theme-pill {
+  padding: 7px 14px;
+  border: 1px solid var(--nyc-color-field-border);
+  border-radius: 8px;
+  background: transparent;
+  font-weight: 700;
+}
+.nyc-theme-pill.is-active {
+  border-color: var(--nyc-accent-strong);
+  background: hsl(15deg 76% 46% / 14%);
+  color: var(--nyc-color-link);
+}
+
+/* Modal Dialog Overlay */
+.nyc-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgb(0 0 0 / 50%);
+  display: grid;
+  place-items: center;
+  z-index: 100;
+  padding: 16px;
+}
+.nyc-modal {
+  width: 100%;
+  max-width: 460px;
+  background: var(--nyc-color-raised);
+  color: var(--nyc-color-text);
+  border: 1px solid var(--nyc-color-rule);
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 20px 50px rgb(0 0 0 / 35%);
+}
+.nyc-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.nyc-modal-header h2 {
+  margin: 0;
+  font-family: var(--nyc-font-display);
+  font-size: 19px;
+  font-weight: 800;
+}
+.nyc-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+/* Floating Mobile New Message Button (hidden on desktop) */
+.nyc-mobile-fab { display: none; }
+
+/* Tablet: thread panel overlays middle column */
+@media (max-width: 1199px) and (min-width: 768px) {
+  .slack-thread-panel {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 25;
+    width: min(440px, 72%);
+    box-shadow: -8px 0 28px rgb(0 0 0 / 18%);
+  }
+}
+
+/* Mobile Responsive Shell (< 768px) */
+@media (max-width: 767px) {
+  .nyc-shell {
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+    padding: 0;
+  }
+  .nyc-topbar {
+    display: none;
+  }
+  .nyc-shell.mobile-search-open .nyc-topbar {
+    display: flex;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 48px;
+    padding: 0 12px;
+    z-index: 60;
+    background: var(--nyc-color-frame);
+  }
+  .nyc-shell.mobile-search-open .nyc-search-box { width: 100%; }
+  .nyc-topbar-actions { display: none; }
+
+  .nyc-workspace {
+    grid-column: 1;
+    grid-row: 1;
+    border-radius: 0;
+  }
+
+  .nyc-sidebar {
+    display: none;
+    position: fixed;
+    inset: 0 0 80px 0;
+    width: 100%;
+    flex: none;
+    z-index: 40;
+  }
+  .nyc-shell.mobile-sidebar-open .nyc-sidebar { display: flex; }
+  .nyc-brand-mobile-logo { display: block; }
+  .nyc-mobile-back-btn { display: inline-flex; }
+
+  .nyc-compose-format-bar,
+  .nyc-schedule-btn { display: none; }
+
+  .slack-thread-panel {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    z-index: 70;
+  }
+  .nyc-right-sidebar {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    z-index: 70;
+  }
+
+  /* Floating Pill Bottom Tab Bar */
+  .slack-rail {
+    position: fixed;
+    left: 16px;
+    right: 84px;
+    bottom: 12px;
+    height: 60px;
+    flex-direction: row;
+    justify-content: space-around;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--nyc-color-frame);
+    box-shadow: 0 8px 28px rgb(0 0 0 / 32%);
+    z-index: 50;
+  }
+  .slack-rail-brand,
+  .slack-rail-bottom,
+  .slack-rail-desktop-only { display: none; }
+  .slack-rail-nav {
+    flex-direction: row;
+    justify-content: space-around;
+    gap: 0;
+  }
+  .slack-rail-mobile-search { display: flex; }
+  .slack-rail-icon { width: 30px; height: 28px; }
+
+  .nyc-mobile-fab {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: fixed;
+    right: 16px;
+    bottom: 15px;
+    width: 54px;
+    height: 54px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--nyc-accent-strong);
+    color: #fff;
+    font-size: 26px;
+    font-weight: 700;
+    box-shadow: 0 8px 24px rgb(0 0 0 / 32%);
+    z-index: 50;
+  }
 }

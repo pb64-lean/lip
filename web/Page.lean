@@ -8,7 +8,10 @@ def document : Web.Render.Document :=
     .colorScheme .lightDark,
   ]
   { base with
-    head := .link (Web.Render.Document.Link.icon "/static/favicon.svg" (some "image/svg+xml")) :: base.head
+    head :=
+      .link (Web.Render.Document.Link.icon "/static/favicon.svg" (some "image/svg+xml")) ::
+      .stylesheet "/static/fonts.css" ::
+      base.head
   }
 
 end LipWeb

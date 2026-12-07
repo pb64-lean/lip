@@ -1,0 +1,299 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { pathToFileURL } from "node:url";
+import test from "node:test";
+import type { Page } from "playwright-core";
+
+const execFileAsync = promisify(execFile);
+
+interface BrowserConfig {
+  browsers: string;
+  driver: string;
+  playwright: string;
+  mesa?: string;
+}
+
+async function loadPlaywright() {
+  const cfg = JSON.parse(await readFile(process.env.LEAN_WEB_BROWSER_TOOLS!, "utf8")) as BrowserConfig;
+  process.env.PLAYWRIGHT_BROWSERS_PATH = cfg.browsers;
+  process.env.PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "1";
+  if (process.platform === "linux") {
+    process.env.PLAYWRIGHT_HOST_PLATFORM_OVERRIDE = `ubuntu24.04-${process.arch === "arm64" ? "arm64" : "x64"}`;
+  }
+  if (cfg.mesa) {
+    process.env.LIBGL_ALWAYS_SOFTWARE = "1";
+    process.env.__EGL_VENDOR_LIBRARY_FILENAMES = cfg.mesa + "/share/glvnd/egl_vendor.d/50_mesa.json";
+    process.env.LD_LIBRARY_PATH = cfg.mesa + "/lib";
+  }
+  return (await import(pathToFileURL(cfg.driver).href)) as typeof import("playwright-core");
+}
+
+function resolveRunfile(relPath: string): string {
+  return resolve(process.cwd(), relPath);
+}
+
+async function startLipServer() {
+  const dir = await mkdtemp(join(tmpdir(), "lip-wasm-e2e-"));
+  const dataFile = join(dir, "chat.json");
+  const uploadsDir = join(dir, "uploads");
+  const lipBin = resolveRunfile(process.env.LIP_BIN!);
+  const webRoot = resolveRunfile(process.env.LIP_WEB_SITE!);
+
+  await execFileAsync(lipBin, ["add-user", "--data", dataFile, "--realm", "NYC Lean Chat", "alice@nyc.lean", "Alice Admin"], {
+    env: { ...process.env, LIP_PASSWORD: "alice-password-123" },
+  });
+  await execFileAsync(lipBin, ["add-user", "--data", dataFile, "--realm", "NYC Lean Chat", "bob@nyc.lean", "Bob Builder"], {
+    env: { ...process.env, LIP_PASSWORD: "bob-password-123" },
+  });
+
+  const child = spawn(
+    lipBin,
+    ["serve", "--host", "127.0.0.1", "--port", "0", "--data", dataFile, "--uploads", uploadsDir, "--web-root", webRoot],
+    { stdio: ["ignore", "pipe", "pipe"] }
+  );
+
+  let stdout = "";
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += String(chunk); });
+
+  const url = await new Promise<string>((resolveUrl, rejectUrl) => {
+    const timer = setTimeout(() => rejectUrl(new Error(`Lip startup timed out. stdout=${stdout} stderr=${stderr}`)), 15000);
+    child.once("exit", code => {
+      clearTimeout(timer);
+      rejectUrl(new Error(`Lip exited early (${code}). stderr=${stderr}`));
+    });
+    child.stdout.on("data", chunk => {
+      stdout += String(chunk);
+      const m = stdout.match(/Lip listening on (http:\/\/[^\s]+)/);
+      if (m) {
+        clearTimeout(timer);
+        resolveUrl(m[1]!);
+      }
+    });
+  });
+
+  return {
+    url,
+    dir,
+    async close() {
+      if (child.exitCode === null) {
+        const done = once(child, "exit");
+        child.kill("SIGTERM");
+        await done;
+      }
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function attachErrorCollector(page: Page, label: string, errors: string[]) {
+  page.on("pageerror", err => {
+    errors.push(`[${label}] pageerror: ${err.message}`);
+  });
+  page.on("console", msg => {
+    if (msg.type() === "error") {
+      errors.push(`[${label}] console.error: ${msg.text()}`);
+    }
+  });
+}
+
+async function signIn(page: Page, url: string, email: string, password: string) {
+  await page.addInitScript(() => {
+    (globalThis as { __cspViolations?: string[] }).__cspViolations = [];
+    document.addEventListener("securitypolicyviolation", e => {
+      (globalThis as { __cspViolations?: string[] }).__cspViolations?.push(`${e.violatedDirective}:${e.blockedURI}`);
+    });
+  });
+  await page.goto(`${url}/login/`);
+  await page.locator('input[name="username"]').fill(email);
+  await page.locator('input[name="password"]').fill(password);
+  const wasmResp = page.waitForResponse(r => r.url().includes(".wasm"));
+  await page.locator('button[type="submit"]').click();
+  const resp = await wasmResp;
+  assert.equal(resp.status(), 200, "WASM bundle must return HTTP 200");
+  assert.equal(resp.headers()["content-type"], "application/wasm");
+  await page.locator("#nyc-app").waitFor({ timeout: 20000 });
+}
+
+// Tiny valid 1x1 PNG (orange pixel) for inline image upload test
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64"
+);
+
+test("NYC Lean Chat lean-wasm frontend: full multi-user E2E workflow", { timeout: 120000 }, async () => {
+  const pw = await loadPlaywright();
+  const server = await startLipServer();
+  const browser = await pw.chromium.launch({ headless: true });
+  const errors: string[] = [];
+  const shotsDir = process.env.TEST_UNDECLARED_OUTPUTS_DIR || join(server.dir, "shots");
+  await mkdir(shotsDir, { recursive: true });
+
+  try {
+    const aliceCtx = await browser.newContext({ viewport: { width: 1440, height: 920 } });
+    const bobCtx = await browser.newContext({ viewport: { width: 1440, height: 920 } });
+    const alice = await aliceCtx.newPage();
+    const bob = await bobCtx.newPage();
+    alice.setDefaultTimeout(15000);
+    bob.setDefaultTimeout(15000);
+    attachErrorCollector(alice, "alice", errors);
+    attachErrorCollector(bob, "bob", errors);
+
+    // 1. Both users sign in through /login/
+    await signIn(alice, server.url, "alice@nyc.lean", "alice-password-123");
+    await signIn(bob, server.url, "bob@nyc.lean", "bob-password-123");
+
+    // 2. Alice creates #general channel via UI modal
+    await alice.locator("#open-create-channel-btn").click();
+    await alice.locator("#create-ch-name").fill("general");
+    await alice.locator("#create-ch-desc").fill("Main NYC Lean Chat channel");
+    await alice.locator("#submit-create-channel").click();
+    await alice.locator('[data-channel-id]').filter({ hasText: "general" }).waitFor();
+    await alice.locator('[data-channel-id]').filter({ hasText: "general" }).click();
+    await alice.locator("#message_view_header h1").filter({ hasText: "#general" }).waitFor();
+
+    // Bob sees #general in Channels browser, joins, and opens it
+    await bob.getByRole("button", { name: "Join" }).first().click();
+    await bob.locator('[data-channel-id]').filter({ hasText: "general" }).waitFor();
+    await bob.locator('[data-channel-id]').filter({ hasText: "general" }).click();
+    await bob.locator("#message_view_header h1").filter({ hasText: "#general" }).waitFor();
+
+    // 3. Live channel messaging + Markdown rendering
+    await alice.locator("#main-compose-input").fill("Hello **NYC Lean**! :tada:");
+    await alice.locator("#main-send-btn").click();
+    await alice.locator("#message_feed_container strong").filter({ hasText: "NYC Lean" }).waitFor();
+    await bob.locator("#message_feed_container strong").filter({ hasText: "NYC Lean" }).waitFor();
+
+    // 4. Bob posts a message in general chat; Alice starts a Slack-style thread on it
+    await bob.locator("#main-compose-input").fill("Should we meet for proof engineering on Thursday?");
+    await bob.locator("#main-send-btn").click();
+    const bobMsgInAlice = alice.locator('#message_feed_container .nyc-message-row').filter({
+      hasText: "Should we meet for proof engineering on Thursday?",
+    });
+    await bobMsgInAlice.waitFor();
+    await bobMsgInAlice.hover();
+    await bobMsgInAlice.locator('[data-action="reply-in-thread"]').click();
+
+    // Thread panel opens and Alice sends a thread reply
+    await alice.locator("#slack-thread-panel").waitFor();
+    await alice.locator("#thread-compose-input").fill("Count me in for Thursday!");
+    await alice.locator("#thread-send-btn").click();
+    await alice.locator("#slack-thread-messages").filter({ hasText: "Count me in for Thursday!" }).waitFor();
+
+    // Bob sees collapsed thread summary live in #general, opens it, and replies with "Also send to #general"
+    const summary = bob.locator(".slack-thread-summary").filter({ hasText: "1 reply" });
+    await summary.waitFor();
+    await summary.click();
+    await bob.locator("#slack-thread-panel").waitFor();
+    await bob.locator("#slack-thread-messages").filter({ hasText: "Count me in for Thursday!" }).waitFor();
+    await bob.locator("#thread-also-send").click();
+    await bob.locator("#thread-compose-input").fill("Awesome, booked the room for 7pm!");
+    await bob.locator("#thread-send-btn").click();
+    await alice.locator("#slack-thread-messages").filter({ hasText: "Awesome, booked the room for 7pm!" }).waitFor();
+    await alice.locator("#message_feed_container").filter({ hasText: "Awesome, booked the room for 7pm!" }).waitFor();
+
+    // 5. Reactions, Star/Saved, and Inline Edit
+    const firstMsgBob = bob.locator("#message_feed_container .nyc-message-row").first();
+    await firstMsgBob.hover();
+    await firstMsgBob.locator('button[aria-label="React thumbs_up"]').click();
+    await alice.locator(".nyc-reaction-pill").filter({ hasText: "👍" }).waitFor();
+
+    const firstMsgAlice = alice.locator("#message_feed_container .nyc-message-row").first();
+    await firstMsgAlice.hover();
+    await firstMsgAlice.locator('button[aria-label="Star message"]').click();
+    await firstMsgAlice.locator('button[aria-label="More actions"]').click();
+    await alice.getByRole("button", { name: "Edit message" }).click();
+    await alice.locator("#feed-edit-input").fill("Hello **NYC Lean** (updated)! :rocket:");
+    await alice.locator("#feed-edit-save").click();
+    await bob.locator("#message_feed_container").filter({ hasText: "(updated)" }).waitFor();
+
+    // 6. File upload (inline PNG image)
+    const imgPath = join(server.dir, "nyc-dot.png");
+    await writeFile(imgPath, TINY_PNG);
+    await alice.locator("#main-file-upload").setInputFiles(imgPath);
+    await alice.waitForFunction(() => {
+      const el = document.querySelector("#main-compose-input") as HTMLTextAreaElement | null;
+      return Boolean(el && el.value.includes("/user_uploads/1/"));
+    });
+    await alice.locator("#main-send-btn").click();
+    const inlineImg = bob.locator('#message_feed_container .message_inline_image img').first();
+    await inlineImg.waitFor();
+    await bob.waitForFunction(() => {
+      const img = document.querySelector("#message_feed_container .message_inline_image img") as HTMLImageElement | null;
+      return Boolean(img && img.complete && img.naturalWidth > 0);
+    });
+
+    // Capture desktop Light screenshot (with thread panel open!)
+    await alice.screenshot({ path: join(shotsDir, "desktop-light-thread.png") });
+
+    // 7. New Message "To:" screen + DMs rail view
+    await alice.locator("#thread-close-btn").click();
+    await alice.locator("#new-message-btn").click();
+    await alice.locator("#slack-new-message-bar").waitFor();
+    await alice.locator(".slack-new-message-suggestion").filter({ hasText: "Bob Builder" }).click();
+    await alice.locator("#main-compose-input").fill("Hey Bob, direct message check!");
+    await alice.locator("#main-send-btn").click();
+    await alice.locator("#message_feed_container").filter({ hasText: "Hey Bob, direct message check!" }).waitFor();
+
+    await bob.locator('[data-rail-view="dms"]').click();
+    await bob.locator("#slack-dm-list .slack-dm-row").filter({ hasText: "Alice Admin" }).waitFor();
+    await bob.locator("#slack-dm-list .slack-dm-row").filter({ hasText: "Alice Admin" }).click();
+    await bob.locator("#message_feed_container").filter({ hasText: "Hey Bob, direct message check!" }).waitFor();
+
+    // 8. Saved, Mentions, Search, Drafts & Scheduled send
+    await alice.locator('[data-rail-view="saved"]').click();
+    await alice.locator("#message_feed_container").filter({ hasText: "(updated)" }).waitFor();
+
+    await alice.locator('[data-channel-id]').filter({ hasText: "general" }).click();
+    await alice.locator("#main-compose-input").fill("Ping @**Bob Builder|2** check this out");
+    await alice.locator("#main-send-btn").click();
+    await bob.locator('[data-rail-view="mentions"]').click();
+    await bob.locator("#message_feed_container").filter({ hasText: "check this out" }).waitFor();
+
+    await alice.locator("#global-search").fill("booked");
+    await alice.locator("#global-search").press("Enter");
+    await alice.locator("#message_feed_container").filter({ hasText: "booked the room" }).waitFor();
+
+    // Draft + Scheduled send
+    await alice.locator('[data-channel-id]').filter({ hasText: "general" }).click();
+    await alice.locator("#main-compose-input").fill("My saved draft note");
+    await alice.locator("#save-draft-btn").click();
+    await alice.locator("#main-compose-input").fill("Scheduled reminder message");
+    await alice.locator('[data-action="schedule-send"]').click();
+    await alice.locator("#submit-schedule-msg").click();
+    await alice.locator('[data-rail-view="drafts"]').click();
+    await alice.locator(".nyc-page-scroll").filter({ hasText: "My saved draft note" }).waitFor();
+    await alice.locator(".nyc-page-scroll").filter({ hasText: "Scheduled reminder message" }).waitFor();
+
+    // 9. Dark Theme switching + Desktop Dark screenshot
+    await alice.locator("#personal-menu").click();
+    await alice.getByRole("button", { name: "Settings & Theme" }).click();
+    await alice.locator("#theme-dark").click();
+    await alice.waitForFunction(() => document.documentElement.classList.contains("nyc-theme-dark"));
+    await alice.locator('[data-channel-id]').filter({ hasText: "general" }).click();
+    await alice.locator("#members-toggle-btn").click();
+    await alice.locator("#right-sidebar").waitFor();
+    await alice.screenshot({ path: join(shotsDir, "desktop-dark-members.png") });
+
+    // 10. Mobile <768px viewport + floating pill rail + FAB screenshot
+    await alice.setViewportSize({ width: 390, height: 844 });
+    await alice.locator("#right-sidebar .slack-thread-close").click();
+    await alice.locator(".nyc-mobile-fab").waitFor({ state: "visible" });
+    await alice.screenshot({ path: join(shotsDir, "mobile-390.png") });
+
+    // Assert zero console/page/CSP errors across both users
+    const aliceCsp = await alice.evaluate(() => (globalThis as { __cspViolations?: string[] }).__cspViolations ?? []);
+    const bobCsp = await bob.evaluate(() => (globalThis as { __cspViolations?: string[] }).__cspViolations ?? []);
+    assert.deepEqual(aliceCsp, [], `Alice CSP violations: ${aliceCsp.join(", ")}`);
+    assert.deepEqual(bobCsp, [], `Bob CSP violations: ${bobCsp.join(", ")}`);
+    assert.deepEqual(errors, [], `Browser errors:\n${errors.join("\n")}`);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
