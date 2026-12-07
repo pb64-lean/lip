@@ -1,6 +1,6 @@
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 load("@lean_web//bazel/lean_web:defs.bzl", "lean_document", "wasm_application")
-load("@rules_lean//lean:defs.bzl", "lean_library")
+load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
 load(":site.bzl", "lip_web_site")
 
 package(default_visibility = ["//visibility:public"])
@@ -8,6 +8,55 @@ package(default_visibility = ["//visibility:public"])
 filegroup(
     name = "static_assets",
     srcs = glob(["static/**"]),
+)
+
+lean_library(
+    name = "Model",
+    srcs = ["LipWeb/Model.lean"],
+    strip_module_prefix = "web",
+    deps = ["@lean_web//lean/Web/Forms:Forms"],
+)
+
+lean_library(
+    name = "Util",
+    srcs = ["LipWeb/Util.lean"],
+    strip_module_prefix = "web",
+    deps = [":Model"],
+)
+
+lean_library(
+    name = "Json",
+    srcs = ["LipWeb/Json.lean"],
+    strip_module_prefix = "web",
+    deps = [":Model", ":Util"],
+)
+
+lean_library(
+    name = "State",
+    srcs = ["LipWeb/State.lean"],
+    strip_module_prefix = "web",
+    deps = [":Json", ":Model", ":Util"],
+)
+
+lean_library(
+    name = "Api",
+    srcs = ["LipWeb/Api.lean"],
+    strip_module_prefix = "web",
+    deps = [
+        ":Json",
+        ":Model",
+        ":Util",
+        "@lean_web//lean/Web/Http:Client",
+        "@lean_web//lean/Web/Wasm",
+    ],
+)
+
+lean_test(
+    name = "state_test",
+    size = "small",
+    srcs = ["LipWeb/StateTest.lean"],
+    strip_module_prefix = "web",
+    deps = [":Json", ":Model", ":State", ":Util"],
 )
 
 lean_library(
@@ -29,7 +78,13 @@ lean_library(
     srcs = ["Main.lean"],
     strip_module_prefix = "web",
     deps = [
+        ":Api",
+        ":Json",
+        ":Model",
+        ":State",
+        ":Util",
         "@lean_web//lean/Web/Browser/Application:Application",
+        "@lean_web//lean/Web/Forms:Controls",
         "@lean_web//lean/Web/Http:Client",
         "@lean_web//lean/Web/Syntax",
         "@lean_web//lean/Web/Wasm",

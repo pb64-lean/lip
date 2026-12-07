@@ -1,0 +1,564 @@
+import LipWeb.Model
+import LipWeb.Util
+import LipWeb.Json
+import Lean
+
+namespace LipWeb.State
+
+open Lean
+
+def findUser (model : Model) (userId : Nat) : Option UserProfile :=
+  model.users.find? (·.id == userId)
+
+def userName (model : Model) (userId : Nat) : String :=
+  (findUser model userId).map (·.fullName) |>.getD s!"User #{userId}"
+
+def findChannel (model : Model) (streamId : Nat) : Option Channel :=
+  model.channels.find? (·.id == streamId)
+
+def findMessage (model : Model) (msgId : Nat) : Option Message :=
+  if let some m := model.messages.find? (·.id == msgId) then some m
+  else if let some tp := model.threadPanel then
+    tp.messages.find? (·.id == msgId)
+  else none
+
+def userPresenceStatus (model : Model) (userId : Nat) : String :=
+  if userId == model.selfUserId then "active"
+  else (model.presence.find? (·.1 == userId)).map (·.2.status) |>.getD "offline"
+
+def userStatusText (model : Model) (userId : Nat) : Option UserStatus :=
+  (model.statuses.find? (·.1 == userId)).map Prod.snd
+
+def subscribedChannels (model : Model) : Array Channel :=
+  (model.channels.filter (·.subscribed)).qsort fun a b =>
+    if a.pinToTop != b.pinToTop then a.pinToTop
+    else a.name.toLower < b.name.toLower
+
+/-- Choose NYC Lean Chat default channel: `#general` if subscribed, else first subscribed alphabetically. -/
+def defaultRoute (model : Model) : ViewRoute :=
+  let subs := subscribedChannels model
+  if let some general := subs.find? (fun c => c.name.toLower == "general") then
+    .channel general.id
+  else if let some first := subs[0]? then
+    .channel first.id
+  else
+    .channels "available"
+
+def isMessageUnread (model : Model) (msgId : Nat) : Bool :=
+  model.unreadIds.contains msgId
+
+def isMessageStarred (model : Model) (msgId : Nat) : Bool :=
+  model.starredIds.contains msgId
+
+def dmLabel (model : Model) (userIds : Array Nat) : String :=
+  let others := userIds.filter (· != model.selfUserId)
+  let targets := if others.isEmpty then #[model.selfUserId] else others
+  String.intercalate ", " (targets.toList.map (userName model))
+
+def mergeMessages (existing incoming : Array Message) : Array Message := Id.run do
+  let mut merged := existing
+  for msg in incoming do
+    if let some idx := merged.findIdx? (·.id == msg.id) then
+      let prev := merged[idx]!
+      merged := merged.set! idx {
+        msg with
+        rawContent := msg.rawContent.or prev.rawContent
+        matchContent := msg.matchContent.or prev.matchContent
+        matchSubject := msg.matchSubject.or prev.matchSubject
+      }
+    else
+      merged := merged.push msg
+  return merged.qsort (·.id < ·.id)
+
+def feedMessages (model : Model) : Array Message :=
+  let raw := model.feedMessageIds.filterMap fun id => model.messages.find? (·.id == id)
+  raw.qsort (·.id < ·.id)
+
+/-- Slack-mode thread collapsing for a single-channel view.
+    Visible items are:
+    - all general-chat messages (`subject == ""`)
+    - the lowest-ID (root) message of each non-empty topic (case-insensitive). -/
+def collapsedChannelFeed (msgs : Array Message) : Array Message := Id.run do
+  let sorted := msgs.qsort (·.id < ·.id)
+  let mut seenTopics : Array String := #[]
+  let mut visible : Array Message := #[]
+  for m in sorted do
+    if m.msgType != "stream" || m.subject.isEmpty then
+      visible := visible.push m
+    else
+      let key := m.subject.toLower
+      if !seenTopics.contains key then
+        seenTopics := seenTopics.push key
+        visible := visible.push m
+  return visible
+
+/-- Compute thread summary for a root message in a collapsed channel view. -/
+def threadSummaryFor (model : Model) (streamId : Nat) (rootMsg : Message) : Option ThreadSummary :=
+  if rootMsg.msgType != "stream" || rootMsg.subject.isEmpty then none
+  else
+    let key := rootMsg.subject.toLower
+    let replies := model.messages.filter fun m =>
+      m.msgType == "stream" && m.streamId == some streamId &&
+        m.subject.toLower == key && m.id > rootMsg.id
+    if replies.isEmpty then none
+    else Id.run do
+      let sorted := replies.qsort (·.id < ·.id)
+      let mut repliers : Array Nat := #[]
+      let mut unreadCount : Nat := 0
+      let mut lastTs : Nat := rootMsg.timestamp
+      for r in sorted do
+        if repliers.size < 3 && !repliers.contains r.senderId then
+          repliers := repliers.push r.senderId
+        if model.unreadIds.contains r.id then
+          unreadCount := unreadCount + 1
+        if r.timestamp > lastTs then
+          lastTs := r.timestamp
+      return some {
+        topic := rootMsg.subject
+        rootMessageId := rootMsg.id
+        replyCount := sorted.size
+        unreadCount
+        replierIds := repliers
+        lastReplyTimestamp := lastTs
+      }
+
+def visibleFeedMessages (model : Model) : Array Message :=
+  let msgs := feedMessages model
+  match model.route with
+  | .channel _ _ => collapsedChannelFeed msgs
+  | _ => msgs
+
+def channelUnreadCount (model : Model) (streamId : Nat) : Nat :=
+  (model.messages.filter fun m =>
+    m.msgType == "stream" && m.streamId == some streamId && model.unreadIds.contains m.id).size
+
+def dmUnreadCount (model : Model) (otherIds : Array Nat) : Nat :=
+  let key := Util.dmKey otherIds
+  (model.messages.filter fun m =>
+    m.msgType == "private" &&
+      Util.dmKey (Util.dmOtherIds model.selfUserId m.dmUserIds) == key &&
+      model.unreadIds.contains m.id).size
+
+def totalDmUnreads (model : Model) : Nat :=
+  (model.messages.filter fun m =>
+    m.msgType == "private" && model.unreadIds.contains m.id).size
+
+def totalMentionUnreads (model : Model) : Nat :=
+  (model.messages.filter fun m =>
+    m.flags.contains "mentioned" && model.unreadIds.contains m.id).size
+
+def dmPreviewMessage (model : Model) (otherIds : Array Nat) : Option Message :=
+  let key := Util.dmKey otherIds
+  let fromCache := (model.messages.filter fun m =>
+    m.msgType == "private" && Util.dmKey (Util.dmOtherIds model.selfUserId m.dmUserIds) == key)
+    |>.qsort (·.id > ·.id)
+  if let some latest := fromCache[0]? then some latest
+  else
+    let recDm := model.recentDms.find? (fun d => Util.dmKey d.userIds == key)
+    recDm.bind fun d => (model.dmPreviews.find? (·.1 == d.maxMessageId)).map Prod.snd
+
+def dmPreviewText (model : Model) (msg : Message) : String :=
+  let plain := Util.collapseWhitespace (Util.stripHtml msg.content)
+  let body := if plain.isEmpty then "(attachment)" else plain
+  if msg.senderId == model.selfUserId then s!"You: {body}" else body
+
+inductive NewMsgSuggestion where
+  | channel (ch : Channel)
+  | user (u : UserProfile)
+  deriving BEq, Repr
+
+def newMessageSuggestions (model : Model) (rawQuery : String) : Array NewMsgSuggestion := Id.run do
+  let q := Util.trimStr rawQuery
+  let forceChannel := q.startsWith "#"
+  let forceUser := q.startsWith "@"
+  let needle := if forceChannel || forceUser then (q.drop 1).toString else q
+  let mut out : Array NewMsgSuggestion := #[]
+  if !forceUser && model.newMessageRecipients.isEmpty then
+    for ch in subscribedChannels model do
+      if needle.isEmpty || Util.containsCI ch.name needle || Util.containsCI ch.description needle then
+        out := out.push (.channel ch)
+  if !forceChannel then
+    let activeUsers := (model.users.filter fun u =>
+      u.isActive && !u.isBot && !model.newMessageRecipients.contains u.id)
+      |>.qsort (fun a b => a.fullName.toLower < b.fullName.toLower)
+    for u in activeUsers do
+      if needle.isEmpty || Util.containsCI u.fullName needle || Util.containsCI u.email needle then
+        out := out.push (.user u)
+  return out.extract 0 (min out.size 8)
+
+def messageMatchesRoute (model : Model) (msg : Message) : Bool :=
+  match model.route with
+  | .channel sid _ => msg.msgType == "stream" && msg.streamId == some sid
+  | .topic sid topic _ =>
+    msg.msgType == "stream" && msg.streamId == some sid && msg.subject.toLower == topic.toLower
+  | .dm ids =>
+    msg.msgType == "private" &&
+      Util.dmKey (Util.dmOtherIds model.selfUserId msg.dmUserIds) == Util.dmKey ids
+  | .mentions => msg.flags.contains "mentioned"
+  | .saved => model.starredIds.contains msg.id || msg.flags.contains "starred"
+  | .search _ | .drafts | .channels _ | .settings => false
+
+def currentTypingText (model : Model) (targetKey : String) : Option String :=
+  let names := (model.typingUsers.filter fun t =>
+    t.targetKey == targetKey && t.senderId != model.selfUserId)
+    |>.map (fun t => userName model t.senderId)
+  let dedup := names.foldl (init := #[]) fun acc n => if acc.contains n then acc else acc.push n
+  match dedup.toList with
+  | [] => none
+  | [a] => some s!"{a} is typing…"
+  | [a, b] => some s!"{a} and {b} are typing…"
+  | a :: b :: _ => some s!"{a}, {b}, and others are typing…"
+
+def updateRecentDms (recent : Array RecentDm) (userIds : Array Nat) (msgId : Nat) : Array RecentDm :=
+  let key := Util.dmKey userIds
+  let filtered := recent.filter (fun d => Util.dmKey d.userIds != key)
+  let updated := filtered.push { userIds := Util.sortDedupNat userIds, maxMessageId := msgId }
+  updated.qsort (·.maxMessageId > ·.maxMessageId)
+
+def removeNat (xs : Array Nat) (val : Nat) : Array Nat :=
+  xs.filter (· != val)
+
+def addNatUnique (xs : Array Nat) (val : Nat) : Array Nat :=
+  if xs.contains val then xs else xs.push val
+
+def applyBootstrap (model : Model) (b : BootstrapData) (initialHash : String) : Model :=
+  let base : Model := {
+    model with
+    bootstrapped := true
+    bootError := ""
+    csrfToken := b.csrfToken
+    realmName := if b.realmName.isEmpty then "NYC Lean Chat" else b.realmName
+    realmDescription := b.realmDescription
+    queueId := b.queueId
+    lastEventId := b.lastEventId
+    selfUserId := b.selfUserId
+    selfEmail := b.selfEmail
+    selfFullName := b.selfFullName
+    selfIsAdmin := b.selfIsAdmin
+    colorScheme := b.colorScheme
+    enterSends := b.enterSends
+    users := b.users
+    channels := b.channels
+    presence := b.presence
+    statuses := b.statuses
+    recentDms := b.recentDms
+    unreadIds := b.unreadIds
+    starredIds := b.starredIds
+    drafts := b.drafts
+    scheduledMessages := b.scheduledMessages
+    reminders := b.reminders
+    serverTimestamp := b.serverTimestamp
+    settingsFullName := replaceText model.settingsFullName b.selfFullName
+    settingsStatusText :=
+      let cur := (b.statuses.find? (·.1 == b.selfUserId)).map (·.2.statusText) |>.getD ""
+      replaceText model.settingsStatusText cur
+  }
+  let route := (Util.parseHash initialHash).getD (defaultRoute base)
+  let railTab := match route with
+    | .dm _ => .dms
+    | .mentions => .mentions
+    | .saved => .saved
+    | .drafts => .drafts
+    | _ => .home
+  { base with route, railTab }
+
+/-- Apply a single Zulip live event from `GET /json/events` to the client `Model`. -/
+def applyEvent (model : Model) (ev : Json) : Model :=
+  let evId := JsonCodec.getInt ev "id" model.lastEventId
+  let model := { model with lastEventId := max model.lastEventId evId }
+  match JsonCodec.getStr ev "type" with
+  | "heartbeat" => model
+  | "message" =>
+    let flags := JsonCodec.getStrArr ev "flags"
+    match ev.getObjVal? "message" |>.toOption.bind (JsonCodec.decodeMessage · flags) with
+    | none => model
+    | some msg =>
+      let messages := mergeMessages model.messages #[msg]
+      let feedMessageIds :=
+        if messageMatchesRoute model msg && !model.feedMessageIds.contains msg.id then
+          model.feedMessageIds.push msg.id
+        else model.feedMessageIds
+      let unreadIds :=
+        if msg.flags.contains "read" || msg.senderId == model.selfUserId then
+          removeNat model.unreadIds msg.id
+        else addNatUnique model.unreadIds msg.id
+      let starredIds :=
+        if msg.flags.contains "starred" then addNatUnique model.starredIds msg.id
+        else model.starredIds
+      let recentDms :=
+        if msg.msgType == "private" then
+          updateRecentDms model.recentDms (Util.dmOtherIds model.selfUserId msg.dmUserIds) msg.id
+        else model.recentDms
+      let threadPanel := model.threadPanel.map fun tp =>
+        if msg.msgType == "stream" && msg.streamId == some tp.streamId &&
+            msg.subject.toLower == tp.topic.toLower then
+          { tp with messages := mergeMessages tp.messages #[msg] }
+        else tp
+      let typingUsers := model.typingUsers.filter (·.senderId != msg.senderId)
+      { model with messages, feedMessageIds, unreadIds, starredIds, recentDms, threadPanel, typingUsers }
+  | "update_message" =>
+    let msgIds :=
+      let arr := JsonCodec.getNatArr ev "message_ids"
+      if arr.isEmpty then
+        match JsonCodec.getOptNat ev "message_id" with
+        | some id => #[id]
+        | none => #[]
+      else arr
+    let newRendered := JsonCodec.getOptStr ev "rendered_content"
+    let newRaw := JsonCodec.getOptStr ev "content"
+    let newTopic := (JsonCodec.getOptStr ev "subject").or (JsonCodec.getOptStr ev "topic")
+    let newStreamId := JsonCodec.getOptNat ev "new_stream_id"
+    let editTs := JsonCodec.getOptNat ev "edit_timestamp"
+    let updateMsg (m : Message) : Message :=
+      if !msgIds.contains m.id then m
+      else
+        let content := newRendered.getD m.content
+        let rawContent := newRaw.or m.rawContent
+        let subject := newTopic.getD m.subject
+        let streamId := newStreamId.or m.streamId
+        let lastEditTimestamp := if newRendered.isSome || newRaw.isSome then editTs.or m.lastEditTimestamp else m.lastEditTimestamp
+        let lastMovedTimestamp := if newTopic.isSome || newStreamId.isSome then editTs.or m.lastMovedTimestamp else m.lastMovedTimestamp
+        { m with content, rawContent, subject, streamId, lastEditTimestamp, lastMovedTimestamp }
+    let messages := model.messages.map updateMsg
+    let threadPanel := model.threadPanel.map fun tp =>
+      let origSubject := JsonCodec.getStr ev "orig_subject"
+      let updatedTopic :=
+        if newTopic.isSome && origSubject.toLower == tp.topic.toLower &&
+            JsonCodec.getOptNat ev "stream_id" == some tp.streamId then
+          newTopic.getD tp.topic
+        else tp.topic
+      let updatedStream :=
+        if newStreamId.isSome && origSubject.toLower == tp.topic.toLower &&
+            JsonCodec.getOptNat ev "stream_id" == some tp.streamId then
+          newStreamId.getD tp.streamId
+        else tp.streamId
+      let updatedMsgs := (tp.messages.map updateMsg).filter fun m =>
+        m.streamId == some updatedStream && m.subject.toLower == updatedTopic.toLower
+      { tp with streamId := updatedStream, topic := updatedTopic, messages := updatedMsgs }
+    { model with messages, threadPanel }
+  | "delete_message" =>
+    let msgIds :=
+      let arr := JsonCodec.getNatArr ev "message_ids"
+      if arr.isEmpty then
+        match JsonCodec.getOptNat ev "message_id" with
+        | some id => #[id]
+        | none => #[]
+      else arr
+    let keep (m : Message) := !msgIds.contains m.id
+    let messages := model.messages.filter keep
+    let feedMessageIds := model.feedMessageIds.filter (fun id => !msgIds.contains id)
+    let unreadIds := model.unreadIds.filter (fun id => !msgIds.contains id)
+    let starredIds := model.starredIds.filter (fun id => !msgIds.contains id)
+    let threadPanel := model.threadPanel.map fun tp => { tp with messages := tp.messages.filter keep }
+    { model with messages, feedMessageIds, unreadIds, starredIds, threadPanel }
+  | "reaction" =>
+    let op := JsonCodec.getStr ev "op"
+    let msgId := JsonCodec.getNat ev "message_id" 0
+    match JsonCodec.decodeReaction ev with
+    | none => model
+    | some reaction =>
+      let patch (m : Message) : Message :=
+        if m.id != msgId then m
+        else if op == "add" then
+          if m.reactions.any (fun r => r.userId == reaction.userId && r.emojiCode == reaction.emojiCode && r.reactionType == reaction.reactionType) then m
+          else { m with reactions := m.reactions.push reaction }
+        else
+          { m with reactions := m.reactions.filter fun r =>
+            !(r.userId == reaction.userId && r.emojiCode == reaction.emojiCode && r.reactionType == reaction.reactionType) }
+      { model with
+        messages := model.messages.map patch
+        threadPanel := model.threadPanel.map fun tp => { tp with messages := tp.messages.map patch } }
+  | "update_message_flags" =>
+    let op := JsonCodec.getStr ev "op"
+    let flag := JsonCodec.getStr ev "flag"
+    let ids := JsonCodec.getNatArr ev "messages"
+    let all := JsonCodec.getBool ev "all" false
+    let updateFlag (m : Message) : Message :=
+      if !all && !ids.contains m.id then m
+      else if op == "add" then
+        if m.flags.contains flag then m else { m with flags := m.flags.push flag }
+      else { m with flags := m.flags.filter (· != flag) }
+    let unreadIds :=
+      if flag == "read" then
+        if all && op == "add" then #[]
+        else if op == "add" then model.unreadIds.filter (fun id => !ids.contains id)
+        else ids.foldl addNatUnique model.unreadIds
+      else model.unreadIds
+    let starredIds :=
+      if flag == "starred" then
+        if op == "add" then ids.foldl addNatUnique model.starredIds
+        else model.starredIds.filter (fun id => !ids.contains id)
+      else model.starredIds
+    { model with
+      messages := model.messages.map updateFlag
+      threadPanel := model.threadPanel.map fun tp => { tp with messages := tp.messages.map updateFlag }
+      unreadIds
+      starredIds }
+  | "typing" =>
+    let op := JsonCodec.getStr ev "op"
+    let senderId := match ev.getObjVal? "sender" with
+      | .ok s => JsonCodec.getNat s "user_id" 0
+      | _ => 0
+    let msgType := JsonCodec.getStr ev "message_type" "stream"
+    let targetKey :=
+      if msgType == "stream" then
+        let sid := JsonCodec.getNat ev "stream_id" 0
+        let topic := JsonCodec.getStr ev "topic"
+        s!"stream:{sid}:{topic.toLower}"
+      else
+        let recips := (JsonCodec.getArr ev "recipients").filterMap fun r =>
+          let uid := JsonCodec.getNat r "user_id" 0
+          if uid == 0 then none else some uid
+        s!"dm:{Util.dmKey (Util.dmOtherIds model.selfUserId recips)}"
+    let filtered := model.typingUsers.filter fun t => !(t.senderId == senderId && t.targetKey == targetKey)
+    if op == "start" && senderId != 0 then
+      { model with typingUsers := filtered.push { senderId, targetKey, seq := model.localSeq + 1 }, localSeq := model.localSeq + 1 }
+    else
+      { model with typingUsers := filtered }
+  | "presence" =>
+    let uid := JsonCodec.getNat ev "user_id" 0
+    let updates : Array (Nat × UserPresence) := match ev.getObjVal? "presence" with
+      | .ok p =>
+        let (st, ts) := match p.getObjVal? "aggregated" with
+          | .ok agg => (JsonCodec.getStr agg "status" "active", JsonCodec.getNat agg "timestamp" 0)
+          | _ => ("active", JsonCodec.getNat ev "server_timestamp" 0)
+        if uid != 0 then #[(uid, { status := st, timestamp := ts })] else #[]
+      | _ =>
+        match ev.getObjVal? "presences" with
+        | .ok obj => JsonCodec.decodePresenceMap obj model.users
+        | _ => #[]
+    let presence := updates.foldl (init := model.presence) fun acc (id, entry) =>
+      (acc.filter (·.1 != id)).push (id, entry)
+    { model with presence }
+  | "user_status" =>
+    let uid := JsonCodec.getNat ev "user_id" 0
+    if uid == 0 then model
+    else
+      let st : UserStatus := {
+        statusText := JsonCodec.getStr ev "status_text"
+        emojiName := JsonCodec.getStr ev "emoji_name"
+        emojiCode := JsonCodec.getStr ev "emoji_code"
+      }
+      { model with statuses := (model.statuses.filter (·.1 != uid)).push (uid, st) }
+  | "stream" =>
+    let op := JsonCodec.getStr ev "op"
+    if op == "create" then
+      let created := (JsonCodec.getArr ev "streams").filterMap (JsonCodec.decodeChannel · false)
+      let channels := created.foldl (init := model.channels) fun acc c =>
+        if acc.any (·.id == c.id) then acc else acc.push c
+      { model with channels := channels.qsort (fun a b => a.name.toLower < b.name.toLower) }
+    else if op == "update" then
+      let sid := JsonCodec.getNat ev "stream_id" 0
+      let prop := JsonCodec.getStr ev "property"
+      let channels := model.channels.map fun c =>
+        if c.id != sid then c
+        else match prop with
+          | "name" => { c with name := JsonCodec.getStr ev "value" c.name }
+          | "description" =>
+            { c with
+              description := JsonCodec.getStr ev "value" c.description
+              renderedDescription := JsonCodec.getStr ev "rendered_description" c.renderedDescription }
+          | "invite_only" => { c with isPrivate := JsonCodec.getBool ev "value" c.isPrivate }
+          | _ => c
+      { model with channels }
+    else if op == "delete" then
+      let deleted := (JsonCodec.getArr ev "streams").filterMap fun s => JsonCodec.getOptNat s "stream_id"
+      { model with channels := model.channels.filter (fun c => !deleted.contains c.id) }
+    else model
+  | "subscription" =>
+    let op := JsonCodec.getStr ev "op"
+    if op == "add" then
+      let added := (JsonCodec.getArr ev "subscriptions").filterMap (JsonCodec.decodeChannel · true)
+      let channels := added.foldl (init := model.channels) fun acc c =>
+        (acc.filter (·.id != c.id)).push { c with subscribed := true }
+      { model with channels := channels.qsort (fun a b => a.name.toLower < b.name.toLower) }
+    else if op == "remove" then
+      let removed := (JsonCodec.getArr ev "subscriptions").filterMap fun s => JsonCodec.getOptNat s "stream_id"
+      let channels := model.channels.map fun c =>
+        if removed.contains c.id then { c with subscribed := false } else c
+      { model with channels }
+    else if op == "update" then
+      let sid := JsonCodec.getNat ev "stream_id" 0
+      let prop := JsonCodec.getStr ev "property"
+      let channels := model.channels.map fun c =>
+        if c.id != sid then c
+        else match prop with
+          | "is_muted" => { c with isMuted := JsonCodec.getBool ev "value" c.isMuted }
+          | "pin_to_top" => { c with pinToTop := JsonCodec.getBool ev "value" c.pinToTop }
+          | "color" => { c with color := JsonCodec.getStr ev "value" c.color }
+          | _ => c
+      { model with channels }
+    else if op == "peer_add" then
+      let sids := JsonCodec.getNatArr ev "stream_ids"
+      let uids := JsonCodec.getNatArr ev "user_ids"
+      let channels := model.channels.map fun c =>
+        if !sids.contains c.id then c
+        else { c with subscribers := Util.sortDedupNat (c.subscribers ++ uids) }
+      { model with channels }
+    else if op == "peer_remove" then
+      let sids := JsonCodec.getNatArr ev "stream_ids"
+      let uids := JsonCodec.getNatArr ev "user_ids"
+      let channels := model.channels.map fun c =>
+        if !sids.contains c.id then c
+        else { c with subscribers := c.subscribers.filter (fun u => !uids.contains u) }
+      { model with channels }
+    else model
+  | "realm_user" =>
+    let op := JsonCodec.getStr ev "op"
+    if op == "add" || op == "update" then
+      match ev.getObjVal? "person" |>.toOption.bind JsonCodec.decodeUser with
+      | some u =>
+        let users := (model.users.filter (·.id != u.id)).push u
+        let selfFullName := if u.id == model.selfUserId then u.fullName else model.selfFullName
+        { model with users, selfFullName }
+      | none => model
+    else model
+  | "user_settings" =>
+    let prop := JsonCodec.getStr ev "property"
+    match prop with
+    | "color_scheme" => { model with colorScheme := JsonCodec.getNat ev "value" model.colorScheme }
+    | "enter_sends" => { model with enterSends := JsonCodec.getBool ev "value" model.enterSends }
+    | _ => model
+  | "drafts" =>
+    let op := JsonCodec.getStr ev "op"
+    if op == "add" then
+      let added := (JsonCodec.getArr ev "drafts").filterMap JsonCodec.decodeDraft
+      let drafts := added.foldl (init := model.drafts) fun acc d =>
+        (acc.filter (·.id != d.id)).push d
+      { model with drafts }
+    else if op == "update" then
+      match ev.getObjVal? "draft" |>.toOption.bind JsonCodec.decodeDraft with
+      | some d => { model with drafts := (model.drafts.filter (·.id != d.id)).push d }
+      | none => model
+    else if op == "remove" then
+      let id := JsonCodec.getOptNat ev "draft_id"
+      { model with drafts := model.drafts.filter (·.id != id) }
+    else model
+  | "scheduled_messages" =>
+    let op := JsonCodec.getStr ev "op"
+    if op == "add" || op == "update" then
+      match ev.getObjVal? "scheduled_message" |>.toOption.bind JsonCodec.decodeScheduled with
+      | some sm =>
+        { model with scheduledMessages := (model.scheduledMessages.filter (·.id != sm.id)).push sm }
+      | none => model
+    else if op == "remove" then
+      let id := JsonCodec.getNat ev "scheduled_message_id" 0
+      { model with scheduledMessages := model.scheduledMessages.filter (·.id != id) }
+    else model
+  | "reminders" =>
+    let op := JsonCodec.getStr ev "op"
+    if op == "add" then
+      let added := (JsonCodec.getArr ev "reminders").filterMap JsonCodec.decodeReminder
+      let reminders := added.foldl (init := model.reminders) fun acc r =>
+        (acc.filter (·.id != r.id)).push r
+      { model with reminders }
+    else if op == "remove" then
+      let id := JsonCodec.getNat ev "reminder_id" 0
+      { model with reminders := model.reminders.filter (·.id != id) }
+    else model
+  | _ => model
+
+def applyEvents (model : Model) (events : Array Json) : Model :=
+  events.foldl applyEvent model
+
+end LipWeb.State
