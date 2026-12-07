@@ -136,8 +136,9 @@ private def hashSubscription : Subscription AppEffects Msg :=
 def activate (_ : Unit) (_ : Model) : Plan AppEffects Msg :=
   let bootTask : Task AppEffects Msg :=
     Api.hostGetHash.bind fun h =>
-      Api.fetchBootstrap.bind fun res =>
-        .pure (.bootstrapDone res h)
+      Api.hostGetTzOffsetMinutes.bind fun tz =>
+        Api.fetchBootstrap.bind fun res =>
+          .pure (.bootstrapDone res h tz)
   ⟨[
     .setSubscription ⟨"hashchange"⟩ hashSubscription,
     runTask "bootstrap" bootTask
@@ -187,14 +188,14 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
   match msg with
   | .noop => .stay model
 
-  | .bootstrapDone (.error err) _ =>
+  | .bootstrapDone (.error err) _ _ =>
     match err with
     | .unauthorized => handleFailure model .unauthorized
     | _ => .stay { model with bootError := Api.failureText err }
 
-  | .bootstrapDone (.ok data) initialHash =>
+  | .bootstrapDone (.ok data) initialHash tzOffsetMinutes =>
     let next := State.applyBootstrap model data initialHash
-    let next := { next with pollingActive := true }
+    let next := { next with pollingActive := true, tzOffsetMinutes }
     let dirs :=
       [runTask "apply-theme" (taskUnit (Api.hostApplyColorScheme next.colorScheme)),
        runTask "set-hash" (taskUnit (Api.hostSetHash (Util.routeHash next.route next.channels) true)),
@@ -224,6 +225,9 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
       statuses := data.statuses
       recentDms := data.recentDms
       unreadIds := data.unreadIds
+      unreadStreamEntries := data.unreadStreamEntries
+      unreadDmEntries := data.unreadDmEntries
+      unreadMentionIds := data.unreadMentionIds
       starredIds := data.starredIds
       drafts := data.drafts
       scheduledMessages := data.scheduledMessages
@@ -306,21 +310,28 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
   | .selectRail tab =>
     match tab with
     | .home =>
-      let next := { model with railTab := .home, mobileShowSidebar := false }
-      let route := match model.route with
-        | .channel _ _ => model.route
-        | _ => State.defaultRoute model
-      navigateTo next route true
+      if model.mobileShowSidebar then
+        .stay { model with railTab := .home, mobileSearchOpen := false }
+      else
+        let next := { model with railTab := .home, mobileShowSidebar := false }
+        let route := match model.route with
+          | .channel _ _ => model.route
+          | _ => State.defaultRoute model
+        navigateTo next route true
     | .dms =>
-      let next := { model with railTab := .dms, mobileShowSidebar := false }
-      match model.recentDms[0]? with
-      | some recent =>
-        let step := navigateTo next (.dm recent.userIds) true
-        { step with plan := ⟨step.plan.directives ++ loadDmPreviewsDirective step.state⟩ }
-      | none =>
-        -- Open DM sidebar + New Message if no DMs yet
-        { state := { next with newMessageActive := true, newMessageRecipients := #[] }
-          plan := ⟨loadDmPreviewsDirective next⟩ }
+      if model.mobileShowSidebar then
+        let next := { model with railTab := .dms, mobileSearchOpen := false }
+        { state := next, plan := ⟨loadDmPreviewsDirective next⟩ }
+      else
+        let next := { model with railTab := .dms, mobileShowSidebar := false }
+        match model.recentDms[0]? with
+        | some recent =>
+          let step := navigateTo next (.dm recent.userIds) true
+          { step with plan := ⟨step.plan.directives ++ loadDmPreviewsDirective step.state⟩ }
+        | none =>
+          -- Open DM sidebar + New Message if no DMs yet
+          { state := { next with newMessageActive := true, newMessageRecipients := #[] }
+            plan := ⟨loadDmPreviewsDirective next⟩ }
     | .mentions => navigateTo { model with railTab := .mentions } .mentions true
     | .saved => navigateTo { model with railTab := .saved } .saved true
     | .drafts => navigateTo { model with railTab := .drafts } .drafts true
@@ -570,6 +581,18 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
 
   | .newMessageInput input =>
     .stay { model with newMessageInput := Forms.reduce {} model.newMessageInput input }
+
+  | .pickFirstNewMessageSuggestion =>
+    let suggestions : Array State.NewMsgSuggestion := State.newMessageSuggestions model (editingText model.newMessageInput)
+    match suggestions[0]? with
+    | some (State.NewMsgSuggestion.channel ch) =>
+      let cleared := { model with newMessageActive := false, newMessageRecipients := #[], newMessageInput := replaceText model.newMessageInput "" }
+      navigateTo cleared (.channel ch.id none) true
+    | some (State.NewMsgSuggestion.user u) =>
+      let recips := Util.sortDedupNat (model.newMessageRecipients.push u.id)
+      let next := { model with newMessageRecipients := recips, newMessageInput := replaceText model.newMessageInput "" }
+      navigateTo next (.dm recips) true (keepNewMessage := true)
+    | none => .stay model
 
   | .pickNewMessageChannel streamId =>
     let cleared := { model with newMessageActive := false, newMessageRecipients := #[], newMessageInput := replaceText model.newMessageInput "" }

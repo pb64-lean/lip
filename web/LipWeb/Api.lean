@@ -476,6 +476,15 @@ def hostCopyText (text : String) : Task AppEffects Bool :=
 def hostRedirect (url : String) : Task AppEffects Unit :=
   (callHostJson "lip.nav.redirect" (toJson url)).bind fun _ => .pure ()
 
+def hostGetTzOffsetMinutes : Task AppEffects Int :=
+  (callHostJson "lip.time.tzOffsetMinutes" Json.null).bind fun res =>
+    .pure <| match res with
+      | .ok raw =>
+        match Json.parse raw with
+        | .ok j => JsonCodec.getInt (Json.mkObj [("v", j)]) "v" 0
+        | .error _ => 0
+      | .error _ => 0
+
 def sleepMs (ms : UInt64) : Task AppEffects Unit :=
   liftBrowser <| (Web.Wasm.Browser.sleep ms).bind fun _ => .pure ()
 

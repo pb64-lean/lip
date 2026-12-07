@@ -30,6 +30,8 @@ structure Channel where
   subscribers : Array Nat := #[]
   subscribed : Bool := false
   firstMessageId : Option Nat := none
+  creatorId : Option Nat := none
+  dateCreated : Nat := 0
   deriving BEq, Repr, Inhabited
 
 structure Reaction where
@@ -228,6 +230,9 @@ structure BootstrapData where
   statuses : Array (Nat × UserStatus)
   recentDms : Array RecentDm
   unreadIds : Array Nat
+  unreadStreamEntries : Array (Nat × Array Nat) := #[]
+  unreadDmEntries : Array (String × Array Nat) := #[]
+  unreadMentionIds : Array Nat := #[]
   starredIds : Array Nat
   drafts : Array Draft
   scheduledMessages : Array ScheduledMessage
@@ -268,6 +273,9 @@ structure Model where
   feedFoundNewest : Bool := true
   feedError : String := ""
   unreadIds : Array Nat := #[]
+  unreadStreamEntries : Array (Nat × Array Nat) := #[]
+  unreadDmEntries : Array (String × Array Nat) := #[]
+  unreadMentionIds : Array Nat := #[]
   starredIds : Array Nat := #[]
   recentDms : Array RecentDm := #[]
   dmPreviews : Array (Nat × Message) := #[]
@@ -305,6 +313,7 @@ structure Model where
   uploading : Bool := false
   localSeq : Nat := 0
   serverTimestamp : Nat := 0
+  tzOffsetMinutes : Int := 0
   settingsFullName : Forms.EditingState := textEditing ""
   settingsStatusText : Forms.EditingState := textEditing ""
   settingsOldPw : Forms.EditingState := textEditing ""

@@ -90,6 +90,8 @@ def decodeChannel (j : Json) (subscribed : Bool) : Option Channel :=
     subscribers := getNatArr j "subscribers"
     subscribed
     firstMessageId := getOptNat j "first_message_id"
+    creatorId := getOptNat j "creator_id"
+    dateCreated := getNat j "date_created" 0
   }
 
 def decodeReaction (j : Json) : Option Reaction :=
@@ -211,16 +213,51 @@ def decodePresenceMap (j : Json) (users : Array UserProfile) : Array (Nat × Use
         out := out.push (uid, { status, timestamp := ts })
   return out
 
-def decodeUnreadIds (unreadObj : Json) : Array Nat := Id.run do
-  let mut ids : Array Nat := #[]
+private def addBucketIds [BEq α] [Inhabited α] (buckets : Array (α × Array Nat)) (key : α) (ids : Array Nat) :
+    Array (α × Array Nat) :=
+  if ids.isEmpty then buckets
+  else match buckets.findIdx? (fun (k, _) => k == key) with
+    | some idx =>
+      let (k, cur) := buckets[idx]!
+      buckets.set! idx (k, Util.sortDedupNat (cur ++ ids))
+    | none =>
+      buckets.push (key, Util.sortDedupNat ids)
+
+def decodeUnreadBreakdown (selfUserId : Nat) (unreadObj : Json) :
+    Array Nat × Array (Nat × Array Nat) × Array (String × Array Nat) × Array Nat := Id.run do
+  let mut allIds : Array Nat := #[]
+  let mut streamBuckets : Array (Nat × Array Nat) := #[]
+  let mut dmBuckets : Array (String × Array Nat) := #[]
   for entry in getArr unreadObj "streams" do
-    ids := ids ++ getNatArr entry "unread_message_ids"
+    let sid := getNat entry "stream_id" 0
+    let ids := getNatArr entry "unread_message_ids"
+    allIds := allIds ++ ids
+    if sid != 0 then
+      streamBuckets := addBucketIds streamBuckets sid ids
   for entry in getArr unreadObj "pms" do
-    ids := ids ++ getNatArr entry "unread_message_ids"
+    let peer :=
+      let o := getNat entry "other_user_id" 0
+      if o != 0 then o else getNat entry "sender_id" 0
+    let ids := getNatArr entry "unread_message_ids"
+    allIds := allIds ++ ids
+    if peer != 0 then
+      let key := Util.dmKey #[peer]
+      dmBuckets := addBucketIds dmBuckets key ids
   for entry in getArr unreadObj "huddles" do
-    ids := ids ++ getNatArr entry "unread_message_ids"
-  ids := ids ++ getNatArr unreadObj "mentions"
-  return Util.sortDedupNat ids
+    let rawStr := getStr entry "user_ids_string"
+    let parsed := ((rawStr.splitOn ",").filterMap (fun s => (Util.trimStr s).toNat?)).toArray
+    let ids := getNatArr entry "unread_message_ids"
+    allIds := allIds ++ ids
+    if !parsed.isEmpty then
+      let others := Util.dmOtherIds selfUserId parsed
+      let key := Util.dmKey others
+      dmBuckets := addBucketIds dmBuckets key ids
+  let mentionIds := Util.sortDedupNat (getNatArr unreadObj "mentions")
+  allIds := allIds ++ mentionIds
+  return (Util.sortDedupNat allIds, streamBuckets, dmBuckets, mentionIds)
+
+def decodeUnreadIds (unreadObj : Json) : Array Nat :=
+  (decodeUnreadBreakdown 0 unreadObj).1
 
 def decodeBootstrap (root : Json) : Except String BootstrapData := do
   let stateData := match root.getObjVal? "state_data" with
@@ -259,13 +296,15 @@ def decodeBootstrap (root : Json) : Except String BootstrapData := do
             emojiCode := getStr v "emoji_code"
           })
     return out
+  let selfUserId := getNat stateData "user_id" 0
   let recentDms := (getArr stateData "recent_private_conversations").filterMap fun item =>
     let ids := Util.sortDedupNat (getNatArr item "user_ids")
     let maxId := getNat item "max_message_id" 0
     if ids.isEmpty then none else some { userIds := ids, maxMessageId := maxId }
-  let unreadIds := match stateData.getObjVal? "unread_msgs" with
-    | .ok obj => decodeUnreadIds obj
-    | .error _ => #[]
+  let (unreadIds, unreadStreamEntries, unreadDmEntries, unreadMentionIds) :=
+    match stateData.getObjVal? "unread_msgs" with
+    | .ok obj => decodeUnreadBreakdown selfUserId obj
+    | .error _ => (#[], #[], #[], #[])
   let starredIds := Util.sortDedupNat (getNatArr stateData "starred_messages")
   let drafts := (getArr stateData "drafts").filterMap decodeDraft
   let scheduledMessages := (getArr stateData "scheduled_messages").filterMap decodeScheduled
@@ -278,7 +317,7 @@ def decodeBootstrap (root : Json) : Except String BootstrapData := do
     realmDescription := getStr stateData "realm_description"
     queueId := getStr stateData "queue_id"
     lastEventId := getInt stateData "last_event_id" (-1)
-    selfUserId := getNat stateData "user_id" 0
+    selfUserId
     selfEmail := getStr stateData "email"
     selfFullName := getStr stateData "full_name"
     selfIsAdmin := getBool stateData "is_admin" false || getBool stateData "is_owner" false
@@ -290,6 +329,9 @@ def decodeBootstrap (root : Json) : Except String BootstrapData := do
     statuses
     recentDms
     unreadIds
+    unreadStreamEntries
+    unreadDmEntries
+    unreadMentionIds
     starredIds
     drafts
     scheduledMessages

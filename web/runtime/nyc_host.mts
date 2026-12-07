@@ -85,6 +85,7 @@ export default function createNycHost(scope: { defer(cleanup: () => void): unkno
         window.location.assign(url);
         return "true";
       }],
+      ["lip.time.tzOffsetMinutes", () => JSON.stringify(new Date().getTimezoneOffset())],
     ]),
   };
 }

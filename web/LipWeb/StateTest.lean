@@ -165,10 +165,55 @@ def testEventReduction : IO Unit := do
   assertEq "scheduled added" m6.scheduledMessages.size 1
   assertEq "scheduled content" (m6.scheduledMessages[0]!.content) "Later note"
 
+def testBootstrapUnreadsAndTimezone : IO Unit := do
+  let bootJson := Json.mkObj [
+    ("csrf_token", toJson "tok"),
+    ("realm_name", toJson "NYC Lean Chat"),
+    ("state_data", Json.mkObj [
+      ("user_id", toJson (1 : Nat)),
+      ("email", toJson "alice@nyc.lean"),
+      ("full_name", toJson "Alice Admin"),
+      ("subscriptions", Json.arr #[
+        Json.mkObj [("stream_id", toJson (1 : Nat)), ("name", toJson "general"), ("creator_id", toJson (1 : Nat)), ("date_created", toJson (1765070000 : Nat))],
+        Json.mkObj [("stream_id", toJson (3 : Nat)), ("name", toJson "events")]
+      ]),
+      ("unread_msgs", Json.mkObj [
+        ("streams", Json.arr #[Json.mkObj [("stream_id", toJson (3 : Nat)), ("topic", toJson ""), ("unread_message_ids", toJson #[50])]]),
+        ("pms", Json.arr #[Json.mkObj [("other_user_id", toJson (2 : Nat)), ("sender_id", toJson (2 : Nat)), ("unread_message_ids", toJson #[51])]]),
+        ("huddles", Json.arr #[Json.mkObj [("user_ids_string", toJson "1,2,3"), ("unread_message_ids", toJson #[52])]]),
+        ("mentions", toJson #[50])
+      ])
+    ])
+  ]
+  match JsonCodec.decodeBootstrap bootJson with
+  | .error e => throw (IO.userError s!"decodeBootstrap failed: {e}")
+  | .ok b =>
+    let m := State.applyBootstrap {} b ""
+    assertEq "unopened channel unread" (State.channelUnreadCount m 3) 1
+    assertEq "1:1 dm unread" (State.dmUnreadCount m #[2]) 1
+    assertEq "huddle dm unread" (State.dmUnreadCount m #[2, 3]) 1
+    assertEq "total dm unreads" (State.totalDmUnreads m) 2
+    assertEq "mention unreads" (State.totalMentionUnreads m) 1
+    assertEq "channel creator" (m.channels.find? (·.id == 1) |>.bind (·.creatorId)) (some 1)
+    let readEv := Json.mkObj [
+      ("id", toJson (1 : Int)),
+      ("type", toJson "update_message_flags"),
+      ("op", toJson "add"),
+      ("flag", toJson "read"),
+      ("messages", toJson #[52])
+    ]
+    let m2 := State.applyEvent m readEv
+    assertEq "huddle unread cleared" (State.dmUnreadCount m2 #[2, 3]) 0
+    assertEq "remaining dm unreads" (State.totalDmUnreads m2) 1
+  -- Timezone offset check: 2026-12-07 06:33 UTC -> 1:33 AM at EST (tzOffsetMinutes = 300)
+  assertEq "utc formatTime" (Util.formatTime 1796625180 0) "6:33 AM"
+  assertEq "est formatTime" (Util.formatTime 1796625180 300) "1:33 AM"
+
 def main : IO Unit := do
   testHashRouting
   testThreadTopicGeneration
   testThreadCollapsing
   testMultipartBuilder
   testEventReduction
+  testBootstrapUnreadsAndTimezone
   IO.println "LipWeb.StateTest passed!"

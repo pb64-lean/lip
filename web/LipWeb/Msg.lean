@@ -10,7 +10,7 @@ open Lean Web
 inductive Msg where
   | noop
   -- Lifecycle & Event Loop
-  | bootstrapDone (result : Except Api.ApiFailure BootstrapData) (initialHash : String)
+  | bootstrapDone (result : Except Api.ApiFailure BootstrapData) (initialHash : String) (tzOffsetMinutes : Int)
   | reRegisterDone (result : Except Api.ApiFailure BootstrapData)
   | pollDone (result : Except Api.ApiFailure (Array Json))
   | pollRetryTick
@@ -58,6 +58,7 @@ inductive Msg where
   | openNewMessage
   | closeNewMessage
   | newMessageInput (input : Forms.Input)
+  | pickFirstNewMessageSuggestion
   | pickNewMessageChannel (streamId : Nat)
   | addNewMessageRecipient (userId : Nat)
   | removeNewMessageRecipient (userId : Nat)

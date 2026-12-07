@@ -231,7 +231,7 @@ def emojiCatalog : Array (String × String × String) := #[
 ]
 
 def quickReactions : Array (String × String × String) :=
-  #[("thumbs_up", "1f44d", "👍"), ("heart", "2764", "❤️"), ("tada", "1f389", "🎉")]
+  #[("tada", "1f389", "🎉"), ("thumbs_up", "1f44d", "👍"), ("slightly_smiling_face", "1f642", "🙂")]
 
 def emojiGlyph (emojiName emojiCode : String) : String :=
   if let some (_, _, g) := emojiCatalog.find? (fun (n, c, _) => n == emojiName || c == emojiCode) then
@@ -319,34 +319,50 @@ def unixToUtcParts (ts : Nat) : Nat × Nat × Nat × Nat × Nat :=
   let minute := (rem % 3600) / 60
   (year.toNat, m.toNat, d.toNat, hour, minute)
 
-def dayKey (ts : Nat) : Nat := ts / 86400
+/-- Adjust unix seconds by JavaScript `Date.getTimezoneOffset()` minutes (minutes west of UTC). -/
+def localUnix (ts : Nat) (tzOffsetMinutes : Int := 0) : Nat :=
+  let shifted : Int := Int.ofNat ts - tzOffsetMinutes * 60
+  if shifted < 0 then 0 else shifted.toNat
 
-def formatTime (ts : Nat) : String :=
+def dayKey (ts : Nat) (tzOffsetMinutes : Int := 0) : Nat :=
+  localUnix ts tzOffsetMinutes / 86400
+
+def formatTime (ts : Nat) (tzOffsetMinutes : Int := 0) : String :=
   if ts == 0 then ""
   else
-    let (_, _, _, hour, minute) := unixToUtcParts ts
+    let (_, _, _, hour, minute) := unixToUtcParts (localUnix ts tzOffsetMinutes)
     let suffix := if hour >= 12 then "PM" else "AM"
     let h12 := if hour % 12 == 0 then 12 else hour % 12
     s!"{h12}:{twoDigits minute} {suffix}"
 
-def formatDateDivider (ts : Nat) : String :=
+def formatLongDate (ts : Nat) (tzOffsetMinutes : Int := 0) : String :=
+  if ts == 0 then ""
+  else
+    let (year, month, day, _, _) := unixToUtcParts (localUnix ts tzOffsetMinutes)
+    s!"{monthName month} {day}, {year}"
+
+def formatDateDivider (ts : Nat) (tzOffsetMinutes : Int := 0) : String :=
   if ts == 0 then "Today"
   else
-    let (_, month, day, _, _) := unixToUtcParts ts
-    s!"{weekdayName ts}, {monthName month} {day}"
+    let localTs := localUnix ts tzOffsetMinutes
+    let (_, month, day, _, _) := unixToUtcParts localTs
+    s!"{weekdayName localTs}, {monthName month} {day}"
 
-def formatShortDateTime (ts : Nat) : String :=
+def formatShortDateTime (ts : Nat) (tzOffsetMinutes : Int := 0) : String :=
   if ts == 0 then ""
   else
-    let (_, month, day, _, _) := unixToUtcParts ts
-    s!"{shortMonthName month} {day}, {formatTime ts}"
+    let localTs := localUnix ts tzOffsetMinutes
+    let (_, month, day, _, _) := unixToUtcParts localTs
+    s!"{shortMonthName month} {day}, {formatTime ts tzOffsetMinutes}"
 
-def formatRelativeDmTime (ts nowTs : Nat) : String :=
+def formatRelativeDmTime (ts nowTs : Nat) (tzOffsetMinutes : Int := 0) : String :=
   if ts == 0 then ""
-  else if nowTs > 0 && dayKey ts == dayKey nowTs then formatTime ts
-  else if nowTs > 86400 && dayKey ts + 1 == dayKey nowTs then "Yesterday"
+  else if nowTs > 0 && dayKey ts tzOffsetMinutes == dayKey nowTs tzOffsetMinutes then
+    formatTime ts tzOffsetMinutes
+  else if nowTs > 86400 && dayKey ts tzOffsetMinutes + 1 == dayKey nowTs tzOffsetMinutes then
+    "Yesterday"
   else
-    let (_, month, day, _, _) := unixToUtcParts ts
+    let (_, month, day, _, _) := unixToUtcParts (localUnix ts tzOffsetMinutes)
     s!"{shortMonthName month} {day}"
 
 def isImageFile (filename : String) : Bool :=

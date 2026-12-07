@@ -11,6 +11,7 @@ def document : Web.Render.Document :=
     head :=
       .link (Web.Render.Document.Link.icon "/static/favicon.svg" (some "image/svg+xml")) ::
       .stylesheet "/static/fonts.css" ::
+      .stylesheet "/static/emoji.css" ::
       base.head
   }
 

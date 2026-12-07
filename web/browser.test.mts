@@ -287,14 +287,15 @@ test("NYC Lean Chat lean-wasm frontend: full multi-user E2E workflow", { timeout
     await alice.locator("#right-sidebar").waitFor();
     await alice.screenshot({ path: join(shotsDir, "desktop-dark-members.png") });
 
-    // 10. Mobile <768px viewport + floating pill rail + FAB screenshot
+    // 10. Mobile <768px viewport: chat view hides pill/FAB, sidebar shows floating pill rail + FAB
     await alice.setViewportSize({ width: 390, height: 844 });
     await alice.locator("#right-sidebar .slack-thread-close").click();
     await alice.locator("#right-sidebar").waitFor({ state: "detached" });
-    await alice.locator(".nyc-mobile-fab").waitFor({ state: "visible" });
+    await alice.locator(".nyc-mobile-fab").waitFor({ state: "hidden" });
     await alice.screenshot({ path: join(shotsDir, "mobile-390.png") });
     await alice.locator(".nyc-mobile-back-btn").click();
     await alice.locator("#left-sidebar").waitFor({ state: "visible" });
+    await alice.locator(".nyc-mobile-fab").waitFor({ state: "visible" });
     await alice.screenshot({ path: join(shotsDir, "mobile-sidebar-390.png") });
 
     // Assert zero console/page/CSP errors across both users

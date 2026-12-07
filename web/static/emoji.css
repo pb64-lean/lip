@@ -1,0 +1,65 @@
+/* Google color emoji spritesheet (matching Zulip / NYC Lean Chat) */
+
+div.emoji,
+span.emoji {
+  display: inline-block;
+  width: 20px;
+  height: 20px;
+  vertical-align: -4px;
+  background-image: url("/static/images/emoji-google.webp");
+  background-size: 6200.000%;
+  background-repeat: no-repeat;
+  text-indent: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.nyc-reaction-pill .emoji {
+  width: 17px;
+  height: 17px;
+  vertical-align: middle;
+}
+
+.nyc-action-btn .emoji {
+  width: 18px;
+  height: 18px;
+  vertical-align: middle;
+}
+
+.nyc-emoji-cell .emoji {
+  width: 22px;
+  height: 22px;
+  vertical-align: middle;
+}
+
+.emoji-1f44d { background-position: 19.672% 100.000%; }
+.emoji-1f44e { background-position: 21.311% 8.197%; }
+.emoji-1f604 { background-position: 52.459% 83.607%; }
+.emoji-1f600 { background-position: 52.459% 77.049%; }
+.emoji-1f642 { background-position: 54.098% 91.803%; }
+.emoji-1f606 { background-position: 52.459% 86.885%; }
+.emoji-1f602 { background-position: 52.459% 80.328%; }
+.emoji-1f609 { background-position: 52.459% 91.803%; }
+.emoji-1f60d { background-position: 52.459% 98.361%; }
+.emoji-2764 { background-position: 98.361% 75.410%; }
+.emoji-1f499 { background-position: 45.902% 16.393%; }
+.emoji-1f525 { background-position: 49.180% 49.180%; }
+.emoji-1f389 { background-position: 11.475% 21.311%; }
+.emoji-1f64c { background-position: 57.377% 16.393%; }
+.emoji-1f44f { background-position: 21.311% 18.033%; }
+.emoji-1f44b { background-position: 19.672% 80.328%; }
+.emoji-1f680 { background-position: 57.377% 95.082%; }
+.emoji-1f440 { background-position: 19.672% 3.279%; }
+.emoji-1f914 { background-position: 63.934% 68.852%; }
+.emoji-2705 { background-position: 96.721% 100.000%; }
+.emoji-2714 { background-position: 98.361% 45.902%; }
+.emoji-274c { background-position: 98.361% 60.656%; }
+.emoji-26a0 { background-position: 96.721% 19.672%; }
+.emoji-1f4af { background-position: 45.902% 60.656%; }
+.emoji-1f622 { background-position: 54.098% 31.148%; }
+.emoji-1f62d { background-position: 54.098% 49.180%; }
+.emoji-1f64f { background-position: 57.377% 85.246%; }
+.emoji-1f641 { background-position: 54.098% 86.885%; }
+.emoji-1f60e { background-position: 52.459% 100.000%; }
+.emoji-1f44c { background-position: 19.672% 90.164%; }

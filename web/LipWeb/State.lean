@@ -55,6 +55,13 @@ def dmLabel (model : Model) (userIds : Array Nat) : String :=
   let targets := if others.isEmpty then #[model.selfUserId] else others
   String.intercalate ", " (targets.toList.map (userName model))
 
+def dmHeaderLabel (model : Model) (userIds : Array Nat) : String :=
+  let others := userIds.filter (· != model.selfUserId)
+  let targets := if others.isEmpty then #[model.selfUserId] else others
+  match targets.toList.map (userName model) with
+  | [a, b] => s!"{a} and {b}"
+  | names => String.intercalate ", " names
+
 def mergeMessages (existing incoming : Array Message) : Array Message := Id.run do
   let mut merged := existing
   for msg in incoming do
@@ -129,23 +136,37 @@ def visibleFeedMessages (model : Model) : Array Message :=
   | _ => msgs
 
 def channelUnreadCount (model : Model) (streamId : Nat) : Nat :=
-  (model.messages.filter fun m =>
+  let fromBuckets := (model.unreadStreamEntries.find? (·.1 == streamId)).map (·.2.size) |>.getD 0
+  if fromBuckets > 0 then fromBuckets
+  else (model.messages.filter fun m =>
     m.msgType == "stream" && m.streamId == some streamId && model.unreadIds.contains m.id).size
 
 def dmUnreadCount (model : Model) (otherIds : Array Nat) : Nat :=
   let key := Util.dmKey otherIds
-  (model.messages.filter fun m =>
+  let fromBuckets := (model.unreadDmEntries.find? (·.1 == key)).map (·.2.size) |>.getD 0
+  if fromBuckets > 0 then fromBuckets
+  else (model.messages.filter fun m =>
     m.msgType == "private" &&
       Util.dmKey (Util.dmOtherIds model.selfUserId m.dmUserIds) == key &&
       model.unreadIds.contains m.id).size
 
 def totalDmUnreads (model : Model) : Nat :=
-  (model.messages.filter fun m =>
+  let fromBuckets := model.unreadDmEntries.foldl (init := 0) fun acc (_, ids) => acc + ids.size
+  if fromBuckets > 0 then fromBuckets
+  else (model.messages.filter fun m =>
     m.msgType == "private" && model.unreadIds.contains m.id).size
 
 def totalMentionUnreads (model : Model) : Nat :=
-  (model.messages.filter fun m =>
+  if !model.unreadMentionIds.isEmpty then model.unreadMentionIds.size
+  else (model.messages.filter fun m =>
     m.flags.contains "mentioned" && model.unreadIds.contains m.id).size
+
+def totalAllUnreads (model : Model) : Nat :=
+  let streamTotal := model.unreadStreamEntries.foldl (init := 0) fun acc (sid, ids) =>
+    match findChannel model sid with
+    | some ch => if ch.isMuted then acc else acc + ids.size
+    | none => acc + ids.size
+  streamTotal + totalDmUnreads model
 
 def dmPreviewMessage (model : Model) (otherIds : Array Nat) : Option Message :=
   let key := Util.dmKey otherIds
@@ -173,18 +194,19 @@ def newMessageSuggestions (model : Model) (rawQuery : String) : Array NewMsgSugg
   let forceUser := q.startsWith "@"
   let needle := if forceChannel || forceUser then (q.drop 1).toString else q
   let mut out : Array NewMsgSuggestion := #[]
-  if !forceUser && model.newMessageRecipients.isEmpty then
-    for ch in subscribedChannels model do
-      if needle.isEmpty || Util.containsCI ch.name needle || Util.containsCI ch.description needle then
-        out := out.push (.channel ch)
   if !forceChannel then
     let activeUsers := (model.users.filter fun u =>
-      u.isActive && !u.isBot && !model.newMessageRecipients.contains u.id)
+      u.isActive && !u.isBot && !model.newMessageRecipients.contains u.id &&
+        !(needle.isEmpty && u.id == model.selfUserId))
       |>.qsort (fun a b => a.fullName.toLower < b.fullName.toLower)
     for u in activeUsers do
       if needle.isEmpty || Util.containsCI u.fullName needle || Util.containsCI u.email needle then
         out := out.push (.user u)
-  return out.extract 0 (min out.size 8)
+  if !forceUser && model.newMessageRecipients.isEmpty then
+    for ch in subscribedChannels model do
+      if needle.isEmpty || Util.containsCI ch.name needle || Util.containsCI ch.description needle then
+        out := out.push (.channel ch)
+  return out.extract 0 (min out.size 10)
 
 def messageMatchesRoute (model : Model) (msg : Message) : Bool :=
   match model.route with
@@ -221,6 +243,21 @@ def removeNat (xs : Array Nat) (val : Nat) : Array Nat :=
 def addNatUnique (xs : Array Nat) (val : Nat) : Array Nat :=
   if xs.contains val then xs else xs.push val
 
+private def bucketAdd [BEq α] [Inhabited α] (buckets : Array (α × Array Nat)) (key : α) (msgId : Nat) :
+    Array (α × Array Nat) :=
+  match buckets.findIdx? (fun (k, _) => k == key) with
+  | some idx =>
+    let (k, ids) := buckets[idx]!
+    buckets.set! idx (k, addNatUnique ids msgId)
+  | none =>
+    buckets.push (key, #[msgId])
+
+private def bucketRemoveMany [BEq α] (buckets : Array (α × Array Nat)) (rmIds : Array Nat) :
+    Array (α × Array Nat) :=
+  buckets.filterMap fun (k, ids) =>
+    let kept := ids.filter (fun id => !rmIds.contains id)
+    if kept.isEmpty then none else some (k, kept)
+
 def applyBootstrap (model : Model) (b : BootstrapData) (initialHash : String) : Model :=
   let base : Model := {
     model with
@@ -243,6 +280,9 @@ def applyBootstrap (model : Model) (b : BootstrapData) (initialHash : String) : 
     statuses := b.statuses
     recentDms := b.recentDms
     unreadIds := b.unreadIds
+    unreadStreamEntries := b.unreadStreamEntries
+    unreadDmEntries := b.unreadDmEntries
+    unreadMentionIds := b.unreadMentionIds
     starredIds := b.starredIds
     drafts := b.drafts
     scheduledMessages := b.scheduledMessages
@@ -278,10 +318,28 @@ def applyEvent (model : Model) (ev : Json) : Model :=
         if messageMatchesRoute model msg && !model.feedMessageIds.contains msg.id then
           model.feedMessageIds.push msg.id
         else model.feedMessageIds
+      let isUnread := !(msg.flags.contains "read" || msg.senderId == model.selfUserId)
       let unreadIds :=
-        if msg.flags.contains "read" || msg.senderId == model.selfUserId then
-          removeNat model.unreadIds msg.id
-        else addNatUnique model.unreadIds msg.id
+        if isUnread then addNatUnique model.unreadIds msg.id
+        else removeNat model.unreadIds msg.id
+      let unreadStreamEntries :=
+        if isUnread && msg.msgType == "stream" then
+          match msg.streamId with
+          | some sid => bucketAdd model.unreadStreamEntries sid msg.id
+          | none => model.unreadStreamEntries
+        else if !isUnread then bucketRemoveMany model.unreadStreamEntries #[msg.id]
+        else model.unreadStreamEntries
+      let unreadDmEntries :=
+        if isUnread && msg.msgType == "private" then
+          let key := Util.dmKey (Util.dmOtherIds model.selfUserId msg.dmUserIds)
+          bucketAdd model.unreadDmEntries key msg.id
+        else if !isUnread then bucketRemoveMany model.unreadDmEntries #[msg.id]
+        else model.unreadDmEntries
+      let unreadMentionIds :=
+        if isUnread && (msg.flags.contains "mentioned" || msg.flags.contains "wildcard_mentioned") then
+          addNatUnique model.unreadMentionIds msg.id
+        else if !isUnread then removeNat model.unreadMentionIds msg.id
+        else model.unreadMentionIds
       let starredIds :=
         if msg.flags.contains "starred" then addNatUnique model.starredIds msg.id
         else model.starredIds
@@ -295,7 +353,9 @@ def applyEvent (model : Model) (ev : Json) : Model :=
           { tp with messages := mergeMessages tp.messages #[msg] }
         else tp
       let typingUsers := model.typingUsers.filter (·.senderId != msg.senderId)
-      { model with messages, feedMessageIds, unreadIds, starredIds, recentDms, threadPanel, typingUsers }
+      { model with
+        messages, feedMessageIds, unreadIds, unreadStreamEntries, unreadDmEntries, unreadMentionIds,
+        starredIds, recentDms, threadPanel, typingUsers }
   | "update_message" =>
     let msgIds :=
       let arr := JsonCodec.getNatArr ev "message_ids"
@@ -348,9 +408,14 @@ def applyEvent (model : Model) (ev : Json) : Model :=
     let messages := model.messages.filter keep
     let feedMessageIds := model.feedMessageIds.filter (fun id => !msgIds.contains id)
     let unreadIds := model.unreadIds.filter (fun id => !msgIds.contains id)
+    let unreadStreamEntries := bucketRemoveMany model.unreadStreamEntries msgIds
+    let unreadDmEntries := bucketRemoveMany model.unreadDmEntries msgIds
+    let unreadMentionIds := model.unreadMentionIds.filter (fun id => !msgIds.contains id)
     let starredIds := model.starredIds.filter (fun id => !msgIds.contains id)
     let threadPanel := model.threadPanel.map fun tp => { tp with messages := tp.messages.filter keep }
-    { model with messages, feedMessageIds, unreadIds, starredIds, threadPanel }
+    { model with
+      messages, feedMessageIds, unreadIds, unreadStreamEntries, unreadDmEntries, unreadMentionIds,
+      starredIds, threadPanel }
   | "reaction" =>
     let op := JsonCodec.getStr ev "op"
     let msgId := JsonCodec.getNat ev "message_id" 0
@@ -378,12 +443,32 @@ def applyEvent (model : Model) (ev : Json) : Model :=
       else if op == "add" then
         if m.flags.contains flag then m else { m with flags := m.flags.push flag }
       else { m with flags := m.flags.filter (· != flag) }
-    let unreadIds :=
+    let (unreadIds, unreadStreamEntries, unreadDmEntries, unreadMentionIds) :=
       if flag == "read" then
-        if all && op == "add" then #[]
-        else if op == "add" then model.unreadIds.filter (fun id => !ids.contains id)
-        else ids.foldl addNatUnique model.unreadIds
-      else model.unreadIds
+        if all && op == "add" then (#[], #[], #[], #[])
+        else if op == "add" then
+          (model.unreadIds.filter (fun id => !ids.contains id),
+           bucketRemoveMany model.unreadStreamEntries ids,
+           bucketRemoveMany model.unreadDmEntries ids,
+           model.unreadMentionIds.filter (fun id => !ids.contains id))
+        else
+          let uIds := ids.foldl addNatUnique model.unreadIds
+          let (uS, uD, uM) := ids.foldl (init := (model.unreadStreamEntries, model.unreadDmEntries, model.unreadMentionIds))
+            fun (sAcc, dAcc, mAcc) id =>
+              match findMessage model id with
+              | none => (sAcc, dAcc, mAcc)
+              | some m =>
+                let sAcc := if m.msgType == "stream" then
+                  match m.streamId with | some sid => bucketAdd sAcc sid id | none => sAcc
+                  else sAcc
+                let dAcc := if m.msgType == "private" then
+                  bucketAdd dAcc (Util.dmKey (Util.dmOtherIds model.selfUserId m.dmUserIds)) id
+                  else dAcc
+                let mAcc := if m.flags.contains "mentioned" || m.flags.contains "wildcard_mentioned" then
+                  addNatUnique mAcc id else mAcc
+                (sAcc, dAcc, mAcc)
+          (uIds, uS, uD, uM)
+      else (model.unreadIds, model.unreadStreamEntries, model.unreadDmEntries, model.unreadMentionIds)
     let starredIds :=
       if flag == "starred" then
         if op == "add" then ids.foldl addNatUnique model.starredIds
@@ -393,6 +478,9 @@ def applyEvent (model : Model) (ev : Json) : Model :=
       messages := model.messages.map updateFlag
       threadPanel := model.threadPanel.map fun tp => { tp with messages := tp.messages.map updateFlag }
       unreadIds
+      unreadStreamEntries
+      unreadDmEntries
+      unreadMentionIds
       starredIds }
   | "typing" =>
     let op := JsonCodec.getStr ev "op"

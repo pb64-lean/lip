@@ -167,6 +167,7 @@ wasm_application(
         "extension:lip.dom.applyColorScheme",
         "extension:lip.clipboard.writeText",
         "extension:lip.nav.redirect",
+        "extension:lip.time.tzOffsetMinutes",
     ],
     declaration = "LipWeb.settings",
     deps = [":Main"],

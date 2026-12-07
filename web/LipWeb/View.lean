@@ -36,53 +36,112 @@ private def btn (className : String) (m : Msg) (children : List (Html Msg))
   let ev := if stopProp then onClickStop m else onClick m
   el "button" (attr "type" "button" :: cls className :: extraAttrs) [ev] children
 
-private def svgIcon (viewBox : String) (paths : List String) (size : Nat := 18) : Html Msg :=
+private def svgIcon (viewBox : String) (paths : List String) (size : Nat := 18)
+    (strokeWidth : String := "1.75") : Html Msg :=
   let pathNodes := paths.map fun d =>
     .element ⟨.svg, "path"⟩ [attr "d" d] [] [] []
   .element ⟨.svg, "svg"⟩
     [attr "viewBox" viewBox, attr "width" (toString size), attr "height" (toString size),
-     attr "fill" "none", attr "stroke" "currentColor", attr "stroke-width" "2",
+     attr "fill" "none", attr "stroke" "currentColor", attr "stroke-width" strokeWidth,
      attr "stroke-linecap" "round", attr "stroke-linejoin" "round", attr "aria-hidden" "true"]
     [] [] pathNodes
 
+private def svgFilled (viewBox : String) (paths : List String) (size : Nat := 18) : Html Msg :=
+  let pathNodes := paths.map fun d =>
+    .element ⟨.svg, "path"⟩ [attr "d" d] [] [] []
+  .element ⟨.svg, "svg"⟩
+    [attr "viewBox" viewBox, attr "width" (toString size), attr "height" (toString size),
+     attr "fill" "currentColor", attr "aria-hidden" "true"]
+    [] [] pathNodes
+
+private def emojiSpan (emojiName emojiCode : String) : Html Msg :=
+  let glyph := Util.emojiGlyph emojiName emojiCode
+  el "span" [cls s!"emoji emoji-{emojiCode}", attr "title" s!":{emojiName}:", attr "aria-label" s!":{emojiName}:"]
+    [] [.text glyph]
+
+-- Navigation & Action Icons (matching NYC Lean Chat / Zulip Slack-mode iconography)
 private def iconHome : Html Msg :=
-  svgIcon "0 0 24 24" ["M3 10.5L12 3l9 7.5", "M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"] 19
+  svgIcon "0 0 24 24" ["M3 10.5L12 3l9 7.5", "M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5", "M9 21V13h6v8"] 18 "1.7"
 private def iconDm : Html Msg :=
-  svgIcon "0 0 24 24" ["M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"] 19
+  svgIcon "0 0 24 24" ["M22 2L11 13", "M22 2l-7 20-4-9-9-4 20-7z"] 17 "1.7"
 private def iconAt : Html Msg :=
-  svgIcon "0 0 24 24" ["M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0z", "M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-4.5 7.8"] 19
+  svgIcon "0 0 24 24" ["M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0z", "M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-4.5 7.8"] 18 "1.7"
 private def iconStar : Html Msg :=
-  svgIcon "0 0 24 24" ["M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21 7 14.2 2 9.3l6.9-1z"] 18
+  svgIcon "0 0 24 24" ["M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21 7 14.2 2 9.3l6.9-1z"] 17 "1.7"
+private def iconStarFilled : Html Msg :=
+  svgFilled "0 0 24 24" ["M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21 7 14.2 2 9.3l6.9-1z"] 16
 private def iconDrafts : Html Msg :=
-  svgIcon "0 0 24 24" ["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6", "M8 13h8", "M8 17h5"] 18
+  svgIcon "0 0 24 24" ["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6", "M8 13h8", "M8 17h5"] 17 "1.7"
 private def iconSearch : Html Msg :=
-  svgIcon "0 0 24 24" ["M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z", "M21 21l-4.3-4.3"] 15
+  svgIcon "0 0 24 24" ["M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z", "M20 20l-3.6-3.6"] 15 "1.75"
 private def iconHelp : Html Msg :=
-  svgIcon "0 0 24 24" ["M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z", "M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3", "M12 17h.01"] 17
+  svgIcon "0 0 24 24" ["M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z", "M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3", "M12 17h.01"] 17 "1.7"
 private def iconGear : Html Msg :=
-  svgIcon "0 0 24 24" ["M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"] 17
+  svgIcon "0 0 24 24" ["M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"] 17 "1.7"
 private def iconCompose : Html Msg :=
-  svgIcon "0 0 24 24" ["M12 20h9", "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"] 17
+  svgIcon "0 0 24 24" ["M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7", "M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"] 16 "1.7"
+private def iconEdit : Html Msg :=
+  svgIcon "0 0 24 24" ["M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"] 15 "1.7"
 private def iconUsers : Html Msg :=
-  svgIcon "0 0 24 24" ["M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2", "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z", "M23 21v-2a4 4 0 0 0-3-3.87", "M16 3.13a4 4 0 0 1 0 7.75"] 15
+  svgIcon "0 0 24 24" ["M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2", "M8.5 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z", "M23 21v-2a4 4 0 0 0-3-3.87", "M16 3.13a4 4 0 0 1 0 7.75"] 17 "1.65"
 private def iconBell : Html Msg :=
-  svgIcon "0 0 24 24" ["M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9", "M13.73 21a2 2 0 0 1-3.46 0"] 15
+  svgIcon "0 0 24 24" ["M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9", "M10.3 21a1.94 1.94 0 0 0 3.4 0"] 17 "1.7"
 private def iconThread : Html Msg :=
-  svgIcon "0 0 24 24" ["M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5z"] 15
-private def iconMore : Html Msg :=
-  svgIcon "0 0 24 24" ["M12 12h.01", "M19 12h.01", "M5 12h.01"] 16
-private def iconSend : Html Msg :=
-  svgIcon "0 0 24 24" ["M22 2L11 13", "M22 2l-7 20-4-9-9-4 20-7z"] 15
+  svgIcon "0 0 24 24" ["M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5z"] 16 "1.7"
+private def iconMoreVert : Html Msg :=
+  svgFilled "0 0 24 24" [
+    "M12 7a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z",
+    "M12 13.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z",
+    "M12 20a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z"
+  ] 16
+private def iconSendFilled : Html Msg :=
+  svgFilled "0 0 24 24" ["M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"] 17
 private def iconClock : Html Msg :=
-  svgIcon "0 0 24 24" ["M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z", "M12 6v6l4 2"] 15
+  svgIcon "0 0 24 24" ["M12 21.5a9.5 9.5 0 1 0 0-19 9.5 9.5 0 0 0 0 19z", "M12 6.5V12l3.5 2"] 17 "1.6"
 private def iconBack : Html Msg :=
-  svgIcon "0 0 24 24" ["M15 18l-6-6 6-6"] 20
-private def iconLink : Html Msg :=
-  svgIcon "0 0 24 24" ["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"] 15
-private def iconSmile : Html Msg :=
-  svgIcon "0 0 24 24" ["M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z", "M8 14s1.5 2 4 2 4-2 4-2", "M9 9h.01", "M15 9h.01"] 15
+  svgIcon "0 0 24 24" ["M15 18l-6-6 6-6"] 22 "2"
+private def iconClose : Html Msg :=
+  svgIcon "0 0 24 24" ["M18 6L6 18", "M6 6l12 12"] 17 "1.8"
 private def iconLock : Html Msg :=
-  svgIcon "0 0 24 24" ["M19 11H5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2z", "M7 11V7a5 5 0 0 1 10 0v4"] 13
+  svgIcon "0 0 24 24" ["M19 11H5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2z", "M7 11V7a5 5 0 0 1 10 0v4"] 13 "1.9"
+private def iconGroupDots : Html Msg :=
+  svgFilled "0 0 16 16" [
+    "M5.5 5.5a1.7 1.7 0 1 0 0-3.4 1.7 1.7 0 0 0 0 3.4z",
+    "M11 6.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z",
+    "M7.2 12.2a1.7 1.7 0 1 0 0-3.4 1.7 1.7 0 0 0 0 3.4z"
+  ] 14
+private def iconGroupHeader : Html Msg :=
+  svgIcon "0 0 24 24" ["M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2", "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z", "M23 21v-2a4 4 0 0 0-3-3.87", "M16 3.13a4 4 0 0 1 0 7.75"] 18 "1.75"
+private def iconUserHeader : Html Msg :=
+  svgIcon "0 0 24 24" ["M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2", "M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"] 18 "1.75"
+
+-- Composer Formatting Icons (exact paths from NYC Lean Chat custom CSS)
+private def iconLink : Html Msg :=
+  svgIcon "0 0 24 24" ["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"] 17 "1.6"
+private def iconBold : Html Msg :=
+  svgIcon "0 0 24 24" ["M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8"] 17 "1.6"
+private def iconItalic : Html Msg :=
+  svgIcon "0 0 24 24" ["M19 4h-9", "M14 20H5", "M15 4 9 20"] 17 "1.6"
+private def iconStrike : Html Msg :=
+  svgIcon "0 0 24 24" ["M16 4H9a3 3 0 0 0-2.83 4", "M14 12a4 4 0 0 1 0 8H6", "M4 12h16"] 17 "1.6"
+private def iconUl : Html Msg :=
+  svgIcon "0 0 24 24" ["M8 6h13", "M8 12h13", "M8 18h13", "M3 6h.01", "M3 12h.01", "M3 18h.01"] 17 "1.6"
+private def iconOl : Html Msg :=
+  svgIcon "0 0 24 24" ["M10 6h11", "M10 12h11", "M10 18h11", "M4 6h1v4", "M4 10h2", "M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"] 17 "1.6"
+private def iconQuote : Html Msg :=
+  svgIcon "0 0 24 24" ["M17 6H3", "M21 12H8", "M21 18H8", "M3 12v6"] 17 "1.6"
+private def iconCodeBlock : Html Msg :=
+  svgIcon "0 0 24 24" ["M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z", "M7 9h10", "M7 13h7", "M7 16h4"] 17 "1.5"
+private def iconCode : Html Msg :=
+  svgIcon "0 0 24 24" ["m16 18 6-6-6-6", "M8 6l-6 6 6 6"] 17 "1.6"
+private def iconPreview : Html Msg :=
+  svgIcon "0 0 24 24" ["M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z", "M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z"] 17 "1.6"
+private def iconQuestion : Html Msg :=
+  svgIcon "0 0 24 24" ["M9 9a3 3 0 1 1 4.5 2.6c-.9.5-1.5 1.2-1.5 2.4", "M12 18h.01"] 17 "1.6"
+private def iconSmile : Html Msg :=
+  svgIcon "0 0 24 24" ["M12 21.5a9.5 9.5 0 1 0 0-19 9.5 9.5 0 0 0 0 19z", "M8 14s1.5 2 4 2 4-2 4-2", "M9 9.5h.01", "M15 9.5h.01"] 17 "1.6"
+private def iconPlus : Html Msg :=
+  svgIcon "0 0 24 24" ["M12 5v14", "M5 12h14"] 15 "2"
 
 private def avatarEl (userId : Nat) (fullName : String) (sizeCls : String := "") : Html Msg :=
   let bg := Util.avatarColor userId
@@ -115,7 +174,7 @@ private def viewTopbar (model : Model) : Html Msg :=
           state := model.searchInput
           handle := some ∘ .searchInput
         } [idAttr "global-search", cls "nyc-search-input", attr "type" "search",
-           attr "placeholder" s!"Search {model.realmName}…", attr "aria-label" "Search messages"],
+           attr "placeholder" "Search", attr "aria-label" "Search messages"],
         if hasSearch then
           btn "nyc-search-clear" .clearSearch [.text "×"] [attr "aria-label" "Clear search"]
         else .fragment []
@@ -140,29 +199,27 @@ private def viewTopbar (model : Model) : Html Msg :=
 
 -- Far-Left Navigation Rail (#slack-rail)
 private def railItem (active : Bool) (viewKey label : String) (icon : Html Msg) (msg : Msg)
-    (badge : Nat := 0) (extraCls : String := "") : Html Msg :=
+    (extraCls : String := "") : Html Msg :=
   let classes := "slack-rail-item" ++ (if active then " is-active" else "") ++
     (if extraCls.isEmpty then "" else " " ++ extraCls)
   btn classes msg [
     el "span" [cls "slack-rail-icon"] [] [icon],
-    span "slack-rail-label" label,
-    if badge > 0 then span "slack-rail-badge" (toString badge) else .fragment []
+    span "slack-rail-label" label
   ] [attr "data-rail-view" viewKey, attr "aria-label" label]
 
 private def viewRail (model : Model) : Html Msg :=
-  let dmUnreads := State.totalDmUnreads model
-  let mentionUnreads := State.totalMentionUnreads model
-  el "nav" [idAttr "slack-rail", cls "slack-rail", attr "aria-label" "Primary navigation"] [] [
+  el "nav" [idAttr "slack-rail", cls "slack-rail", attr "aria-label" "Views"] [] [
     btn "slack-rail-brand" (.selectRail .home) [
       el "img" [attr "src" "/static/images/nyc-lean/apple.png", attr "alt" model.realmName] [] []
     ] [attr "title" model.realmName],
     div "slack-rail-nav" [
       railItem (model.railTab == .home) "home" "Home" iconHome (.selectRail .home),
-      railItem (model.railTab == .dms) "dms" "DMs" iconDm (.selectRail .dms) dmUnreads,
-      railItem (model.railTab == .mentions) "mentions" "Mentions" iconAt (.selectRail .mentions) mentionUnreads,
-      railItem (model.railTab == .saved) "saved" "Saved" iconStar (.selectRail .saved) 0 "slack-rail-desktop-only",
-      railItem (model.railTab == .drafts) "drafts" "Drafts" iconDrafts (.selectRail .drafts) model.drafts.size "slack-rail-desktop-only",
-      railItem model.mobileSearchOpen "search" "Search" iconSearch .toggleMobileSearch 0 "slack-rail-mobile-search"
+      railItem (model.railTab == .dms) "dms" "DMs" iconDm (.selectRail .dms),
+      railItem (model.railTab == .mentions) "mentions" "Mentions" iconAt (.selectRail .mentions) "slack-rail-desktop-only",
+      railItem (model.railTab == .saved) "saved" "Saved" iconStar (.selectRail .saved) "slack-rail-desktop-only",
+      railItem (model.railTab == .drafts) "drafts" "Drafts" iconDrafts (.selectRail .drafts) "slack-rail-desktop-only",
+      railItem (model.railTab == .mentions) "activity" "Activity" iconBell (.selectRail .mentions) "slack-rail-phone-only",
+      railItem model.mobileSearchOpen "search" "Search" iconSearch .toggleMobileSearch "slack-rail-phone-only"
     ],
     div "slack-rail-bottom" [
       btn "slack-rail-avatar-btn" .togglePersonalMenu [
@@ -189,9 +246,9 @@ private def viewDmSidebarList (model : Model) : Html Msg :=
   let items := model.recentDms.filter fun d =>
     filter.isEmpty || Util.containsCI (State.dmLabel model d.userIds) filter
   let activeKey := match model.route with | .dm ids => some (Util.dmKey ids) | _ => none
-  div "nyc-sidebar-scroll" [
+  div "nyc-sidebar-scroll slack-dm-scroll" [
     if items.isEmpty then
-      div "slack-dm-empty" [.text (if filter.isEmpty then "No direct messages yet. Click the compose button to start one." else "No matching conversations.")]
+      div "slack-dm-empty" [.text (if filter.isEmpty then "No direct messages yet." else "No matching conversations.")]
     else
       .keyed "dm-sidebar-list" (items.toList.map fun d =>
         let key := Util.dmKey d.userIds
@@ -200,7 +257,7 @@ private def viewDmSidebarList (model : Model) : Html Msg :=
         let label := State.dmLabel model d.userIds
         let preview? := State.dmPreviewMessage model d.userIds
         let previewStr := preview?.map (State.dmPreviewText model) |>.getD "Open conversation"
-        let timeStr := preview?.map (fun m => Util.formatRelativeDmTime m.timestamp model.serverTimestamp) |>.getD ""
+        let timeStr := preview?.map (fun m => Util.formatRelativeDmTime m.timestamp model.serverTimestamp model.tzOffsetMinutes) |>.getD ""
         let classes := "slack-dm-row" ++ (if isActive then " is-active" else "") ++ (if unread > 0 then " is-unread" else "")
         let avatars :=
           if d.userIds.size >= 2 then
@@ -222,7 +279,7 @@ private def viewDmSidebarList (model : Model) : Html Msg :=
             ],
             div "slack-dm-preview-line" [
               span "slack-dm-preview" previewStr,
-              if unread > 0 then span "nyc-unread-pill" (toString unread) else .fragment []
+              if unread > 0 then span "slack-dm-unread" (toString unread) else .fragment []
             ]
           ]
         ] [attr "data-dm-key" key]))
@@ -238,11 +295,12 @@ private def viewHomeSidebarList (model : Model) : Html Msg :=
   let activeDmKey := match model.route with | .dm ids => some (Util.dmKey ids) | _ => none
   let dms := (model.recentDms.filter fun d =>
     filter.isEmpty || Util.containsCI (State.dmLabel model d.userIds) filter).extract 0 12
+  let totalDmUnreads := State.totalDmUnreads model
   div "nyc-sidebar-scroll" [
     div "nyc-sidebar-section-label" [.text "Channels"],
     .keyed "sidebar-channels" (subs.toList.map fun ch =>
       let isActive := activeStreamId == some ch.id
-      let unread := State.channelUnreadCount model ch.id
+      let unread := if ch.isMuted then 0 else State.channelUnreadCount model ch.id
       let classes := "nyc-sidebar-row" ++
         (if isActive then " is-active" else "") ++
         (if unread > 0 then " is-unread" else "") ++
@@ -250,28 +308,35 @@ private def viewHomeSidebarList (model : Model) : Html Msg :=
       (toString ch.id, btn classes (.navigate (.channel ch.id none)) [
         if ch.isPrivate then el "span" [cls "nyc-sidebar-hash"] [] [iconLock] else span "nyc-sidebar-hash" "#",
         span "nyc-sidebar-row-name" ch.name,
-        if unread > 0 then span "nyc-unread-pill" (toString unread) else .fragment []
+        if unread > 0 then span "nyc-unread-count" (toString unread)
+        else if isActive then el "span" [cls "nyc-sidebar-row-menu"] [] [iconMoreVert]
+        else .fragment []
       ] [attr "data-channel-id" (toString ch.id)])),
     btn "nyc-add-channels-btn" (.navigate (.channels "available")) [
       span "nyc-add-plus" "+",
       .text "Add channels"
     ] [idAttr "add-channels-btn"],
-    div "nyc-sidebar-section-label" [.text "Direct messages"],
+    div "nyc-sidebar-section-label nyc-sidebar-dm-header" [
+      .text "Direct messages",
+      if totalDmUnreads > 0 then span "nyc-unread-count" (toString totalDmUnreads) else .fragment []
+    ],
     .keyed "sidebar-dms" (dms.toList.map fun d =>
       let key := Util.dmKey d.userIds
       let isActive := activeDmKey == some key
       let unread := State.dmUnreadCount model d.userIds
       let classes := "nyc-sidebar-row" ++ (if isActive then " is-active" else "") ++ (if unread > 0 then " is-unread" else "")
-      let firstUid := d.userIds[0]?.getD model.selfUserId
+      let dmMark :=
+        if d.userIds.size >= 2 then
+          el "span" [cls "nyc-dm-marker nyc-dm-marker-group"] [] [iconGroupDots]
+        else
+          let uid := d.userIds[0]?.getD model.selfUserId
+          let st := State.userPresenceStatus model uid
+          el "span" [cls s!"nyc-dm-marker nyc-dm-presence-{st}"] [] []
       (key, btn classes (.navigate (.dm d.userIds)) [
-        avatarEl firstUid (State.userName model firstUid) "nyc-avatar-xs",
+        dmMark,
         span "nyc-sidebar-row-name" (State.dmLabel model d.userIds),
-        if unread > 0 then span "nyc-unread-pill" (toString unread) else .fragment []
-      ])),
-    btn "nyc-add-channels-btn" .openNewMessage [
-      span "nyc-add-plus" "+",
-      .text "New direct message"
-    ]
+        if unread > 0 then span "nyc-unread-count" (toString unread) else .fragment []
+      ]))
   ]
 
 private def viewLeftSidebar (model : Model) : Html Msg :=
@@ -284,19 +349,24 @@ private def viewLeftSidebar (model : Model) : Html Msg :=
         .openNewMessage [iconCompose]
         [idAttr "new-message-btn", attr "title" "New message", attr "aria-label" "New message"]
     ],
-    div "nyc-sidebar-filter" [
+    div ("nyc-sidebar-filter" ++ if inDms then " is-dm-filter" else "") [
       if inDms then
         Forms.textInput {
           identity := "dm-filter"
           state := model.dmFilter
           handle := some ∘ .dmFilterInput
-        } [idAttr "dm-filter-input", attr "type" "search", attr "placeholder" "Find a DM…", attr "aria-label" "Find a DM"]
+        } [idAttr "dm-filter-input", cls "slack-dm-list-filter", attr "type" "search",
+           attr "placeholder" "Find a DM…", attr "aria-label" "Find a DM"]
       else
-        Forms.textInput {
-          identity := "sidebar-filter"
-          state := model.sidebarFilter
-          handle := some ∘ .sidebarFilterInput
-        } [idAttr "sidebar-filter-input", attr "type" "search", attr "placeholder" "Find a conversation…", attr "aria-label" "Find a conversation"]
+        div "nyc-sidebar-search-wrap" [
+          el "span" [cls "nyc-sidebar-search-icon"] [] [iconSearch],
+          Forms.textInput {
+            identity := "sidebar-filter"
+            state := model.sidebarFilter
+            handle := some ∘ .sidebarFilterInput
+          } [idAttr "sidebar-filter-input", attr "type" "search",
+             attr "placeholder" "Find a conversation...", attr "aria-label" "Find a conversation"]
+        ]
     ],
     if inDms then viewDmSidebarList model else viewHomeSidebarList model
   ]
@@ -306,6 +376,7 @@ private def viewMessageRow (model : Model) (msg : Message) (showSender : Bool) (
     (summary? : Option ThreadSummary) (isOpenThreadRoot : Bool) : Html Msg :=
   let reactions := Util.groupReactions msg.reactions model.selfUserId
   let starred := State.isMessageStarred model msg.id
+  let isMentioned := msg.flags.contains "mentioned" || msg.flags.contains "wildcard_mentioned"
   let isMenuOpen := model.openActionMenu == some { messageId := msg.id, inThread }
   let isEditing :=
     if inThread then (model.threadPanel.bind (·.editingMessageId)) == some msg.id
@@ -322,8 +393,10 @@ private def viewMessageRow (model : Model) (msg : Message) (showSender : Bool) (
   let htmlBody := match model.route with
     | .search _ => msg.matchContent.getD msg.content
     | _ => msg.content
+  let timeText := Util.formatTime msg.timestamp model.tzOffsetMinutes
   let rowClasses := "nyc-message-row" ++
     (if showSender then " has-sender" else "") ++
+    (if isMentioned && !inThread then " is-mentioned" else "") ++
     (if isOpenThreadRoot then " slack-open-thread-root" else "") ++
     (if isMenuOpen then " has-open-menu" else "")
   let scopePrefix := if inThread then "thread" else "feed"
@@ -331,13 +404,13 @@ private def viewMessageRow (model : Model) (msg : Message) (showSender : Bool) (
     -- Avatar / hover timestamp gutter
     div "nyc-msg-avatar-col" [
       if showSender then avatarEl msg.senderId msg.senderFullName
-      else span "nyc-msg-hover-time" (Util.formatTime msg.timestamp)
+      else span "nyc-msg-hover-time" timeText
     ],
     -- Sender header
     if showSender then
       div "nyc-msg-header" [
         span "nyc-msg-sender" msg.senderFullName,
-        span "nyc-msg-time" (Util.formatTime msg.timestamp),
+        span "nyc-msg-time" timeText,
         if starred then span "nyc-msg-star-badge" "★" [attr "title" "Starred"] else .fragment []
       ]
     else .fragment [],
@@ -360,16 +433,16 @@ private def viewMessageRow (model : Model) (msg : Message) (showSender : Bool) (
       div ("nyc-msg-body" ++ if isEdited then " is-edited" else "") [
         rawContent s!"{scopePrefix}-msg-{msg.id}" htmlBody
       ],
-    -- Reactions
+    -- Reactions (reactor names when 1-2 reactors, count when 3+, Google sprite emojis)
     if !reactions.isEmpty then
       div "nyc-reactions" [
         .keyed s!"{scopePrefix}-rx-{msg.id}" (reactions.toList.map fun g =>
           let key := s!"{g.emojiCode}:{g.reactionType}"
           let who := String.intercalate ", " (g.userIds.toList.map (State.userName model))
-          let glyph := Util.emojiGlyph g.emojiName g.emojiCode
+          let displayLabel := if g.userIds.size <= 2 then who else toString g.userIds.size
           (key, btn ("nyc-reaction-pill" ++ if g.reacted then " is-reacted" else "")
             (.toggleReaction msg.id g.emojiName g.emojiCode g.reactionType)
-            [.text glyph, span "nyc-reaction-count" (toString g.userIds.size)]
+            [emojiSpan g.emojiName g.emojiCode, span "nyc-reaction-count" displayLabel]
             [attr "title" s!":{g.emojiName}: — {who}"]))
       ]
     else .fragment [],
@@ -386,22 +459,26 @@ private def viewMessageRow (model : Model) (msg : Message) (showSender : Bool) (
         if s.unreadCount > 0 then span "slack-thread-summary-unread" s!"{s.unreadCount} new" else .fragment [],
         span "slack-thread-summary-view" "View thread ›"
       ] [attr "data-thread-topic" s.topic],
-    -- Floating hover action toolbar
+    -- Floating hover action toolbar (matching NYC Lean order: 🎉 👍 🙂 | ✎ ☺ 💬 ⋮ ☆)
     div "nyc-hover-actions" ([
-      .fragment (Util.quickReactions.toList.map fun (ename, ecode, glyph) =>
-        btn "nyc-action-btn" (.toggleReaction msg.id ename ecode "unicode_emoji") [.text glyph]
-          [attr "title" s!"React with :{ename}:", attr "aria-label" s!"React {ename}"] true),
+      .fragment (Util.quickReactions.toList.map fun (ename, ecode, _) =>
+        btn "nyc-action-btn" (.toggleReaction msg.id ename ecode "unicode_emoji") [emojiSpan ename ecode]
+          [attr "title" s!"React with :{ename}:", attr "aria-label" s!"React {ename}"] true)
+    ] ++ (if canEdit then [
+      btn "nyc-action-btn" (.startEditMessage msg.id inThread false) [iconEdit]
+        [attr "title" "Edit message", attr "aria-label" "Edit message"] true
+    ] else []) ++ [
       btn "nyc-action-btn" (.openEmojiPicker msg.id inThread) [iconSmile]
         [attr "title" "Add reaction", attr "aria-label" "Add reaction"] true
     ] ++ (if !inThread && msg.msgType == "stream" then [
       btn "nyc-action-btn" (.replyInThread msg.id) [iconThread]
         [attr "title" "Reply in thread", attr "aria-label" "Reply in thread", attr "data-action" "reply-in-thread"] true
     ] else []) ++ [
-      btn ("nyc-action-btn" ++ if starred then " is-starred" else "") (.toggleStar msg.id)
-        [.text (if starred then "★" else "☆")]
-        [attr "title" (if starred then "Unstar message" else "Star message"), attr "aria-label" "Star message"] true,
-      btn "nyc-action-btn" (.toggleActionMenu msg.id inThread) [iconMore]
+      btn "nyc-action-btn" (.toggleActionMenu msg.id inThread) [iconMoreVert]
         [attr "title" "More actions", attr "aria-label" "More actions", attr "data-action" "more-actions"] true,
+      btn ("nyc-action-btn" ++ if starred then " is-starred" else "") (.toggleStar msg.id)
+        [if starred then iconStarFilled else iconStar]
+        [attr "title" (if starred then "Unstar message" else "Star message"), attr "aria-label" "Star message"] true,
       if isMenuOpen then
         div "nyc-popover-menu" ([
           btn "nyc-popover-item" (.quoteMessage msg.id inThread) [.text "Quote message"] [] true,
@@ -421,11 +498,11 @@ private def viewMessageRow (model : Model) (msg : Message) (showSender : Bool) (
     ])
   ] [attr "data-message-id" (toString msg.id)]
 
--- Composer Box (Main or Thread)
+-- Composer Box (Main or Thread, matching reference split-toolbar & thread card layouts)
 private def viewComposer (model : Model) (target : String) (placeholder : String)
     (state : Forms.EditingState) (fileState : Forms.EditingState) (sending : Bool) (errText : String)
     (onInput : Forms.Input → Msg) (onFiles : Forms.Input → Msg) (onFormat : String → Msg)
-    (onSend : Msg) (extraFooter : List (Html Msg) := []) (showPreview : Bool := false) : Html Msg :=
+    (onSend : Msg) (insideFooter : List (Html Msg) := []) (showPreview : Bool := false) : Html Msg :=
   let isMain := target == "main"
   let inputId := if isMain then "main-compose-input" else "thread-compose-input"
   let sendId := if isMain then "main-send-btn" else "thread-send-btn"
@@ -440,7 +517,33 @@ private def viewComposer (model : Model) (target : String) (placeholder : String
         some onSend
       else none
   }
-  div "nyc-compose-wrap" [
+  let fmtButtons : List (Html Msg) :=
+    if isMain then [
+      btn "nyc-fmt-btn" (onFormat "link") [iconLink] [attr "title" "Add link", attr "aria-label" "Add link"],
+      btn "nyc-fmt-btn" (onFormat "bold") [iconBold] [attr "title" "Bold", attr "aria-label" "Bold"],
+      btn "nyc-fmt-btn" (onFormat "italic") [iconItalic] [attr "title" "Italic", attr "aria-label" "Italic"],
+      btn "nyc-fmt-btn" (onFormat "strike") [iconStrike] [attr "title" "Strikethrough", attr "aria-label" "Strikethrough"],
+      span "nyc-fmt-sep" "",
+      btn "nyc-fmt-btn" (onFormat "ul") [iconUl] [attr "title" "Bulleted list", attr "aria-label" "Bulleted list"],
+      btn "nyc-fmt-btn" (onFormat "ol") [iconOl] [attr "title" "Numbered list", attr "aria-label" "Numbered list"],
+      span "nyc-fmt-sep" "",
+      btn "nyc-fmt-btn" (onFormat "quote") [iconQuote] [attr "title" "Quote", attr "aria-label" "Quote"],
+      btn "nyc-fmt-btn" (onFormat "codeblock") [iconCodeBlock] [attr "title" "Code block", attr "aria-label" "Code block"],
+      btn "nyc-fmt-btn" (onFormat "code") [iconCode] [attr "title" "Inline code", attr "aria-label" "Inline code"],
+      btn ("nyc-fmt-btn" ++ if model.composerPreview.isSome then " is-active" else "")
+        .toggleComposerPreview [iconPreview] [attr "title" "Preview message", attr "aria-label" "Preview message"],
+      btn "nyc-fmt-btn" .openHelpModal [iconQuestion] [attr "title" "Formatting help", attr "aria-label" "Formatting help"]
+    ] else [
+      btn "nyc-fmt-btn" (onFormat "bold") [iconBold] [attr "title" "Bold", attr "aria-label" "Bold"],
+      btn "nyc-fmt-btn" (onFormat "italic") [iconItalic] [attr "title" "Italic", attr "aria-label" "Italic"],
+      btn "nyc-fmt-btn" (onFormat "strike") [iconStrike] [attr "title" "Strikethrough", attr "aria-label" "Strikethrough"],
+      btn "nyc-fmt-btn" (onFormat "link") [iconLink] [attr "title" "Link", attr "aria-label" "Link"],
+      btn "nyc-fmt-btn" (onFormat "ol") [iconOl] [attr "title" "Numbered list", attr "aria-label" "Numbered list"],
+      btn "nyc-fmt-btn" (onFormat "ul") [iconUl] [attr "title" "Bulleted list", attr "aria-label" "Bulleted list"],
+      btn "nyc-fmt-btn" (onFormat "quote") [iconQuote] [attr "title" "Quote", attr "aria-label" "Quote"],
+      btn "nyc-fmt-btn" (onFormat "code") [iconCode] [attr "title" "Code", attr "aria-label" "Code"]
+    ]
+  div ("nyc-compose-wrap" ++ if isMain then " is-main" else " is-thread") [
     -- @Mention picker popover
     if model.mentionPickerTarget == some target then
       div "nyc-picker-popover" (
@@ -455,31 +558,23 @@ private def viewComposer (model : Model) (target : String) (placeholder : String
     if model.emojiInsertTarget == some target then
       div "nyc-picker-popover" [
         div "nyc-emoji-grid" (
-          Util.emojiCatalog.toList.map fun (ename, _, glyph) =>
-            btn "nyc-emoji-cell" (.insertEmoji target ename) [.text glyph] [attr "title" s!":{ename}:"] true
+          Util.emojiCatalog.toList.map fun (ename, ecode, _) =>
+            btn "nyc-emoji-cell" (.insertEmoji target ename) [emojiSpan ename ecode] [attr "title" s!":{ename}:"] true
         )
       ]
     else .fragment [],
     if !errText.isEmpty then div "nyc-compose-error" [.text errText] else .fragment [],
-    div "nyc-compose-card" [
-      -- Split top formatting toolbar
-      div "nyc-compose-format-bar" [
-        btn "nyc-fmt-btn" (onFormat "bold") [.text "B"] [attr "title" "Bold"],
-        btn "nyc-fmt-btn" (onFormat "italic") [.text "I"] [attr "title" "Italic", attr "style" "font-style:italic"],
-        btn "nyc-fmt-btn" (onFormat "strike") [.text "S"] [attr "title" "Strikethrough", attr "style" "text-decoration:line-through"],
-        btn "nyc-fmt-btn" (onFormat "link") [iconLink] [attr "title" "Link"],
-        btn "nyc-fmt-btn" (onFormat "ol") [.text "1."] [attr "title" "Numbered list"],
-        btn "nyc-fmt-btn" (onFormat "ul") [.text "•"] [attr "title" "Bulleted list"],
-        btn "nyc-fmt-btn" (onFormat "quote") [.text "❝"] [attr "title" "Quote"],
-        btn "nyc-fmt-btn" (onFormat "code") [.text "</>"] [attr "title" "Code"]
-      ],
+    div ("nyc-compose-card" ++ if isMain then "" else " slack-thread-form") [
+      -- Top formatting toolbar
+      div ("nyc-compose-format-bar" ++ if isMain then "" else " slack-thread-formatting") fmtButtons,
       -- Textarea with Enter-to-send handler on wrapper
       div "" [
         Forms.textArea {
           identity := inputId
           state
           handle := some ∘ onInput
-        } [idAttr inputId, cls "nyc-compose-textarea", attr "rows" "2",
+        } [idAttr inputId, cls ("nyc-compose-textarea" ++ if isMain then "" else " slack-thread-textarea"),
+           attr "rows" (if isMain then "2" else "1"),
            attr "placeholder" placeholder, attr "aria-label" placeholder]
       ] [] [keyDownSend],
       -- Optional markdown preview
@@ -488,6 +583,8 @@ private def viewComposer (model : Model) (target : String) (placeholder : String
         | some html => div "nyc-compose-preview" [rawContent "compose-preview" html]
         | none => .fragment []
       else .fragment [],
+      -- Optional inside-form footer (e.g., "Also send to #general" checkbox in thread form)
+      .fragment insideFooter,
       -- Hidden file input
       Forms.fileInput {
         identity := fileId
@@ -496,30 +593,43 @@ private def viewComposer (model : Model) (target : String) (placeholder : String
       } [idAttr fileId, cls "nyc-hidden-file-input", boolAttr "multiple" true],
       -- Bottom action bar
       div "nyc-compose-bottom-bar" ([
-        btn "nyc-attach-btn" (.triggerUpload target) [.text "+"]
-          [attr "title" (if model.uploading then "Uploading…" else "Upload file"), attr "aria-label" "Upload file"],
-        btn "nyc-fmt-btn" (.toggleEmojiInsert target) [iconSmile] [attr "title" "Insert emoji"] true,
-        btn "nyc-fmt-btn" (.toggleMentionPicker target) [.text "@"] [attr "title" "Mention user"] true
+        btn "nyc-attach-btn" (.triggerUpload target) [iconPlus]
+          [attr "title" (if model.uploading then "Uploading…" else "Upload files"), attr "aria-label" "Upload files"],
+        btn "nyc-fmt-btn" (.toggleEmojiInsert target) [iconSmile] [attr "title" "Add emoji", attr "aria-label" "Add emoji"] true
       ] ++ (if isMain then [
-        btn "nyc-fmt-btn" .toggleComposerPreview [.text (if model.composerPreview.isSome then "Hide preview" else "Preview")] [attr "title" "Toggle Markdown preview"],
-        btn "nyc-fmt-btn" .saveCurrentDraft [.text "Save draft"] [idAttr "save-draft-btn", attr "title" "Save draft"]
-      ] else []) ++ [
-        div "nyc-compose-send-group" [
-          btn "nyc-schedule-btn" (.openScheduleModal (!isMain)) [iconClock]
-            [attr "title" "Schedule send", attr "aria-label" "Schedule send", attr "data-action" "schedule-send"],
-          btn "nyc-send-btn" onSend [iconSend, .text (if sending then "Sending…" else "Send")]
-            [idAttr sendId, boolAttr "disabled" (!canSend)]
-        ]
+        btn "nyc-fmt-btn nyc-desktop-only-btn" (.openScheduleModal false) [iconClock]
+          [attr "title" "Schedule send", attr "aria-label" "Schedule send", attr "data-action" "schedule-send"],
+        btn "nyc-fmt-btn nyc-desktop-only-btn" .saveCurrentDraft [iconDrafts]
+          [idAttr "save-draft-btn", attr "title" "Save draft", attr "aria-label" "Save draft"],
+        btn "nyc-fmt-btn nyc-desktop-only-btn" (.toggleMentionPicker target) [iconAt]
+          [attr "title" "Mention someone", attr "aria-label" "Mention someone"] true
+      ] else [
+        btn "nyc-fmt-btn" (.toggleMentionPicker target) [iconAt]
+          [attr "title" "Mention someone", attr "aria-label" "Mention someone"] true
+      ]) ++ [
+        div "nyc-compose-send-group" ([
+          btn "nyc-send-btn" onSend [iconSendFilled]
+            [idAttr sendId, boolAttr "disabled" (!canSend), attr "title" "Send", attr "aria-label" "Send"]
+        ] ++ (if isMain then [
+          btn "nyc-fmt-btn nyc-send-more-btn" .openHelpModal [iconMoreVert]
+            [attr "title" "Send options", attr "aria-label" "Send options"]
+        ] else []))
       ])
-    ],
-    .fragment extraFooter
+    ]
   ]
 
 -- New Message "To:" Bar
-private def viewNewMessageBar (model : Model) : Html Msg :=
+private def viewNewMessageBar (model : Model) (isEmpty : Bool) : Html Msg :=
   let query := editingText model.newMessageInput
   let suggestions := State.newMessageSuggestions model query
-  div "slack-new-message-bar" [
+  let inputKeyDown : EventBinding Msg := {
+    eventType := .keyDown
+    handle := fun ev =>
+      if ev.key == "Escape" then some .closeNewMessage
+      else if ev.key == "Enter" && !ev.composing then some .pickFirstNewMessageSuggestion
+      else none
+  }
+  div ("slack-new-message-bar" ++ if isEmpty then " is-empty" else "") [
     div "slack-new-message-to-row" [
       span "slack-new-message-to-label" "To:",
       .fragment (model.newMessageRecipients.toList.map fun uid =>
@@ -529,30 +639,35 @@ private def viewNewMessageBar (model : Model) : Html Msg :=
           btn "slack-new-message-recipient-remove" (.removeNewMessageRecipient uid) [.text "×"]
             [attr "aria-label" "Remove recipient"]
         ]),
-      Forms.textInput {
-        identity := "slack-new-message-input"
-        state := model.newMessageInput
-        handle := some ∘ .newMessageInput
-      } [idAttr "slack-new-message-input", cls "slack-new-message-input",
-         attr "placeholder" "#a-channel or @somebody", attr "aria-label" "New message recipient"],
-      btn "slack-new-message-close" .closeNewMessage [.text "Cancel"]
+      div "slack-new-message-input-wrap" [
+        Forms.textInput {
+          identity := "slack-new-message-input"
+          state := model.newMessageInput
+          handle := some ∘ .newMessageInput
+        } [idAttr "slack-new-message-input", cls "slack-new-message-input",
+           attr "placeholder" "#a-channel or @somebody", attr "aria-label" "New message recipient"]
+      ] [] [inputKeyDown]
     ],
     if !suggestions.isEmpty then
-      div "slack-new-message-suggestions" (suggestions.toList.map fun item =>
+      div "slack-new-message-suggestions" (suggestions.toList.zipIdx.map fun (item, idx) =>
+        let rowCls := "slack-new-message-suggestion" ++ (if idx == 0 then " is-highlighted" else "")
         match item with
         | .channel ch =>
-          btn "slack-new-message-suggestion" (.pickNewMessageChannel ch.id) [
-            span "nyc-sidebar-hash" (if ch.isPrivate then "🔒" else "#"),
-            span "nyc-card-title" ch.name,
-            span "slack-new-message-suggestion-meta" ch.description
+          btn rowCls (.pickNewMessageChannel ch.id) [
+            el "span" [cls "slack-new-message-suggestion-mark"] []
+              [if ch.isPrivate then iconLock else .text "#"],
+            span "slack-new-message-suggestion-name" ch.name,
+            span "slack-new-message-suggestion-hint" "Enter"
           ]
         | .user u =>
-          btn "slack-new-message-suggestion" (.addNewMessageRecipient u.id) [
-            avatarEl u.id u.fullName "nyc-avatar-sm",
-            span "nyc-card-title" u.fullName,
-            span "slack-new-message-suggestion-meta" u.email
+          btn rowCls (.addNewMessageRecipient u.id) [
+            avatarEl u.id u.fullName "nyc-avatar-xs",
+            span "slack-new-message-suggestion-name" u.fullName,
+            span "slack-new-message-suggestion-hint" "Enter"
           ])
-    else .fragment []
+    else div "slack-new-message-suggestions" [
+      div "slack-new-message-no-suggestions" [.text "No matches"]
+    ]
   ] [idAttr "slack-new-message-bar"]
 
 -- Middle Conversation Feed
@@ -568,19 +683,34 @@ private def viewConversationFeed (model : Model) : Html Msg :=
       if model.feedFoundOldest then
         match State.findChannel model sid with
         | some ch =>
+          let creatorName? := ch.creatorId.map (State.userName model)
+          let dateStr := Util.formatLongDate ch.dateCreated model.tzOffsetMinutes
+          let introText : List (Html Msg) :=
+            match creatorName? with
+            | some cname =>
+              if !dateStr.isEmpty then [
+                el "strong" [] [] [.text cname],
+                .text s!" created this channel on {dateStr}. This is the very beginning of the ",
+                el "strong" [] [] [.text s!"# {ch.name}"],
+                .text " channel."
+              ] else [
+                .text "This is the very beginning of the ",
+                el "strong" [] [] [.text s!"# {ch.name}"],
+                .text " channel."
+              ]
+            | none => [
+              .text "This is the very beginning of the ",
+              el "strong" [] [] [.text s!"# {ch.name}"],
+              .text " channel."
+            ]
           div "slack-channel-intro" [
-            el "h2" [cls "slack-channel-intro-name"] [] [.text s!"#{ch.name}"],
-            el "p" [cls "slack-channel-intro-text"] []
-              [.text (if ch.description.isEmpty then s!"This is the very beginning of the #{ch.name} channel." else ch.description)]
+            el "h2" [cls "slack-channel-intro-name"] [] [.text s!"# {ch.name}"],
+            el "p" [cls "slack-channel-intro-text"] [] introText,
+            if !ch.description.isEmpty then
+              div "slack-channel-intro-description" [.text ch.description]
+            else .fragment []
           ]
         | none => .fragment []
-      else .fragment []
-    | .dm ids =>
-      if model.feedFoundOldest then
-        div "slack-channel-intro" [
-          el "h2" [cls "slack-channel-intro-name"] [] [.text (State.dmLabel model ids)],
-          el "p" [cls "slack-channel-intro-text"] [] [.text "This is the start of your direct message history."]
-        ]
       else .fragment []
     | _ => .fragment []
   let rows : List (String × Html Msg) := Id.run do
@@ -590,7 +720,10 @@ private def viewConversationFeed (model : Model) : Html Msg :=
     let mut prevTs : Nat := 0
     let mut prevHadSummary : Bool := false
     for msg in visible do
-      let dKey := Util.dayKey msg.timestamp
+      let dKey := Util.dayKey msg.timestamp model.tzOffsetMinutes
+      let showDivider := match prevDay with
+        | some pd => pd != dKey
+        | none => false
       let needDay := prevDay != some dKey
       let needSender := needDay || showContext || prevHadSummary || prevSender != some msg.senderId ||
         (msg.timestamp >= prevTs && msg.timestamp - prevTs > 600)
@@ -604,7 +737,7 @@ private def viewConversationFeed (model : Model) : Html Msg :=
           | some sid =>
             let chName := (State.findChannel model sid).map (·.name) |>.getD msg.displayRecipientName
             div "nyc-msg-context" [
-              btn "" (.navigate (.channel sid (some msg.id))) [.text s!"#{chName}"],
+              btn "" (.navigate (.channel sid (some msg.id))) [.text s!"# {chName}"],
               if !msg.subject.isEmpty then
                 .fragment [.text " › ", btn "" (.openThread sid msg.subject (some msg.id)) [.text msg.subject]]
               else .fragment []
@@ -616,8 +749,8 @@ private def viewConversationFeed (model : Model) : Html Msg :=
             ]
         else .fragment []
       let itemNode := .fragment [
-        if needDay then
-          div "nyc-date-divider" [span "nyc-date-pill" (Util.formatDateDivider msg.timestamp)]
+        if showDivider then
+          div "nyc-date-divider" [span "nyc-date-pill" (Util.formatDateDivider msg.timestamp model.tzOffsetMinutes)]
         else .fragment [],
         contextBar,
         viewMessageRow model msg needSender false summary? isOpenRoot
@@ -679,9 +812,9 @@ private def viewThreadPanel (model : Model) (tp : ThreadPanelState) : Html Msg :
     div "slack-thread-header" [
       div "slack-thread-title" [
         span "slack-thread-title-text" "Thread",
-        span "slack-thread-channel" s!"#{chName}"
+        span "slack-thread-channel" s!"# {chName}"
       ],
-      btn "slack-thread-close" .closeThread [.text "×"] [idAttr "thread-close-btn", attr "aria-label" "Close thread"]
+      btn "slack-thread-close" .closeThread [iconClose] [idAttr "thread-close-btn", attr "aria-label" "Close thread"]
     ],
     div "slack-thread-messages" [
       if tp.loading && tp.messages.isEmpty then
@@ -700,7 +833,7 @@ private def viewThreadPanel (model : Model) (tp : ThreadPanelState) : Html Msg :
         .keyed "thread-replies" replyRows
       ]
     ] [idAttr "slack-thread-messages"],
-    viewComposer model "thread" "Reply…" tp.composer tp.fileInput tp.sending tp.error
+    viewComposer model "thread" "Reply to thread…" tp.composer tp.fileInput tp.sending tp.error
       .threadComposerInput .threadFilesInput .threadComposerFormat .sendThreadReply
       [el "label" [cls "slack-thread-also-send"] [] [
         el "input" [idAttr "thread-also-send", attr "type" "checkbox", boolAttr "checked" tp.alsoSendToChannel]
@@ -729,7 +862,7 @@ private def viewRightSidebar (model : Model) : Html Msg :=
   el "aside" [idAttr "right-sidebar", cls "nyc-right-sidebar", attr "aria-label" "Members"] [] [
     div "nyc-right-header" [
       .text title,
-      btn "slack-thread-close" .toggleRightSidebar [.text "×"] [attr "aria-label" "Close members"]
+      btn "slack-thread-close" .toggleRightSidebar [iconClose] [attr "aria-label" "Close members"]
     ],
     div "nyc-right-list" (sorted.toList.map fun (u : UserProfile) =>
       let st := State.userPresenceStatus model u.id
@@ -760,7 +893,7 @@ private def viewChannelsPage (model : Model) (tab : String) : Html Msg :=
       .fragment (list.toList.map fun ch =>
         div "nyc-card" [
           div "" [
-            div "nyc-card-title" [.text ((if ch.isPrivate then "🔒 " else "#") ++ ch.name)],
+            div "nyc-card-title" [.text ((if ch.isPrivate then "🔒 " else "# ") ++ ch.name)],
             div "nyc-card-meta" [.text (if ch.description.isEmpty then s!"{ch.subscribers.size} members" else s!"{ch.description} · {ch.subscribers.size} members")]
           ],
           div "" [
@@ -808,7 +941,7 @@ private def viewDraftsPage (model : Model) : Html Msg :=
           | none => State.dmLabel model sm.dmUserIds
         div "nyc-card" [
           div "" [
-            div "nyc-card-title" [.text s!"{targetName} · {Util.formatShortDateTime sm.scheduledDeliveryTimestamp}"],
+            div "nyc-card-title" [.text s!"{targetName} · {Util.formatShortDateTime sm.scheduledDeliveryTimestamp model.tzOffsetMinutes}"],
             div "nyc-card-meta" [.text sm.content]
           ],
           btn "nyc-btn-subtle" (.deleteScheduled sm.id) [.text "Cancel"]
@@ -820,7 +953,7 @@ private def viewDraftsPage (model : Model) : Html Msg :=
       .fragment (model.reminders.toList.map fun r =>
         div "nyc-card" [
           div "" [
-            div "nyc-card-title" [.text (Util.formatShortDateTime r.scheduledDeliveryTimestamp)],
+            div "nyc-card-title" [.text (Util.formatShortDateTime r.scheduledDeliveryTimestamp model.tzOffsetMinutes)],
             div "nyc-card-meta" [.text r.content]
           ],
           btn "nyc-btn-subtle" (.deleteReminder r.id) [.text "Remove"]
@@ -894,7 +1027,7 @@ private def viewModal (model : Model) : Html Msg :=
       div "nyc-modal" ([
         div "nyc-modal-header" [
           el "h2" [] [] [.text title],
-          btn "slack-thread-close" .closeModal [.text "×"] [attr "aria-label" "Close"]
+          btn "slack-thread-close" .closeModal [iconClose] [attr "aria-label" "Close"]
         ]
       ] ++ body ++ [div "nyc-modal-actions" actions]) [attr "role" "dialog", attr "aria-modal" "true"] [onClickStop .noop]
     ] [] [onClick .closeModal]
@@ -1003,8 +1136,8 @@ private def viewModal (model : Model) : Html Msg :=
     ] [btn "nyc-btn-primary" .closeModal [.text "Done"]]
   | .emojiPicker msgId _ =>
     wrap "Add reaction" [
-      div "nyc-emoji-grid" (Util.emojiCatalog.toList.map fun (ename, ecode, glyph) =>
-        btn "nyc-emoji-cell" (.toggleReaction msgId ename ecode "unicode_emoji") [.text glyph] [attr "title" s!":{ename}:"])
+      div "nyc-emoji-grid" (Util.emojiCatalog.toList.map fun (ename, ecode, _) =>
+        btn "nyc-emoji-cell" (.toggleReaction msgId ename ecode "unicode_emoji") [emojiSpan ename ecode] [attr "title" s!":{ename}:"])
     ] [btn "nyc-btn-subtle" .closeModal [.text "Close"]]
   | .deleteConfirm msgId =>
     wrap "Delete message?" [
@@ -1023,32 +1156,45 @@ private def viewModal (model : Model) : Html Msg :=
 
 -- Middle Pane Header + Content
 private def viewMainPane (model : Model) : Html Msg :=
-  let (title, desc, chActions?) := match model.route with
-    | .channel sid _ =>
-      match State.findChannel model sid with
-      | some ch => (s!"#{ch.name}", ch.description, some ch)
-      | none => ("#channel", "", none)
-    | .topic sid topic _ =>
-      let chName := ((State.findChannel model sid).map Channel.name).getD "channel"
-      (s!"#{chName} › {topic}", "", State.findChannel model sid)
-    | .dm ids => (State.dmLabel model ids, "Direct message", none)
-    | .mentions => ("Activity", "Mentions", none)
-    | .saved => ("Saved", "Starred messages", none)
-    | .search q => ("Search results", s!"Query: {q}", none)
-    | .drafts => ("Drafts & Scheduled", "", none)
-    | .channels _ => ("Channels", "Browse or create channels", none)
-    | .settings => ("Settings", model.selfEmail, none)
+  let newMsgEmpty := model.newMessageActive && model.newMessageRecipients.isEmpty
+  let (titleNodes, desc, chActions?) : List (Html Msg) × String × Option Channel :=
+    if newMsgEmpty then
+      ([.text "New message"], "", none)
+    else match model.route with
+      | .channel sid _ =>
+        match State.findChannel model sid with
+        | some ch =>
+          let prefixNode := if ch.isPrivate then
+            el "span" [cls "nyc-header-hash"] [] [iconLock]
+          else
+            span "nyc-header-hash" "#"
+          ([prefixNode, .text ch.name], ch.description, some ch)
+        | none => ([span "nyc-header-hash" "#", .text "channel"], "", none)
+      | .topic sid topic _ =>
+        let chName := ((State.findChannel model sid).map Channel.name).getD "channel"
+        ([span "nyc-header-hash" "#", .text s!"{chName} › {topic}"], "", State.findChannel model sid)
+      | .dm ids =>
+        let dmIcon := el "span" [cls "nyc-header-dm-icon"] []
+          [if ids.size >= 2 then iconGroupHeader else iconUserHeader]
+        ([dmIcon, .text (State.dmHeaderLabel model ids)], "", none)
+      | .mentions => ([.text "Activity"], "", none)
+      | .saved => ([.text "Saved"], "", none)
+      | .search q => ([.text "Search results"], s!"Query: {q}", none)
+      | .drafts => ([.text "Drafts & Scheduled"], "", none)
+      | .channels _ => ([.text "Channels"], "Browse or create channels", none)
+      | .settings => ([.text "Settings"], model.selfEmail, none)
   let showComposer :=
-    model.newMessageActive || match model.route with
+    if newMsgEmpty then false
+    else model.newMessageActive || match model.route with
       | .channel _ _ | .topic _ _ _ | .dm _ => true
       | _ => false
   let composePlaceholder :=
     if model.newMessageActive && !model.newMessageRecipients.isEmpty then
-      s!"Message {State.dmLabel model model.newMessageRecipients}"
+      s!"Message {State.dmHeaderLabel model model.newMessageRecipients}"
     else match model.route with
       | .channel sid _ => s!"Message #{((State.findChannel model sid).map Channel.name).getD "channel"}"
       | .topic sid t _ => s!"Reply to #{((State.findChannel model sid).map Channel.name).getD "channel"} › {t}"
-      | .dm ids => s!"Message {State.dmLabel model ids}"
+      | .dm ids => s!"Message {State.dmHeaderLabel model ids}"
       | _ => "Write a message…"
   let typingTarget := match model.route with
     | .channel sid _ => s!"stream:{sid}:"
@@ -1056,27 +1202,26 @@ private def viewMainPane (model : Model) : Html Msg :=
     | .dm ids => s!"dm:{Util.dmKey ids}"
     | _ => ""
   let typingTxt := if typingTarget.isEmpty then none else State.currentTypingText model typingTarget
+  let hasAnyUnreads := State.totalAllUnreads model > 0
   el "main" [cls "nyc-main"] [] [
     -- View Header (49px)
     div "nyc-view-header" [
-      btn "nyc-mobile-back-btn" .toggleMobileSidebar [iconBack] [attr "aria-label" "Conversations"],
+      btn ("nyc-mobile-back-btn" ++ if hasAnyUnreads then " has-unreads" else "")
+        .toggleMobileSidebar [iconBack] [attr "aria-label" "Conversations"],
       div "nyc-view-title-group" [
-        el "h1" [cls "nyc-view-title"] [] [.text title],
+        el "h1" [cls "nyc-view-title"] [] titleNodes,
         if !desc.isEmpty then span "nyc-view-desc" desc else .fragment []
       ],
-      div "slack-header-actions" (match chActions? with
-        | some ch => [
-            btn ("slack-header-btn" ++ if model.rightSidebarOpen then " is-active" else "")
-              .toggleRightSidebar [iconUsers, .text (toString ch.subscribers.size)]
-              [idAttr "members-toggle-btn", attr "title" "Toggle member list"],
-            btn "slack-header-btn" (.openChannelSettings ch.id) [iconBell]
-              [idAttr "channel-settings-btn", attr "title" "Channel settings & notifications", attr "aria-label" "Channel settings"]
-          ]
-        | none => [
-            btn ("slack-header-btn" ++ if model.rightSidebarOpen then " is-active" else "")
-              .toggleRightSidebar [iconUsers, .text (toString (model.users.filter UserProfile.isActive).size)]
-              [idAttr "members-toggle-btn", attr "title" "Toggle people list"]
-          ])
+      match chActions? with
+      | some ch =>
+        div "slack-header-actions" [
+          btn ("slack-header-btn" ++ if model.rightSidebarOpen then " is-active" else "")
+            .toggleRightSidebar [iconUsers, .text (toString ch.subscribers.size)]
+            [idAttr "members-toggle-btn", attr "title" "Toggle member list"],
+          btn "slack-header-btn" (.openChannelSettings ch.id) [iconBell]
+            [idAttr "channel-settings-btn", attr "title" "Channel settings & notifications", attr "aria-label" "Channel settings"]
+        ]
+      | none => .fragment []
     ] [idAttr "message_view_header"],
     -- Optional status toast
     match model.statusBanner with
@@ -1087,17 +1232,20 @@ private def viewMainPane (model : Model) : Html Msg :=
       ] [attr "role" "status"]
     | none => .fragment [],
     -- Optional New Message "To:" bar
-    if model.newMessageActive then viewNewMessageBar model else .fragment [],
-    -- Main body
-    match model.route with
-    | .channels tab => viewChannelsPage model tab
-    | .drafts => viewDraftsPage model
-    | .settings => viewSettingsPage model
-    | _ => viewConversationFeed model,
+    if model.newMessageActive then viewNewMessageBar model newMsgEmpty else .fragment [],
+    -- Main body (hidden when New Message has no recipients yet, matching reference)
+    if newMsgEmpty then .fragment []
+    else match model.route with
+      | .channels tab => viewChannelsPage model tab
+      | .drafts => viewDraftsPage model
+      | .settings => viewSettingsPage model
+      | _ => viewConversationFeed model,
     -- Typing bar + Always-open composer
     if showComposer then
       .fragment [
-        div "nyc-typing-bar" [match typingTxt with | some t => .text t | none => .fragment []],
+        match typingTxt with
+        | some t => div "nyc-typing-bar" [.text t]
+        | none => .fragment [],
         viewComposer model "main" composePlaceholder model.composer model.composerFileInput
           model.composerSending model.composerError
           .composerInput .composerFilesInput .composerFormat .sendMainMessage [] true
@@ -1121,10 +1269,14 @@ def view (_ : Unit) (model : Model) : Html Msg :=
       ]
     ]
   else
+    let isMobileActivity := model.route == .mentions
+    let newMsgEmpty := model.newMessageActive && model.newMessageRecipients.isEmpty
     let shellCls := "nyc-shell" ++
       (if model.mobileShowSidebar then " mobile-sidebar-open" else "") ++
+      (if isMobileActivity then " mobile-activity" else "") ++
       (if model.mobileSearchOpen then " mobile-search-open" else "") ++
-      (if model.threadPanel.isSome then " slack-thread-open" else "")
+      (if model.threadPanel.isSome then " slack-thread-open" else "") ++
+      (if newMsgEmpty then " slack-new-message-empty" else "")
     div shellCls [
       viewTopbar model,
       viewRail model,
@@ -1135,7 +1287,7 @@ def view (_ : Unit) (model : Model) : Html Msg :=
         | some tp => viewThreadPanel model tp
         | none => if model.rightSidebarOpen then viewRightSidebar model else .fragment []
       ],
-      btn "nyc-mobile-fab" .openNewMessage [.text "+"] [attr "aria-label" "New message"],
+      btn "nyc-mobile-fab" .openNewMessage [iconPlus] [attr "aria-label" "New message"],
       viewModal model
     ] [idAttr "nyc-app"] [onClick .closePopovers]
 
