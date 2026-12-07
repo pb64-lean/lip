@@ -1,6 +1,7 @@
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 load("@lean_web//bazel/lean_web:defs.bzl", "lean_document", "wasm_application")
 load("@rules_lean//lean:defs.bzl", "lean_library")
+load(":site.bzl", "lip_web_site")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -80,4 +81,10 @@ wasm_application(
     source_maps = True,
     styles = ["styles/nyc.css"],
     template = ":page",
+)
+
+lip_web_site(
+    name = "site",
+    dist = ":dist",
+    static = [":static_assets"],
 )

@@ -53,19 +53,42 @@ private def validateOrigin (source : String) : Bool :=
     else if source.startsWith "http://" then (source.drop 7).toString else ""
   !host.isEmpty && host.toList.all (fun c => c.toNat < 128 && (c.isAlphanum || ".:-[]".contains c))
 
-private def webFiles (config : Options) : IO (Option FilePath × Option String) := do
-  let some dir := config.webRoot | return (none, none)
+private structure WebConfig where
+  staticDir : Option FilePath := none
+  assetsDir : Option FilePath := none
+  homeTemplate : Option String := none
+  wasmIndexHtml : Option String := none
+
+private def webFiles (config : Options) : IO WebConfig := do
+  let some dir := config.webRoot | return {}
+  let wasmRoot ← if ← (dir / "public" / "index.html").pathExists then pure (some (dir / "public"))
+    else if ← (dir / "index.html").pathExists then pure (some dir)
+    else pure none
+  if let some root := wasmRoot then
+    let assetsDir := root / "assets"
+    unless (← assetsDir.isDir) do throw (IO.userError "The Wasm web root must contain an assets directory")
+    let indexHtml ← IO.FS.readFile (root / "index.html")
+    let staticDir ← if ← (root / "static").isDir then pure (some (root / "static"))
+      else if ← (dir / "static").isDir then pure (some (dir / "static"))
+      else pure none
+    return { staticDir, assetsDir := some assetsDir, wasmIndexHtml := some indexHtml }
   let staticDir := dir / "static"
   unless (← staticDir.isDir) do throw (IO.userError "The web root must contain a static directory")
   let template ← IO.FS.readFile (dir / "home.html")
   match Web.home template Json.null config.realmName "http://localhost" "" with
   | .error error => throw (IO.userError error)
-  | .ok _ => return (some staticDir, some template)
+  | .ok _ => return { staticDir := some staticDir, homeTemplate := some template }
 
 private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
-    (staticDir : Option FilePath) (homeTemplate : Option String) : Async Unit := do
+    (web : WebConfig) : Async Unit := do
   let app : App := {
-    store, staticDir, homeTemplate, origin := config.origin, uploads := config.uploads
+    store
+    staticDir := web.staticDir
+    assetsDir := web.assetsDir
+    homeTemplate := web.homeTemplate
+    wasmIndexHtml := web.wasmIndexHtml
+    origin := config.origin
+    uploads := config.uploads
     presence := ← Std.Mutex.new (0, {})
     passwordWorkers := ← Std.Semaphore.new 4
   }
@@ -93,9 +116,9 @@ private def run (config : Options) : IO UInt32 := do
   match config.command, config.positional with
   | "serve", [] =>
     let some host := Std.Net.IPv4Addr.ofString config.host | throw (IO.userError "Invalid IPv4 listener address")
-    let (staticDir, homeTemplate) ← webFiles config
+    let web ← webFiles config
     let store ← Store.open (some config.data) { realmName }
-    (serve config store host staticDir homeTemplate).block
+    (serve config store host web).block
     return 0
   | "add-user", [email, fullName] =>
     let some password ← IO.getEnv "LIP_PASSWORD" | throw (IO.userError "Set LIP_PASSWORD to create a user")

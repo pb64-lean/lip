@@ -6,7 +6,7 @@ exports_files(["lean-toolchain"])
 npm_link_all_packages(name = "node_modules")
 
 alias(name = "lip", actual = "//cmd/lip:lip")
-alias(name = "web", actual = "//web:dist")
+alias(name = "web", actual = "//web:site")
 
 lean_lsp_server(
     name = "lean_lsp",

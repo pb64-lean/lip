@@ -47,6 +47,7 @@ private def findFile (bytes : ByteArray) (boundary : String) : Option FormFile :
 
 def mimeType (filename : String) : String :=
   match (filename.toLower.splitOn ".").getLast? with
+  | some "wasm" => "application/wasm"
   | some "html" => "text/html; charset=utf-8"
   | some "css" => "text/css; charset=utf-8"
   | some "js" | some "mjs" => "text/javascript; charset=utf-8"
@@ -70,7 +71,8 @@ def mimeType (filename : String) : String :=
   | some "pdf" => "application/pdf"
   | _ => "application/octet-stream"
 
-def staticFile (root : FilePath) (segments : List String) : IO Http.Reply := do
+def staticFile (root : FilePath) (segments : List String)
+    (cacheControl : String := "public, max-age=3600") : IO Http.Reply := do
   let missing := Http.failure (ApiError.notFound "Asset not found")
   let path := segments.foldl (· / ·) root
   if !(← path.pathExists) then return missing
@@ -81,7 +83,7 @@ def staticFile (root : FilePath) (segments : List String) : IO Http.Reply := do
   return {
     contentType := mimeType real.toString
     body := ← IO.FS.readBinFile real
-    headers := #[("cache-control", "public, max-age=3600")]
+    headers := #[("cache-control", cacheControl)]
   }
 
 private def pathId (file : Upload) : String :=
