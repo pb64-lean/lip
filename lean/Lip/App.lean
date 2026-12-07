@@ -261,8 +261,13 @@ private def dispatch (app : App) (req : Http.Incoming) : ContextAsync Http.Reply
   | _, ["logout"] | _, ["accounts", "logout"] => logout app req
   | "GET", "assets" :: pieces | "HEAD", "assets" :: pieces =>
     let some dir := app.assetsDir | return Http.failure (ApiError.notFound "Asset not found")
-    let isManifest := pieces.getLast?.any (·.endsWith ".manifest.json")
-    let cache := if isManifest then "no-cache" else "public, max-age=31536000, immutable"
+    let name := pieces.getLast?.getD ""
+    let isManifest := name.endsWith ".manifest.json"
+    let isHashed := !isManifest && !name.endsWith ".d.mts" && (name.splitOn ".").length >= 3
+    let cache :=
+      if isManifest then "no-store"
+      else if isHashed then "public, max-age=31536000, immutable"
+      else "no-cache"
     let reply ← Files.staticFile dir pieces cache
     return if req.method == "HEAD" then { reply with body := ByteArray.empty } else reply
   | "GET", "static" :: pieces | "HEAD", "static" :: pieces =>

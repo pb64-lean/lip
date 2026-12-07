@@ -8,6 +8,20 @@ def _lip_web_site_impl(ctx):
         "set -euo pipefail",
         'rm -rf "$1" && mkdir -p "$1/static"',
         'cp -RL "$2/public/." "$1/"',
+        # Content-hash unhashed WASM & glue filenames in manifest so browsers never serve stale immutable caches
+        'MANIFEST="$1/assets/dist_bundle.manifest.json"',
+        'if [ -f "$MANIFEST" ]; then',
+        '  WASM_HASH=$(sed -n \'/"sha256"/,/}/s/.*"wasm":[[:space:]]*"\\([0-9a-f]\\{12\\}\\).*/\\1/p\' "$MANIFEST" | head -n 1)',
+        '  GLUE_HASH=$(sed -n \'/"sha256"/,/}/s/.*"glue":[[:space:]]*"\\([0-9a-f]\\{12\\}\\).*/\\1/p\' "$MANIFEST" | head -n 1)',
+        '  if [ -n "$WASM_HASH" ] && [ -f "$1/assets/dist_bundle.wasm" ]; then',
+        '    mv "$1/assets/dist_bundle.wasm" "$1/assets/dist_bundle.${WASM_HASH}.wasm"',
+        '    sed -i "s|\\"wasm\\":[[:space:]]*\\"dist_bundle\\.wasm\\"|\\"wasm\\": \\"dist_bundle.${WASM_HASH}.wasm\\"|" "$MANIFEST"',
+        '  fi',
+        '  if [ -n "$GLUE_HASH" ] && [ -f "$1/assets/dist_bundle.mjs" ]; then',
+        '    mv "$1/assets/dist_bundle.mjs" "$1/assets/dist_bundle.${GLUE_HASH}.mjs"',
+        '    sed -i "s|\\"glue\\":[[:space:]]*\\"dist_bundle\\.mjs\\"|\\"glue\\": \\"dist_bundle.${GLUE_HASH}.mjs\\"|" "$MANIFEST"',
+        '  fi',
+        'fi',
     ]
     for f in static_files:
         # Strip leading package path "web/static/"
