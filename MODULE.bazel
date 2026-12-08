@@ -28,6 +28,31 @@ git_override(
     remote = "https://github.com/pb64-lean/lean-auth.git",
 )
 
+bazel_dep(name = "pg-lean", version = "0.1.0", repo_name = "pg_lean")
+archive_override(
+    module_name = "pg-lean",
+    integrity = "sha256-uOY7sHbKe6GWVsdbv2OGQp9rS2BTvQaW3qzsBxBW1kc=",
+    strip_prefix = "pg-lean-1fb600232f358251f1261ea315fbcbb9db533086",
+    urls = ["https://github.com/pb64-lean/pg-lean/archive/1fb600232f358251f1261ea315fbcbb9db533086.tar.gz"],
+)
+
+bazel_dep(name = "lean-pgx", version = "0.1.0")
+archive_override(
+    module_name = "lean-pgx",
+    integrity = "sha256-4Bmti5wnhx8+x2cD0LZPmuS6ER9SYc/IfI4T5e6n0ks=",
+    strip_prefix = "lean-pgx-763b5977bd9379f17be041140211fc59be11fb3f",
+    urls = ["https://github.com/pb64-lean/lean-pgx/archive/763b5977bd9379f17be041140211fc59be11fb3f.tar.gz"],
+)
+
+pgx_tools = use_extension("@lean-pgx//bazel:extensions.bzl", "lean_pgx_tools")
+use_repo(
+    pgx_tools,
+    "lean_pgx_coreutils",
+    "lean_pgx_postgresql_17",
+    "lean_pgx_postgresql_18",
+    "lean_pgx_socat",
+)
+
 typescript = use_extension("@aspect_rules_ts//ts:extensions.bzl", "typescript", dev_dependency = True)
 typescript.deps(version_from = "@lean_web//:package.json")
 use_repo(typescript, "npm_typescript")

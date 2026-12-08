@@ -43,6 +43,14 @@ structure User where
   settings : Json := Json.mkObj []
   deriving Inhabited, ToJson, FromJson
 
+instance : BEq User where
+  beq a b :=
+    a.id == b.id && a.email == b.email && a.fullName == b.fullName &&
+    a.apiKey == b.apiKey && a.passwordHash == b.passwordHash && a.active == b.active &&
+    a.role == b.role && a.joinedAt == b.joinedAt && a.avatarUrl == b.avatarUrl &&
+    a.isBot == b.isBot && a.botOwnerId == b.botOwnerId &&
+    a.settings.compress == b.settings.compress
+
 namespace User
 
 def isAdministrator (user : User) : Bool := user.role == 100 || user.role == 200
@@ -75,7 +83,7 @@ structure Session where
   csrf : String
   userId : Nat
   expiresAt : Nat
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure Channel where
   id : Nat
@@ -91,6 +99,15 @@ structure Channel where
   settings : Json := Json.mkObj []
   deriving Inhabited, ToJson, FromJson
 
+instance : BEq Channel where
+  beq a b :=
+    a.id == b.id && a.name == b.name && a.description == b.description &&
+    a.isPrivate == b.isPrivate && a.isArchived == b.isArchived &&
+    a.isWebPublic == b.isWebPublic &&
+    a.historyPublicToSubscribers == b.historyPublicToSubscribers &&
+    a.subscribers == b.subscribers && a.creatorId == b.creatorId &&
+    a.createdAt == b.createdAt && a.settings.compress == b.settings.compress
+
 def Channel.canReadBy (channel : Channel) (user : User) : Bool :=
   user.active && (channel.subscribers.contains user.id || (!channel.isPrivate && !user.isGuest))
 
@@ -102,7 +119,7 @@ structure ChannelFolder where
   createdAt : Nat
   order : Nat
   isArchived : Bool := false
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure Subscription where
   userId : Nat
@@ -110,6 +127,11 @@ structure Subscription where
   historyStartId : Nat := 0
   settings : Json := Json.mkObj []
   deriving Inhabited, ToJson, FromJson
+
+instance : BEq Subscription where
+  beq a b :=
+    a.userId == b.userId && a.channelId == b.channelId &&
+    a.historyStartId == b.historyStartId && a.settings.compress == b.settings.compress
 
 inductive Recipient where
   | channel (id : Nat)
@@ -121,12 +143,12 @@ structure Reaction where
   emojiName : String
   emojiCode : String
   reactionType : String := "unicode_emoji"
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure UserMessageFlags where
   userId : Nat
   flags : Array String
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure Message where
   id : Nat
@@ -143,6 +165,17 @@ structure Message where
   reactions : Array Reaction := #[]
   flags : Array UserMessageFlags := #[]
   deriving Inhabited, ToJson, FromJson
+
+instance : BEq Message where
+  beq a b :=
+    a.id == b.id && a.senderId == b.senderId && a.recipient == b.recipient &&
+    a.topic == b.topic && a.content == b.content && a.timestamp == b.timestamp &&
+    a.client == b.client && a.deliveredTo == b.deliveredTo &&
+    a.lastEditTimestamp == b.lastEditTimestamp &&
+    a.lastMovedTimestamp == b.lastMovedTimestamp &&
+    a.editHistory.size == b.editHistory.size &&
+    ((a.editHistory.zip b.editHistory).all fun (x, y) => x.compress == y.compress) &&
+    a.reactions == b.reactions && a.flags == b.flags
 
 namespace Message
 
@@ -166,7 +199,7 @@ structure TopicPreference where
   topic : String
   visibilityPolicy : Nat
   lastUpdated : Nat
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure UserStatus where
   userId : Nat
@@ -174,7 +207,7 @@ structure UserStatus where
   emojiName : String := ""
   emojiCode : String := ""
   reactionType : String := "unicode_emoji"
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure Draft where
   id : Nat
@@ -183,7 +216,7 @@ structure Draft where
   topic : String := ""
   content : String
   timestamp : Nat
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure ScheduledMessage where
   id : Nat
@@ -195,7 +228,7 @@ structure ScheduledMessage where
   client : String := "API"
   readBySender : Bool := false
   failed : Bool := false
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure Reminder where
   id : Nat
@@ -204,7 +237,7 @@ structure Reminder where
   scheduledAt : Nat
   note : String := ""
   failed : Bool := false
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure Upload where
   id : Nat
@@ -214,7 +247,7 @@ structure Upload where
   contentType : String
   size : Nat
   timestamp : Nat
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure ExternalIdentity where
   provider : String
@@ -223,7 +256,7 @@ structure ExternalIdentity where
   email : String
   userId : Nat
   linkedAt : Nat := 0
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure OAuthGrant where
   provider : String
@@ -234,7 +267,7 @@ structure OAuthGrant where
   encryptedToken : String
   expiresAt : Option Nat := none
   updatedAt : Nat := 0
-  deriving Inhabited, ToJson, FromJson
+  deriving Inhabited, BEq, ToJson, FromJson
 
 structure ChatState where
   formatVersion : Nat := 1

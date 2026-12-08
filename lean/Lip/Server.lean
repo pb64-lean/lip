@@ -7,7 +7,7 @@ structure Options where
   command : String := "serve"
   host : String := "127.0.0.1"
   port : Nat := 8080
-  data : FilePath := "lip-state.json"
+  databaseUrl : Option String := none
   uploads : FilePath := "lip-uploads"
   origin : Option String := none
   webRoot : Option FilePath := none
@@ -18,14 +18,15 @@ structure Options where
   google : OAuthService.GoogleStartupOptions := {}
 
 private def usage : String :=
-  "Usage: lip serve [--host IPV4] [--port PORT] [--data FILE]\n" ++
+  "Usage: lip serve [--host IPV4] [--port PORT] [--database-url URL]\n" ++
   "                 [--realm NAME] [--origin URL] [--web-root DIR] [--uploads DIR]\n" ++
   "                 [--google-client-id ID] [--google-oauth-json FILE]\n" ++
   "                 [--google-redirect-uri URL] [--google-signup open|existing]\n" ++
   "                 [--google-allowed-domain DOMAIN] [--google-hd DOMAIN]\n" ++
   "                 [--google-no-email-link] [--google-offline]\n" ++
-  "       lip add-user [--data FILE] [--realm NAME] [--admin] EMAIL FULL_NAME\n" ++
-  "       lip api-key [--data FILE] EMAIL\n" ++
+  "       lip add-user [--database-url URL] [--realm NAME] [--admin] EMAIL FULL_NAME\n" ++
+  "       lip api-key [--database-url URL] EMAIL\n" ++
+  "Database connection reads --database-url, LIP_DATABASE_URL, or LIP_DATABASE_URL_FILE.\n" ++
   "Set LIP_PASSWORD for add-user. The first user is the organization owner.\n" ++
   "Google OAuth also reads LIP_GOOGLE_CLIENT_ID, LIP_GOOGLE_CLIENT_SECRET(_FILE),\n" ++
   "LIP_GOOGLE_OAUTH_JSON, and optional LIP_OAUTH_TOKEN_KEY(_FILE).\n"
@@ -45,7 +46,7 @@ where
       let some port := value.toNat? | throw "Port must be an integer in 0..65535"
       unless port <= 65535 do throw "Port must be an integer in 0..65535"
       go rest { opts with port }
-    | "--data" :: value :: rest, opts => go rest { opts with data := FilePath.mk value }
+    | "--database-url" :: value :: rest, opts => go rest { opts with databaseUrl := some value }
     | "--uploads" :: value :: rest, opts => go rest { opts with uploads := FilePath.mk value }
     | "--origin" :: value :: rest, opts => go rest { opts with origin := some value }
     | "--web-root" :: value :: rest, opts => go rest { opts with webRoot := some (FilePath.mk value) }
@@ -73,6 +74,19 @@ where
     | value :: rest, opts =>
       if value.startsWith "-" then .error s!"Unknown option or missing argument: {value}"
       else go rest { opts with positional := opts.positional ++ [value] }
+
+private def resolveDatabaseUrl (config : Options) : IO String := do
+  if let some url := config.databaseUrl then
+    let trimmed := url.trimAscii.toString
+    if !trimmed.isEmpty then return trimmed
+  if let some url ← IO.getEnv "LIP_DATABASE_URL" then
+    let trimmed := url.trimAscii.toString
+    if !trimmed.isEmpty then return trimmed
+  if let some path ← IO.getEnv "LIP_DATABASE_URL_FILE" then
+    let raw ← IO.FS.readFile (FilePath.mk path)
+    let trimmed := raw.trimAscii.toString
+    if !trimmed.isEmpty then return trimmed
+  throw (IO.userError "PostgreSQL URL is required: pass --database-url or set LIP_DATABASE_URL / LIP_DATABASE_URL_FILE")
 
 private def validateOrigin (source : String) : Bool :=
   let host := if source.startsWith "https://" then (source.drop 8).toString
@@ -147,25 +161,36 @@ private def run (config : Options) : IO UInt32 := do
   match config.command, config.positional with
   | "serve", [] =>
     let some host := Std.Net.IPv4Addr.ofString config.host | throw (IO.userError "Invalid IPv4 listener address")
+    let databaseUrl ← resolveDatabaseUrl config
     let web ← webFiles config
-    let store ← Store.open (some config.data) { realmName }
-    let oauth ← OAuthService.loadGoogle? config.google config.origin config.port
-    (serve config store host web oauth).block
-    return 0
+    let store ← Store.open databaseUrl { realmName }
+    try
+      let oauth ← OAuthService.loadGoogle? config.google config.origin config.port
+      (serve config store host web oauth).block
+      return 0
+    finally
+      store.close
   | "add-user", [email, fullName] =>
     let some password ← IO.getEnv "LIP_PASSWORD" | throw (IO.userError "Set LIP_PASSWORD to create a user")
-    let store ← Store.open (some config.data) { realmName }
-    let state ← store.read
-    let role := if state.users.isEmpty then 100 else if config.admin then 200 else 400
-    match ← Auth.addUser store none email fullName password role with
-    | .error error => throw (IO.userError error.msg)
-    | .ok user => IO.println s!"Created user {user.id} ({user.email})"; return 0
+    let databaseUrl ← resolveDatabaseUrl config
+    let store ← Store.open databaseUrl { realmName }
+    try
+      let state ← store.read
+      let role := if state.users.isEmpty then 100 else if config.admin then 200 else 400
+      match ← Auth.addUser store none email fullName password role with
+      | .error error => throw (IO.userError error.msg)
+      | .ok user => IO.println s!"Created user {user.id} ({user.email})"; return 0
+    finally
+      store.close
   | "api-key", [email] =>
-    unless ← config.data.pathExists do throw (IO.userError "Data file does not exist")
-    let store ← Store.open (some config.data) { realmName }
-    let some user := (← store.read).userByEmail? email | throw (IO.userError "No such user")
-    IO.println user.apiKey
-    return 0
+    let databaseUrl ← resolveDatabaseUrl config
+    let store ← Store.open databaseUrl { realmName } (exclusiveLock := false) (seedIfEmpty := false)
+    try
+      let some user := (← store.read).userByEmail? email | throw (IO.userError "No such user")
+      IO.println user.apiKey
+      return 0
+    finally
+      store.close
   | _, _ => IO.eprint usage; return 2
 
 def main (args : List String) : IO UInt32 := do

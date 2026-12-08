@@ -1,50 +1,91 @@
-load("@rules_lean//lean:defs.bzl", "lean_test")
+load("@lean-pgx//bazel:defs.bzl", "pg_live_test")
+load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_library")
 
-lean_test(
-    name = "channels_test",
-    size = "small",
+lean_library(
+    name = "pg_helper",
+    testonly = True,
+    srcs = ["PgHelper.lean"],
+    strip_module_prefix = "lean",
+    deps = ["@pg_lean//:pg_lean"],
+)
+
+lean_binary(
+    name = "channels_runner",
+    testonly = True,
     srcs = ["Channels.lean"],
     strip_module_prefix = "lean",
     deps = [
+        ":pg_helper",
         "//lean/Lip:api",
         "//lean/Lip:channels",
         "//lean/Lip:store",
     ],
 )
 
-lean_test(
-    name = "messages_test",
-    size = "small",
+pg_live_test(
+    name = "channels_test",
+    size = "medium",
+    database = "//db:lip_db",
+    runner = ":channels_runner",
+)
+
+lean_binary(
+    name = "messages_runner",
+    testonly = True,
     srcs = ["Messages.lean"],
     strip_module_prefix = "lean",
     deps = [
+        ":pg_helper",
         "//lean/Lip:api",
         "//lean/Lip:messages",
         "//lean/Lip:store",
     ],
 )
 
-lean_test(
-    name = "scheduled_test",
-    size = "small",
+pg_live_test(
+    name = "messages_test",
+    size = "medium",
+    database = "//db:lip_db",
+    runner = ":messages_runner",
+)
+
+lean_binary(
+    name = "scheduled_runner",
+    testonly = True,
     srcs = ["Scheduled.lean"],
     strip_module_prefix = "lean",
     deps = [
+        ":pg_helper",
         "//lean/Lip:api",
         "//lean/Lip:scheduled",
         "//lean/Lip:store",
     ],
 )
 
-lean_test(
-    name = "oauth_test",
-    size = "small",
+pg_live_test(
+    name = "scheduled_test",
+    size = "medium",
+    database = "//db:lip_db",
+    runner = ":scheduled_runner",
+)
+
+lean_binary(
+    name = "oauth_runner",
+    testonly = True,
     srcs = ["OAuth.lean"],
     strip_module_prefix = "lean",
     deps = [
+        ":pg_helper",
         "//lean/Lip:app",
         "//lean/Lip:oauth",
         "@http_lean//:transport",
         "@tls13_lean//HaclStar:haclstar",
     ],
+)
+
+pg_live_test(
+    name = "oauth_test",
+    size = "medium",
+    database = "//db:lip_db",
+    runner = ":oauth_runner",
 )

@@ -1,0 +1,50 @@
+load(
+    "@lean-pgx//bazel:defs.bzl",
+    "lean_pg_library",
+    "pg_compat_test",
+    "pg_query_set",
+)
+load("@rules_lean//lean:defs.bzl", "lean_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "migrations/0001_initial.sql",
+])
+
+pg_query_set(
+    name = "queries",
+    srcs = glob(["queries/*.sql"]),
+    manifest = "queries/queries.json",
+)
+
+lean_pg_library(
+    name = "lip_db",
+    module_prefix = "LipDb",
+    migrations = ["migrations/0001_initial.sql"],
+    queries = ":queries",
+    schemas = ["lip"],
+)
+
+pg_compat_test(
+    name = "lip_db_pg17_pg18_test",
+    database = ":lip_db",
+)
+
+genrule(
+    name = "lip_migrations_src",
+    srcs = ["migrations/0001_initial.sql"],
+    outs = ["LipDb/Migrations.lean"],
+    cmd = """python3 -c '
+import json, sys
+sql = open(sys.argv[1], "r", encoding="utf-8").read()
+out = "module\\n\\npublic section\\n\\nnamespace LipDb.Migrations\\n\\ndef initialSql : String := " + json.dumps(sql) + "\\n\\nend LipDb.Migrations\\n"
+open(sys.argv[2], "w", encoding="utf-8").write(out)
+' $(location migrations/0001_initial.sql) $@""",
+)
+
+lean_library(
+    name = "lip_migrations",
+    srcs = [":lip_migrations_src"],
+    strip_module_prefix = "db",
+)

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -37,58 +38,149 @@ function resolveRunfile(relPath: string): string {
   return resolve(process.cwd(), relPath);
 }
 
+interface PgTools {
+  initdb: string;
+  postgres: string;
+  pg_isready: string;
+  pg_ctl: string;
+}
+
+async function pickFreePort(): Promise<number> {
+  return await new Promise<number>((resolvePort, rejectPort) => {
+    const srv = createServer();
+    srv.unref();
+    srv.once("error", rejectPort);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(err => (err ? rejectPort(err) : resolvePort(port)));
+    });
+  });
+}
+
+async function startPostgres(dir: string) {
+  const manifest = JSON.parse(await readFile(resolveRunfile(process.env.LIP_PG_TOOLS!), "utf8")) as PgTools;
+  const initdb = resolveRunfile(manifest.initdb);
+  const postgres = resolveRunfile(manifest.postgres);
+  const pgIsReady = resolveRunfile(manifest.pg_isready);
+  const pgCtl = resolveRunfile(manifest.pg_ctl);
+
+  const pgData = join(dir, "pgdata");
+  const pgEnv = { ...process.env, TZ: "UTC", LC_ALL: "C" };
+  await execFileAsync(initdb, ["-D", pgData, "--no-locale", "--encoding=UTF8", "--auth=trust", "--username=postgres"], {
+    env: pgEnv,
+  });
+
+  const port = await pickFreePort();
+  let pgLog = "";
+  const pgProc = spawn(
+    postgres,
+    [
+      "-D", pgData,
+      "-c", "listen_addresses=127.0.0.1",
+      "-c", "unix_socket_directories=",
+      "-p", String(port),
+      "-c", "timezone=UTC",
+      "-c", "max_connections=16",
+    ],
+    { env: pgEnv, stdio: ["ignore", "pipe", "pipe"] }
+  );
+  pgProc.stdout.on("data", chunk => { pgLog += String(chunk); });
+  pgProc.stderr.on("data", chunk => { pgLog += String(chunk); });
+
+  let ready = false;
+  for (let attempt = 0; attempt < 150; attempt++) {
+    if (pgProc.exitCode !== null) {
+      throw new Error(`PostgreSQL exited early (${pgProc.exitCode}): ${pgLog}`);
+    }
+    try {
+      await execFileAsync(pgIsReady, ["-q", "-h", "127.0.0.1", "-p", String(port), "-U", "postgres"], { env: pgEnv });
+      ready = true;
+      break;
+    } catch {
+      await new Promise(r => setTimeout(r, 50));
+    }
+  }
+  if (!ready) {
+    pgProc.kill("SIGKILL");
+    throw new Error(`PostgreSQL did not become ready on 127.0.0.1:${port}: ${pgLog}`);
+  }
+
+  return {
+    databaseUrl: `postgres://postgres@127.0.0.1:${port}/postgres?sslmode=disable`,
+    async stop() {
+      if (pgProc.exitCode === null) {
+        const exited = once(pgProc, "exit");
+        try {
+          await execFileAsync(pgCtl, ["-D", pgData, "-m", "fast", "-w", "stop"], { env: pgEnv });
+        } catch {
+          pgProc.kill("SIGTERM");
+        }
+        await exited;
+      }
+    },
+  };
+}
+
 async function startLipServer() {
   const dir = await mkdtemp(join(tmpdir(), "lip-wasm-e2e-"));
-  const dataFile = join(dir, "chat.json");
   const uploadsDir = join(dir, "uploads");
   const lipBin = resolveRunfile(process.env.LIP_BIN!);
   const webRoot = resolveRunfile(process.env.LIP_WEB_SITE!);
+  const pg = await startPostgres(dir);
 
-  await execFileAsync(lipBin, ["add-user", "--data", dataFile, "--realm", "NYC Lean Chat", "alice@nyc.lean", "Alice Admin"], {
-    env: { ...process.env, LIP_PASSWORD: "alice-password-123" },
-  });
-  await execFileAsync(lipBin, ["add-user", "--data", dataFile, "--realm", "NYC Lean Chat", "bob@nyc.lean", "Bob Builder"], {
-    env: { ...process.env, LIP_PASSWORD: "bob-password-123" },
-  });
-
-  const child = spawn(
-    lipBin,
-    ["serve", "--host", "127.0.0.1", "--port", "0", "--data", dataFile, "--uploads", uploadsDir, "--web-root", webRoot],
-    { stdio: ["ignore", "pipe", "pipe"] }
-  );
-
-  let stdout = "";
-  let stderr = "";
-  child.stderr.on("data", chunk => { stderr += String(chunk); });
-
-  const url = await new Promise<string>((resolveUrl, rejectUrl) => {
-    const timer = setTimeout(() => rejectUrl(new Error(`Lip startup timed out. stdout=${stdout} stderr=${stderr}`)), 15000);
-    child.once("exit", code => {
-      clearTimeout(timer);
-      rejectUrl(new Error(`Lip exited early (${code}). stderr=${stderr}`));
+  try {
+    await execFileAsync(lipBin, ["add-user", "--realm", "NYC Lean Chat", "alice@nyc.lean", "Alice Admin"], {
+      env: { ...process.env, LIP_DATABASE_URL: pg.databaseUrl, LIP_PASSWORD: "alice-password-123" },
     });
-    child.stdout.on("data", chunk => {
-      stdout += String(chunk);
-      const m = stdout.match(/Lip listening on (http:\/\/[^\s]+)/);
-      if (m) {
+    await execFileAsync(lipBin, ["add-user", "--realm", "NYC Lean Chat", "bob@nyc.lean", "Bob Builder"], {
+      env: { ...process.env, LIP_DATABASE_URL: pg.databaseUrl, LIP_PASSWORD: "bob-password-123" },
+    });
+
+    const child = spawn(
+      lipBin,
+      ["serve", "--host", "127.0.0.1", "--port", "0", "--uploads", uploadsDir, "--web-root", webRoot],
+      { env: { ...process.env, LIP_DATABASE_URL: pg.databaseUrl }, stdio: ["ignore", "pipe", "pipe"] }
+    );
+
+    let stdout = "";
+    let stderr = "";
+    child.stderr.on("data", chunk => { stderr += String(chunk); });
+
+    const url = await new Promise<string>((resolveUrl, rejectUrl) => {
+      const timer = setTimeout(() => rejectUrl(new Error(`Lip startup timed out. stdout=${stdout} stderr=${stderr}`)), 15000);
+      child.once("exit", code => {
         clearTimeout(timer);
-        resolveUrl(m[1]!);
-      }
+        rejectUrl(new Error(`Lip exited early (${code}). stderr=${stderr}`));
+      });
+      child.stdout.on("data", chunk => {
+        stdout += String(chunk);
+        const m = stdout.match(/Lip listening on (http:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolveUrl(m[1]!);
+        }
+      });
     });
-  });
 
-  return {
-    url,
-    dir,
-    async close() {
-      if (child.exitCode === null) {
-        const done = once(child, "exit");
-        child.kill("SIGTERM");
-        await done;
-      }
-      await rm(dir, { recursive: true, force: true });
-    },
-  };
+    return {
+      url,
+      dir,
+      async close() {
+        if (child.exitCode === null) {
+          const done = once(child, "exit");
+          child.kill("SIGTERM");
+          await done;
+        }
+        await pg.stop();
+        await rm(dir, { recursive: true, force: true });
+      },
+    };
+  } catch (err) {
+    await pg.stop();
+    await rm(dir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 function attachErrorCollector(page: Page, label: string, errors: string[]) {

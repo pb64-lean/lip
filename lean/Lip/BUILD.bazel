@@ -11,7 +11,12 @@ lean_library(
     name = "store",
     srcs = ["Store.lean"],
     strip_module_prefix = "lean",
-    deps = [":model"],
+    deps = [
+        ":model",
+        "//db:lip_db",
+        "//db:lip_migrations",
+        "@pg_lean//:pg_lean",
+    ],
 )
 
 lean_library(

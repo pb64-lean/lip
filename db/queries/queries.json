@@ -1,0 +1,956 @@
+{
+  "supportedServerMajors": [
+    17,
+    18
+  ],
+  "acquire_lock.sql": {
+    "leanName": "AcquireLock",
+    "cardinality": "exactlyOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "lockKey",
+        "nullable": false
+      }
+    ]
+  },
+  "get_realm.sql": {
+    "leanName": "GetRealm",
+    "cardinality": "zeroOrOne",
+    "parameters": []
+  },
+  "list_users.sql": {
+    "leanName": "ListUsers",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_sessions.sql": {
+    "leanName": "ListSessions",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_external_identities.sql": {
+    "leanName": "ListExternalIdentities",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_oauth_grants.sql": {
+    "leanName": "ListOauthGrants",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_channels.sql": {
+    "leanName": "ListChannels",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_channel_folders.sql": {
+    "leanName": "ListChannelFolders",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_subscriptions.sql": {
+    "leanName": "ListSubscriptions",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_messages.sql": {
+    "leanName": "ListMessages",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_topic_prefs.sql": {
+    "leanName": "ListTopicPrefs",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_user_statuses.sql": {
+    "leanName": "ListUserStatuses",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_drafts.sql": {
+    "leanName": "ListDrafts",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_scheduled_messages.sql": {
+    "leanName": "ListScheduledMessages",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_reminders.sql": {
+    "leanName": "ListReminders",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_uploads.sql": {
+    "leanName": "ListUploads",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "upsert_realm.sql": {
+    "leanName": "UpsertRealm",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "realmName",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "realmSettings",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "defaultChannelIds",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "nextUserId",
+        "nullable": false
+      },
+      {
+        "position": 5,
+        "name": "nextChannelId",
+        "nullable": false
+      },
+      {
+        "position": 6,
+        "name": "nextMessageId",
+        "nullable": false
+      },
+      {
+        "position": 7,
+        "name": "nextDraftId",
+        "nullable": false
+      },
+      {
+        "position": 8,
+        "name": "nextScheduledMessageId",
+        "nullable": false
+      },
+      {
+        "position": 9,
+        "name": "nextReminderId",
+        "nullable": false
+      },
+      {
+        "position": 10,
+        "name": "nextUploadId",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_user.sql": {
+    "leanName": "UpsertUser",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "email",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "fullName",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "apiKey",
+        "nullable": false
+      },
+      {
+        "position": 5,
+        "name": "passwordHash",
+        "nullable": false
+      },
+      {
+        "position": 6,
+        "name": "active",
+        "nullable": false
+      },
+      {
+        "position": 7,
+        "name": "role",
+        "nullable": false
+      },
+      {
+        "position": 8,
+        "name": "joinedAt",
+        "nullable": false
+      },
+      {
+        "position": 9,
+        "name": "avatarUrl",
+        "nullable": true
+      },
+      {
+        "position": 10,
+        "name": "isBot",
+        "nullable": false
+      },
+      {
+        "position": 11,
+        "name": "botOwnerId",
+        "nullable": true
+      },
+      {
+        "position": 12,
+        "name": "settings",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_session.sql": {
+    "leanName": "UpsertSession",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "token",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "csrf",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "expiresAt",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_external_identity.sql": {
+    "leanName": "UpsertExternalIdentity",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "issuer",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "subject",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "provider",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "email",
+        "nullable": false
+      },
+      {
+        "position": 5,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 6,
+        "name": "linkedAt",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_oauth_grant.sql": {
+    "leanName": "UpsertOauthGrant",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "provider",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "issuer",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "subject",
+        "nullable": false
+      },
+      {
+        "position": 5,
+        "name": "scopes",
+        "nullable": false
+      },
+      {
+        "position": 6,
+        "name": "encryptedToken",
+        "nullable": false
+      },
+      {
+        "position": 7,
+        "name": "expiresAt",
+        "nullable": true
+      },
+      {
+        "position": 8,
+        "name": "updatedAt",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_channel.sql": {
+    "leanName": "UpsertChannel",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "name",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "description",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "isPrivate",
+        "nullable": false
+      },
+      {
+        "position": 5,
+        "name": "isArchived",
+        "nullable": false
+      },
+      {
+        "position": 6,
+        "name": "isWebPublic",
+        "nullable": false
+      },
+      {
+        "position": 7,
+        "name": "historyPublicToSubscribers",
+        "nullable": false
+      },
+      {
+        "position": 8,
+        "name": "subscribers",
+        "nullable": false
+      },
+      {
+        "position": 9,
+        "name": "creatorId",
+        "nullable": false
+      },
+      {
+        "position": 10,
+        "name": "createdAt",
+        "nullable": false
+      },
+      {
+        "position": 11,
+        "name": "settings",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_channel_folder.sql": {
+    "leanName": "UpsertChannelFolder",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "name",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "description",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "creatorId",
+        "nullable": false
+      },
+      {
+        "position": 5,
+        "name": "createdAt",
+        "nullable": false
+      },
+      {
+        "position": 6,
+        "name": "sortOrder",
+        "nullable": false
+      },
+      {
+        "position": 7,
+        "name": "isArchived",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_subscription.sql": {
+    "leanName": "UpsertSubscription",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "channelId",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "historyStartId",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "settings",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_message.sql": {
+    "leanName": "UpsertMessage",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "senderId",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "recipientKind",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "channelId",
+        "nullable": true
+      },
+      {
+        "position": 5,
+        "name": "directUserIds",
+        "nullable": false
+      },
+      {
+        "position": 6,
+        "name": "topic",
+        "nullable": false
+      },
+      {
+        "position": 7,
+        "name": "content",
+        "nullable": false
+      },
+      {
+        "position": 8,
+        "name": "timestamp",
+        "nullable": false
+      },
+      {
+        "position": 9,
+        "name": "client",
+        "nullable": false
+      },
+      {
+        "position": 10,
+        "name": "deliveredTo",
+        "nullable": false
+      },
+      {
+        "position": 11,
+        "name": "lastEditTimestamp",
+        "nullable": true
+      },
+      {
+        "position": 12,
+        "name": "lastMovedTimestamp",
+        "nullable": true
+      },
+      {
+        "position": 13,
+        "name": "editHistory",
+        "nullable": false
+      },
+      {
+        "position": 14,
+        "name": "reactions",
+        "nullable": false
+      },
+      {
+        "position": 15,
+        "name": "flags",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_topic_pref.sql": {
+    "leanName": "UpsertTopicPref",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "channelId",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "topic",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "visibilityPolicy",
+        "nullable": false
+      },
+      {
+        "position": 5,
+        "name": "lastUpdated",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_user_status.sql": {
+    "leanName": "UpsertUserStatus",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "text",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "emojiName",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "emojiCode",
+        "nullable": false
+      },
+      {
+        "position": 5,
+        "name": "reactionType",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_draft.sql": {
+    "leanName": "UpsertDraft",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "recipientKind",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "channelId",
+        "nullable": true
+      },
+      {
+        "position": 5,
+        "name": "directUserIds",
+        "nullable": false
+      },
+      {
+        "position": 6,
+        "name": "topic",
+        "nullable": false
+      },
+      {
+        "position": 7,
+        "name": "content",
+        "nullable": false
+      },
+      {
+        "position": 8,
+        "name": "timestamp",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_scheduled_message.sql": {
+    "leanName": "UpsertScheduledMessage",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "recipientKind",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "channelId",
+        "nullable": true
+      },
+      {
+        "position": 5,
+        "name": "directUserIds",
+        "nullable": false
+      },
+      {
+        "position": 6,
+        "name": "topic",
+        "nullable": false
+      },
+      {
+        "position": 7,
+        "name": "content",
+        "nullable": false
+      },
+      {
+        "position": 8,
+        "name": "deliveryAt",
+        "nullable": false
+      },
+      {
+        "position": 9,
+        "name": "client",
+        "nullable": false
+      },
+      {
+        "position": 10,
+        "name": "readBySender",
+        "nullable": false
+      },
+      {
+        "position": 11,
+        "name": "failed",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_reminder.sql": {
+    "leanName": "UpsertReminder",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "messageId",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "scheduledAt",
+        "nullable": false
+      },
+      {
+        "position": 5,
+        "name": "note",
+        "nullable": false
+      },
+      {
+        "position": 6,
+        "name": "failed",
+        "nullable": false
+      }
+    ]
+  },
+  "upsert_upload.sql": {
+    "leanName": "UpsertUpload",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "ownerId",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "path",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "fileName",
+        "nullable": false
+      },
+      {
+        "position": 5,
+        "name": "contentType",
+        "nullable": false
+      },
+      {
+        "position": 6,
+        "name": "size",
+        "nullable": false
+      },
+      {
+        "position": 7,
+        "name": "timestamp",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_user.sql": {
+    "leanName": "DeleteUser",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_session.sql": {
+    "leanName": "DeleteSession",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "token",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_external_identity.sql": {
+    "leanName": "DeleteExternalIdentity",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "issuer",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "subject",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_oauth_grant.sql": {
+    "leanName": "DeleteOauthGrant",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "provider",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_channel.sql": {
+    "leanName": "DeleteChannel",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_channel_folder.sql": {
+    "leanName": "DeleteChannelFolder",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_subscription.sql": {
+    "leanName": "DeleteSubscription",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "channelId",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_message.sql": {
+    "leanName": "DeleteMessage",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_topic_pref.sql": {
+    "leanName": "DeleteTopicPref",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "channelId",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "topic",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_user_status.sql": {
+    "leanName": "DeleteUserStatus",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_draft.sql": {
+    "leanName": "DeleteDraft",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_scheduled_message.sql": {
+    "leanName": "DeleteScheduledMessage",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_reminder.sql": {
+    "leanName": "DeleteReminder",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_upload.sql": {
+    "leanName": "DeleteUpload",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  }
+}

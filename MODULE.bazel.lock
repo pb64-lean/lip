@@ -149,6 +149,8 @@
     "https://bcr.bazel.build/modules/rules_license/0.0.7/MODULE.bazel": "088fbeb0b6a419005b89cf93fe62d9517c0a2b8bb56af3244af65ecfe37e7d5d",
     "https://bcr.bazel.build/modules/rules_license/1.0.0/MODULE.bazel": "a7fda60eefdf3d8c827262ba499957e4df06f659330bbe6cdbdb975b768bb65c",
     "https://bcr.bazel.build/modules/rules_license/1.0.0/source.json": "a52c89e54cc311196e478f8382df91c15f7a2bfdf4c6cd0e2675cc2ff0b56efb",
+    "https://bcr.bazel.build/modules/rules_nixpkgs_core/0.13.0/MODULE.bazel": "b826d994220017d44c8a4e55435c2c2e6b4733eaaff69fff65232e0010afcb7b",
+    "https://bcr.bazel.build/modules/rules_nixpkgs_core/0.13.0/source.json": "c542b96a9d6ab189bd1a65da43e6c7b8be5f1099876ffba35cd9d2275f82740e",
     "https://bcr.bazel.build/modules/rules_nodejs/6.2.0/MODULE.bazel": "ec27907f55eb34705adb4e8257952162a2d4c3ed0f0b3b4c3c1aad1fac7be35e",
     "https://bcr.bazel.build/modules/rules_nodejs/6.5.0/MODULE.bazel": "546d0cf79f36f9f6e080816045f97234b071c205f4542e3351bd4424282a8810",
     "https://bcr.bazel.build/modules/rules_nodejs/6.7.3/MODULE.bazel": "c22a48b2a0dbf05a9dc5f83837bbc24c226c1f6e618de3c3a610044c9f336056",
@@ -455,6 +457,111 @@
         ]
       }
     },
+    "@@lean-pgx+//bazel:extensions.bzl%lean_pgx_tools": {
+      "general": {
+        "bzlTransitiveDigest": "b0nWSUGB5OYmRZLezakXedlAWg/EcyFO6PF6GKDL3uU=",
+        "usagesDigest": "FWAuxMotn5wWIs/i2rVEYVFxCIxQT/U34aMjFs7AQXQ=",
+        "recordedFileInputs": {},
+        "recordedDirentsInputs": {},
+        "envVariables": {},
+        "generatedRepoSpecs": {
+          "lean_pgx_postgres_nixpkgs": {
+            "repoRuleId": "@@rules_nixpkgs_core+//:nixpkgs.bzl%_nixpkgs_local_repository",
+            "attributes": {
+              "unmangled_name": "lean_pgx_postgres_nixpkgs",
+              "nix_file": "@@lean-pgx+//:postgres.nix",
+              "nix_file_deps": [
+                "@@lean-pgx+//:postgres.json"
+              ],
+              "nix_file_content": ""
+            }
+          },
+          "lean_pgx_postgresql_17": {
+            "repoRuleId": "@@rules_nixpkgs_core+//:nixpkgs.bzl%_nixpkgs_package",
+            "attributes": {
+              "unmangled_name": "lean_pgx_postgresql_17",
+              "attribute_path": "postgresql_17",
+              "nix_file_deps": {},
+              "nix_file_content": "",
+              "repository": "@@lean-pgx++lean_pgx_tools+lean_pgx_postgres_nixpkgs//:lean_pgx_postgres_nixpkgs",
+              "repositories": {},
+              "build_file_content": "filegroup(\n    name = \"toolchain\",\n    srcs = glob([\"bin/**\", \"lib/**\", \"share/**\"]),\n    visibility = [\"//visibility:public\"],\n)\n",
+              "nixopts": [],
+              "quiet": false,
+              "fail_not_supported": true
+            }
+          },
+          "lean_pgx_postgresql_18": {
+            "repoRuleId": "@@rules_nixpkgs_core+//:nixpkgs.bzl%_nixpkgs_package",
+            "attributes": {
+              "unmangled_name": "lean_pgx_postgresql_18",
+              "attribute_path": "postgresql_18",
+              "nix_file_deps": {},
+              "nix_file_content": "",
+              "repository": "@@lean-pgx++lean_pgx_tools+lean_pgx_postgres_nixpkgs//:lean_pgx_postgres_nixpkgs",
+              "repositories": {},
+              "build_file_content": "filegroup(\n    name = \"toolchain\",\n    srcs = glob([\"bin/**\", \"lib/**\", \"share/**\"]),\n    visibility = [\"//visibility:public\"],\n)\n",
+              "nixopts": [],
+              "quiet": false,
+              "fail_not_supported": true
+            }
+          },
+          "lean_pgx_socat": {
+            "repoRuleId": "@@rules_nixpkgs_core+//:nixpkgs.bzl%_nixpkgs_package",
+            "attributes": {
+              "unmangled_name": "lean_pgx_socat",
+              "attribute_path": "socat",
+              "nix_file_deps": {},
+              "nix_file_content": "",
+              "repository": "@@lean-pgx++lean_pgx_tools+lean_pgx_postgres_nixpkgs//:lean_pgx_postgres_nixpkgs",
+              "repositories": {},
+              "build_file_content": "filegroup(\n    name = \"toolchain\",\n    srcs = [\"bin/socat\", \"bin/socat1\"],\n    visibility = [\"//visibility:public\"],\n)\n",
+              "nixopts": [],
+              "quiet": false,
+              "fail_not_supported": true
+            }
+          },
+          "lean_pgx_coreutils": {
+            "repoRuleId": "@@rules_nixpkgs_core+//:nixpkgs.bzl%_nixpkgs_package",
+            "attributes": {
+              "unmangled_name": "lean_pgx_coreutils",
+              "attribute_path": "coreutils",
+              "nix_file_deps": {},
+              "nix_file_content": "",
+              "repository": "@@lean-pgx++lean_pgx_tools+lean_pgx_postgres_nixpkgs//:lean_pgx_postgres_nixpkgs",
+              "repositories": {},
+              "build_file_content": "filegroup(\n    name = \"toolchain\",\n    srcs = [\n        \"bin/coreutils\",\n        \"bin/mkdir\",\n        \"bin/mktemp\",\n        \"bin/rm\",\n        \"bin/sleep\",\n    ],\n    visibility = [\"//visibility:public\"],\n)\n",
+              "nixopts": [],
+              "quiet": false,
+              "fail_not_supported": true
+            }
+          }
+        },
+        "moduleExtensionMetadata": {
+          "explicitRootModuleDirectDeps": [
+            "lean_pgx_postgresql_17",
+            "lean_pgx_postgresql_18",
+            "lean_pgx_socat",
+            "lean_pgx_coreutils"
+          ],
+          "explicitRootModuleDirectDevDeps": [],
+          "useAllRepos": "NO",
+          "reproducible": false
+        },
+        "recordedRepoMappingEntries": [
+          [
+            "lean-pgx+",
+            "rules_nixpkgs_core",
+            "rules_nixpkgs_core+"
+          ],
+          [
+            "rules_nixpkgs_core+",
+            "bazel_skylib",
+            "bazel_skylib+"
+          ]
+        ]
+      }
+    },
     "@@lean-wasm+//bazel/lean_wasm:extensions.bzl%lean_wasm": {
       "general": {
         "bzlTransitiveDigest": "DR6hFeE6JZnOOYNokW9XYGLFxpLTuOCiPfrN1YV4wFk=",
@@ -710,6 +817,40 @@
             "",
             "rules_lean",
             "rules_lean+"
+          ]
+        ]
+      }
+    },
+    "@@rules_nixpkgs_core+//extensions:repository.bzl%nix_repo": {
+      "general": {
+        "bzlTransitiveDigest": "dTTtWNdwe7E4j77oKh1mHI1qtdxfaVSGSZa1oPf2QjU=",
+        "usagesDigest": "ZjI2xoiQBaRz3qc721Gc+tXJ9FrSWkJDOJeEXWOvz4Q=",
+        "recordedFileInputs": {},
+        "recordedDirentsInputs": {},
+        "envVariables": {},
+        "generatedRepoSpecs": {
+          "nixpkgs": {
+            "repoRuleId": "@@rules_nixpkgs_core+//:nixpkgs.bzl%_nixpkgs_http_repository",
+            "attributes": {
+              "unmangled_name": "nixpkgs",
+              "url": "https://github.com/NixOS/nixpkgs/archive/refs/tags/24.05.tar.gz",
+              "strip_prefix": "nixpkgs-24.05",
+              "integrity": "",
+              "sha256": "911314b81780f26fdaf87e17174210bdbd40c86bac1795212f257cdc236a1e78"
+            }
+          }
+        },
+        "moduleExtensionMetadata": {
+          "explicitRootModuleDirectDeps": [],
+          "explicitRootModuleDirectDevDeps": [],
+          "useAllRepos": "NO",
+          "reproducible": false
+        },
+        "recordedRepoMappingEntries": [
+          [
+            "rules_nixpkgs_core+",
+            "bazel_skylib",
+            "bazel_skylib+"
           ]
         ]
       }

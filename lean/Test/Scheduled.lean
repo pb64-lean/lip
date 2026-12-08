@@ -1,6 +1,7 @@
 import Lip.Api
 import Lip.Scheduled
 import Lip.Store
+import Test.PgHelper
 
 open Lean Lip
 
@@ -24,52 +25,64 @@ private def call (store : Store) (user : User) (method : String) (path : List St
 private def arrayFor (value : Json) (key : String) : Array Json :=
   (jget value key).getD #[]
 
-def main : IO Unit := do
-  let store ← Store.open none base
-  let _ ← store.register alice.id "alice"
-  let _ ← store.register bob.id "bob"
-  let now ← unixSeconds
-  let sent ← call store alice "POST" ["scheduled_messages"] #[
-    ("type", "stream"), ("to", "1"), ("topic", "Thread"), ("content", "Schedule"),
-    ("scheduled_delivery_timestamp", toString (now + 60))]
-  check (jget sent "scheduled_message_id" == some 1) "scheduled ID"
-  let received ← call store alice "GET" ["scheduled_messages"]
-  check ((arrayFor received "scheduled_messages").size == 1) "scheduled GET"
-  let outside ← call store bob "GET" ["scheduled_messages"]
-  check ((arrayFor outside "scheduled_messages").isEmpty) "scheduled entry visible to Bob"
-  let _ ← call store alice "PATCH" ["scheduled_messages", "1"] #[("content", "Edited Schedule")]
-  let addLater ← call store bob "POST" ["scheduled_messages"] #[
-    ("type", "private"), ("to", "[1]"), ("content", "Will delete"),
-    ("scheduled_delivery_timestamp", toString (now + 30))]
-  check (jget addLater "scheduled_message_id" == some 2) "second scheduled ID"
-  let _ ← call store bob "DELETE" ["scheduled_messages", "2"]
-  Scheduled.runDue store
-  check ((← store.read).messages.isEmpty) "early send"
-  let dueTime ← unixSeconds
-  let .ok () ← store.modify (fun state => .ok ((), { state with
-    scheduledMessages := state.scheduledMessages.map (fun item => { item with deliveryAt := dueTime }) }, #[]))
-    | throw (IO.userError "could not advance scheduled fixture")
-  Scheduled.runDue store
-  Scheduled.runDue store
-  let state ← store.read
-  check (state.messages.size == 1 && state.messages[0]!.content == "Edited Schedule") "dispatch exactly once"
-  check (state.scheduledMessages.isEmpty) "queue completion"
-  let .ok events ← store.poll bob.id "bob" (-1) | throw (IO.userError "bob queue")
-  check ((events.map fun entry => (jget entry "type" : Option String)) ==
-    #[some "scheduled_messages", some "scheduled_messages", some "message"]) "scheduled event deliveries"
-  let now ← unixSeconds
-  let addedReminder ← call store bob "POST" ["reminders"] #[
-    ("message_id", "1"), ("note", "My note"), ("scheduled_delivery_timestamp", toString (now + 60))]
-  check (jget addedReminder "reminder_id" == some 1) "reminder creation"
-  let stateBefore ← store.read
-  check ((stateBefore.reminders.map (·.userId)) == #[bob.id]) "owner persistence"
-  let dueTime ← unixSeconds
-  let .ok () ← store.modify (fun state => .ok ((), { state with
-    reminders := state.reminders.map (fun item => { item with scheduledAt := dueTime }) }, #[]))
-    | throw (IO.userError "could not advance reminder fixture")
-  Scheduled.runDue store
-  let state ← store.read
-  check (state.messages.size == 2 && state.reminders.isEmpty &&
-    state.canReadMessage bob.id state.messages[1]! &&
-    !state.canReadMessage alice.id state.messages[1]!) "reminder private delivery"
-  IO.println "Lip scheduling and reminders smoke passed"
+def main (args : List String) : IO Unit := do
+  let databaseUrl ← Lip.Test.parseDatabaseUrl args
+  let store ← Store.open databaseUrl base
+  try
+    let _ ← store.register alice.id "alice"
+    let _ ← store.register bob.id "bob"
+    let now ← unixSeconds
+    let sent ← call store alice "POST" ["scheduled_messages"] #[
+      ("type", "stream"), ("to", "1"), ("topic", "Thread"), ("content", "Schedule"),
+      ("scheduled_delivery_timestamp", toString (now + 60))]
+    check (jget sent "scheduled_message_id" == some 1) "scheduled ID"
+    let received ← call store alice "GET" ["scheduled_messages"]
+    check ((arrayFor received "scheduled_messages").size == 1) "scheduled GET"
+    let outside ← call store bob "GET" ["scheduled_messages"]
+    check ((arrayFor outside "scheduled_messages").isEmpty) "scheduled entry visible to Bob"
+    let _ ← call store alice "PATCH" ["scheduled_messages", "1"] #[("content", "Edited Schedule")]
+    let addLater ← call store bob "POST" ["scheduled_messages"] #[
+      ("type", "private"), ("to", "[1]"), ("content", "Will delete"),
+      ("scheduled_delivery_timestamp", toString (now + 30))]
+    check (jget addLater "scheduled_message_id" == some 2) "second scheduled ID"
+    let _ ← call store bob "DELETE" ["scheduled_messages", "2"]
+    Scheduled.runDue store
+    check ((← store.read).messages.isEmpty) "early send"
+    let dueTime ← unixSeconds
+    let .ok () ← store.modify (fun state => .ok ((), { state with
+      scheduledMessages := state.scheduledMessages.map (fun item => { item with deliveryAt := dueTime }) }, #[]))
+      | throw (IO.userError "could not advance scheduled fixture")
+    Scheduled.runDue store
+    Scheduled.runDue store
+    let state ← store.read
+    check (state.messages.size == 1 && state.messages[0]!.content == "Edited Schedule") "dispatch exactly once"
+    check (state.scheduledMessages.isEmpty) "queue completion"
+    let .ok events ← store.poll bob.id "bob" (-1) | throw (IO.userError "bob queue")
+    check ((events.map fun entry => (jget entry "type" : Option String)) ==
+      #[some "scheduled_messages", some "scheduled_messages", some "message"]) "scheduled event deliveries"
+    let now ← unixSeconds
+    let addedReminder ← call store bob "POST" ["reminders"] #[
+      ("message_id", "1"), ("note", "My note"), ("scheduled_delivery_timestamp", toString (now + 60))]
+    check (jget addedReminder "reminder_id" == some 1) "reminder creation"
+    let stateBefore ← store.read
+    check ((stateBefore.reminders.map (·.userId)) == #[bob.id]) "owner persistence"
+    let dueTime ← unixSeconds
+    let .ok () ← store.modify (fun state => .ok ((), { state with
+      reminders := state.reminders.map (fun item => { item with scheduledAt := dueTime }) }, #[]))
+      | throw (IO.userError "could not advance reminder fixture")
+    Scheduled.runDue store
+    let state ← store.read
+    check (state.messages.size == 2 && state.reminders.isEmpty &&
+      state.canReadMessage bob.id state.messages[1]! &&
+      !state.canReadMessage alice.id state.messages[1]!) "reminder private delivery"
+  finally
+    store.close
+
+  let reloaded ← Store.open databaseUrl {}
+  try
+    let state ← reloaded.read
+    check (state.messages.size == 2 && state.scheduledMessages.isEmpty && state.reminders.isEmpty)
+      "scheduled deliveries did not persist in PostgreSQL"
+  finally
+    reloaded.close
+  IO.println "Lip scheduling and reminders PostgreSQL smoke passed"

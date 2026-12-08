@@ -1,7 +1,7 @@
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 load("@lean_web//bazel/lean_web:defs.bzl", "browser_test", "lean_document", "wasm_application")
 load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
-load(":site.bzl", "lip_web_site")
+load(":site.bzl", "lip_web_site", "pg_tools_manifest")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -206,17 +206,25 @@ ts_project(
     ],
 )
 
+pg_tools_manifest(
+    name = "pg_tools",
+    testonly = True,
+    postgres = "@lean_pgx_postgresql_18//:toolchain",
+)
+
 browser_test(
     name = "browser_test",
     size = "large",
     src = "browser.test.mjs",
     data = [
         ":browser_test_ts",
+        ":pg_tools",
         ":site",
         "//cmd/lip:lip",
     ],
     env = {
         "LIP_BIN": "$(rootpath //cmd/lip:lip)",
+        "LIP_PG_TOOLS": "$(rootpath :pg_tools)",
         "LIP_WEB_SITE": "$(rootpath :site)",
     },
 )

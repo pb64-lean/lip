@@ -51,3 +51,24 @@ lip_web_site = rule(
         "static": attr.label_list(allow_files = True, mandatory = True),
     },
 )
+
+def _pg_tools_manifest_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".json")
+    tools = {}
+    for name in ["initdb", "postgres", "pg_isready", "pg_ctl"]:
+        matches = [f for f in ctx.files.postgres if f.basename == name and f.dirname.endswith("/bin")]
+        if len(matches) != 1:
+            fail("PostgreSQL toolchain must contain bin/%s (found %s)" % (name, len(matches)))
+        tools[name] = matches[0].short_path
+    ctx.actions.write(out, json.encode(tools))
+    return [DefaultInfo(
+        files = depset([out]),
+        runfiles = ctx.runfiles(files = [out] + ctx.files.postgres),
+    )]
+
+pg_tools_manifest = rule(
+    implementation = _pg_tools_manifest_impl,
+    attrs = {
+        "postgres": attr.label(allow_files = True, mandatory = True),
+    },
+)
