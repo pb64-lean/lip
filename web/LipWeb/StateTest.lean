@@ -209,6 +209,71 @@ def testBootstrapUnreadsAndTimezone : IO Unit := do
   assertEq "utc formatTime" (Util.formatTime 1796625180 0) "6:33 AM"
   assertEq "est formatTime" (Util.formatTime 1796625180 300) "1:33 AM"
 
+def testOAuthBootstrapAndAvatar : IO Unit := do
+  let bootJson := Json.mkObj [
+    ("csrf_token", toJson "tok"),
+    ("realm_name", toJson "NYC Lean Chat"),
+    ("has_password", toJson false),
+    ("oauth_status", Json.mkObj [
+      ("google_enabled", toJson true),
+      ("identities", Json.arr #[Json.mkObj [
+        ("provider", toJson "google"),
+        ("issuer", toJson "https://accounts.google.com"),
+        ("email", toJson "bill@softshell.ai"),
+        ("linked_at", toJson (1765070000 : Nat))
+      ]]),
+      ("grants", Json.arr #[Json.mkObj [
+        ("provider", toJson "google"),
+        ("scopes", toJson #["openid", "email", "profile"]),
+        ("updated_at", toJson (1765070000 : Nat))
+      ]])
+    ]),
+    ("state_data", Json.mkObj [
+      ("user_id", toJson (1 : Nat)),
+      ("email", toJson "bill@softshell.ai"),
+      ("full_name", toJson "Bill"),
+      ("avatar_url", toJson "/avatar/1?v=deadbeef"),
+      ("role", toJson (100 : Nat)),
+      ("is_owner", toJson true),
+      ("is_admin", toJson true),
+      ("realm_users", Json.arr #[Json.mkObj [
+        ("user_id", toJson (1 : Nat)),
+        ("email", toJson "bill@softshell.ai"),
+        ("full_name", toJson "Bill"),
+        ("avatar_url", toJson "/avatar/1?v=deadbeef"),
+        ("role", toJson (100 : Nat)),
+        ("is_owner", toJson true),
+        ("is_admin", toJson true)
+      ]])
+    ])
+  ]
+  match JsonCodec.decodeBootstrap bootJson with
+  | .error e => throw (IO.userError s!"decodeBootstrap OAuth failed: {e}")
+  | .ok b =>
+    let m := State.applyBootstrap {} b ""
+    assertEq "hasPassword false" m.hasPassword false
+    assertEq "selfRole owner" (State.selfRoleLabel m) (some "Owner")
+    assertEq "self avatar URL" (State.userAvatarUrl m 1) "/avatar/1?v=deadbeef"
+    assertTrue "google identity linked" ((State.googleIdentity? m).any (·.email == "bill@softshell.ai"))
+    assertTrue "google grant decoded" ((State.googleGrant? m).any (·.scopes == #["openid", "email", "profile"]))
+    let updateEv := Json.mkObj [
+      ("id", toJson (1 : Int)),
+      ("type", toJson "realm_user"),
+      ("op", toJson "update"),
+      ("person", Json.mkObj [
+        ("user_id", toJson (1 : Nat)),
+        ("email", toJson "bill@softshell.ai"),
+        ("full_name", toJson "Bill Peterson"),
+        ("avatar_url", toJson "/avatar/1?v=cafebabe"),
+        ("role", toJson (100 : Nat)),
+        ("is_owner", toJson true),
+        ("is_admin", toJson true)
+      ])
+    ]
+    let m2 := State.applyEvent m updateEv
+    assertEq "live avatar update" (State.userAvatarUrl m2 1) "/avatar/1?v=cafebabe"
+    assertEq "live name update" m2.selfFullName "Bill Peterson"
+
 def main : IO Unit := do
   testHashRouting
   testThreadTopicGeneration
@@ -216,4 +281,5 @@ def main : IO Unit := do
   testMultipartBuilder
   testEventReduction
   testBootstrapUnreadsAndTimezone
+  testOAuthBootstrapAndAvatar
   IO.println "LipWeb.StateTest passed!"

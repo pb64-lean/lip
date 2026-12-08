@@ -259,6 +259,33 @@ def decodeUnreadBreakdown (selfUserId : Nat) (unreadObj : Json) :
 def decodeUnreadIds (unreadObj : Json) : Array Nat :=
   (decodeUnreadBreakdown 0 unreadObj).1
 
+def decodeLinkedIdentity (j : Json) : Option LinkedIdentity :=
+  let provider := getStr j "provider"
+  let email := getStr j "email"
+  if provider.isEmpty then none
+  else some {
+    provider
+    issuer := getStr j "issuer"
+    email
+    linkedAt := getNat j "linked_at" 0
+  }
+
+def decodeOAuthGrantSummary (j : Json) : Option OAuthGrantSummary :=
+  let provider := getStr j "provider"
+  if provider.isEmpty then none
+  else some {
+    provider
+    scopes := getStrArr j "scopes"
+    expiresAt := getOptNat j "expires_at"
+    updatedAt := getNat j "updated_at" 0
+  }
+
+def decodeOAuthStatus (j : Json) : OAuthStatus := {
+  googleEnabled := getBool j "google_enabled" false
+  identities := (getArr j "identities").filterMap decodeLinkedIdentity
+  grants := (getArr j "grants").filterMap decodeOAuthGrantSummary
+}
+
 def decodeBootstrap (root : Json) : Except String BootstrapData := do
   let stateData := match root.getObjVal? "state_data" with
     | .ok sd => sd
@@ -311,6 +338,10 @@ def decodeBootstrap (root : Json) : Except String BootstrapData := do
   let reminders := (getArr stateData "reminders").filterMap decodeReminder
   let colorScheme := getNat userSettings "color_scheme" 1
   let enterSends := getBool userSettings "enter_sends" true
+  let oauthStatus := match root.getObjVal? "oauth_status" with
+    | .ok obj => decodeOAuthStatus obj
+    | .error _ => {}
+  let hasPassword := getBool root "has_password" true
   return {
     csrfToken
     realmName
@@ -320,7 +351,12 @@ def decodeBootstrap (root : Json) : Except String BootstrapData := do
     selfUserId
     selfEmail := getStr stateData "email"
     selfFullName := getStr stateData "full_name"
+    selfAvatarUrl := getStr stateData "avatar_url"
+    selfRole := getNat stateData "role" 400
+    selfIsOwner := getBool stateData "is_owner" false
     selfIsAdmin := getBool stateData "is_admin" false || getBool stateData "is_owner" false
+    hasPassword
+    oauthStatus
     colorScheme
     enterSends
     users

@@ -109,7 +109,7 @@ private def navigateTo (model : Model) (route : ViewRoute) (updateHash : Bool :=
     composerError := ""
     composerPreview := none
     openActionMenu := none
-    personalMenuOpen := false
+    accountMenuAnchor := none
     gearMenuOpen := false
     mentionPickerTarget := none
     emojiInsertTarget := none
@@ -123,7 +123,10 @@ private def navigateTo (model : Model) (route : ViewRoute) (updateHash : Bool :=
     | .topic _ _ (some nearId) => loadFeedDirective route (toString nearId) 100 100 true false
     | _ => loadFeedDirective route "newest" 200 0 true false
   let dmDirs := if railTab == .dms then loadDmPreviewsDirective next else []
-  { state := next, plan := ⟨hashDir ++ feedDirs ++ dmDirs⟩ }
+  let oauthDirs := match route with
+    | .settings => [runTask "oauth-status" (Api.fetchOAuthStatus.bind fun r => .pure (.oauthStatusLoaded r))]
+    | _ => []
+  { state := next, plan := ⟨hashDir ++ feedDirs ++ dmDirs ++ oauthDirs⟩ }
 
 private def hashSubscription : Subscription AppEffects Msg :=
   Api.liftEvents <|
@@ -350,16 +353,17 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
     let nextOpen := !model.rightSidebarOpen
     .stay { model with rightSidebarOpen := nextOpen, threadPanel := if nextOpen then none else model.threadPanel }
 
-  | .togglePersonalMenu =>
-    .stay { model with personalMenuOpen := !model.personalMenuOpen, gearMenuOpen := false, openActionMenu := none }
+  | .toggleAccountMenu anchor =>
+    let next := if model.accountMenuAnchor == some anchor then none else some anchor
+    .stay { model with accountMenuAnchor := next, gearMenuOpen := false, openActionMenu := none }
 
   | .toggleGearMenu =>
-    .stay { model with gearMenuOpen := !model.gearMenuOpen, personalMenuOpen := false, openActionMenu := none }
+    .stay { model with gearMenuOpen := !model.gearMenuOpen, accountMenuAnchor := none, openActionMenu := none }
 
   | .closePopovers =>
     .stay { model with
       openActionMenu := none
-      personalMenuOpen := false
+      accountMenuAnchor := none
       gearMenuOpen := false
       mentionPickerTarget := none
       emojiInsertTarget := none }
@@ -761,7 +765,7 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
   | .toggleActionMenu msgId inThread =>
     let target : MessageActionMenu := { messageId := msgId, inThread }
     let next := if model.openActionMenu == some target then none else some target
-    .stay { model with openActionMenu := next, personalMenuOpen := false, gearMenuOpen := false }
+    .stay { model with openActionMenu := next, accountMenuAnchor := none, gearMenuOpen := false }
 
   | .toggleReaction msgId emojiName emojiCode reactionType =>
     let alreadyReacted := match State.findMessage model msgId with
@@ -1196,13 +1200,50 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
     | _ => .stay { model with settingsMessage := Api.failureText err }
 
   | .openHelpModal =>
-    .stay { model with gearMenuOpen := false, personalMenuOpen := false, modal := .help }
+    .stay { model with gearMenuOpen := false, accountMenuAnchor := none, modal := .help }
 
   | .closeModal =>
     .stay { model with modal := .none }
 
+  | .copySelfEmail =>
+    { state := { model with accountMenuAnchor := none }
+      plan := .single (runTask "copy-email" ((Api.hostCopyText model.selfEmail).bind fun ok =>
+        .pure (.apiDone (some (if ok then "Copied email address." else "Could not copy email address.")) (.ok ())))) }
+
+  | .startGoogleAuth returnPath loginHint =>
+    let params :=
+      let base := if returnPath.isEmpty then [] else [("next", returnPath)]
+      match loginHint with
+      | some hint => if hint.isEmpty then base else base ++ [("login_hint", hint)]
+      | none => base
+    let url := "/auth/google/start" ++ Util.encodeQuery params
+    { state := { model with accountMenuAnchor := none, gearMenuOpen := false }
+      plan := .single (runTask "google-auth" (taskUnit (Api.hostRedirect url))) }
+
+  | .revokeGoogleGrant =>
+    if model.revokingGoogle then .stay model
+    else
+      { state := { model with revokingGoogle := true, settingsMessage := "" }
+        plan := .single (runTask "revoke-google" ((Api.revokeGoogleGrant model.csrfToken).bind
+          fun r => .pure (.googleGrantRevoked r))) }
+
+  | .googleGrantRevoked (.ok _) =>
+    { state := { model with revokingGoogle := false, settingsMessage := "Revoked stored Google OAuth tokens." }
+      plan := .single (runTask "oauth-status" (Api.fetchOAuthStatus.bind fun r => .pure (.oauthStatusLoaded r))) }
+
+  | .googleGrantRevoked (.error err) =>
+    match err with
+    | .unauthorized => handleFailure { model with revokingGoogle := false } .unauthorized
+    | _ => .stay { model with revokingGoogle := false, settingsMessage := Api.failureText err }
+
+  | .oauthStatusLoaded (.ok status) =>
+    .stay { model with oauthStatus := status }
+
+  | .oauthStatusLoaded (.error _) =>
+    .stay model
+
   | .signOut =>
-    { state := { model with personalMenuOpen := false }
+    { state := { model with accountMenuAnchor := none }
       plan := .single (runTask "logout" ((Api.logout model.csrfToken).bind fun _ => .pure .signOutDone)) }
 
   | .signOutDone =>

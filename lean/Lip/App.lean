@@ -2,16 +2,23 @@ import Lip.Files
 import Lip.OAuth
 import Lip.Realm
 import Lip.Web
+import HttpLean.Transport
 import Std.Sync.Semaphore
 
 namespace Lip
 open Lean Std.Async System
+
+abbrev AvatarCache := Std.Mutex (Std.HashMap String (Nat × String × ByteArray))
+
+abbrev AvatarFetcher := String → IO (Except String (String × ByteArray))
 
 structure App where
   store : Store
   presence : Users.Presence
   passwordWorkers : Std.Semaphore
   oauth : Option OAuthService := none
+  avatarCache : Option AvatarCache := none
+  avatarFetcher : Option AvatarFetcher := none
   origin : Option String := none
   staticDir : Option FilePath := none
   assetsDir : Option FilePath := none
@@ -277,7 +284,9 @@ private def apiRoutes (app : App) (incoming : Http.Incoming) (path : List String
     return Http.api (data.map fun stateData => ok [
       ("csrf_token", toJson csrf),
       ("realm_name", toJson state.realmName),
-      ("state_data", stateData)
+      ("state_data", stateData),
+      ("oauth_status", OAuthService.statusJson state user.id app.oauth.isSome),
+      ("has_password", toJson (!user.passwordHash.isEmpty))
     ])
   if incoming.method == "POST" && (path == ["user_uploads"] || path == ["upload_file"]) then
     return ← Files.upload incoming app.store app.uploads user
@@ -327,19 +336,97 @@ private def avatarInitials (name : String) : String :=
     | [] => ['?']
   (String.ofList chars).toUpper
 
-private def avatarSvg (user : User) : Http.Reply :=
+private def avatarSvg (user : User) (cacheControl : String := "private, max-age=3600") : Http.Reply :=
   let bg := avatarPalette[user.id % avatarPalette.size]!
   let initials := Web.htmlEscape (avatarInitials user.fullName)
   let svg :=
     s!"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">" ++
-    s!"<rect width=\"64\" height=\"64\" rx=\"14\" fill=\"{bg}\"/>" ++
+    s!"<rect width=\"64\" height=\"64\" fill=\"{bg}\"/>" ++
     s!"<text x=\"50%\" y=\"52%\" dominant-baseline=\"middle\" text-anchor=\"middle\" " ++
     s!"fill=\"#f7eee0\" font-family=\"Lato,system-ui,sans-serif\" font-weight=\"700\" font-size=\"26\">{initials}</text></svg>"
   {
     contentType := "image/svg+xml; charset=utf-8"
     body := svg.toUTF8
-    headers := #[("cache-control", "private, max-age=3600")]
+    headers := #[("cache-control", cacheControl)]
   }
+
+/-- Restrict server-side avatar proxying strictly to HTTPS Google avatar CDN hosts on port 443. -/
+def isAllowedAvatarUrl (url : String) : Bool :=
+  if url.utf8ByteSize > 1024 then false
+  else match HttpLean.Url.parseInitial url with
+    | .error _ => false
+    | .ok uri =>
+      uri.scheme == .https && uri.explicitPort.isNone &&
+      match uri.host with
+      | .name name =>
+        let host := (toString name).toLower
+        host == "lh3.googleusercontent.com" ||
+        host.endsWith ".googleusercontent.com" ||
+        host.endsWith ".ggpht.com"
+      | _ => false
+
+def allowedAvatarContentType (raw : String) : Option String :=
+  let media := ((raw.splitOn ";").headD "").trimAscii.toString.toLower
+  if ["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"].contains media then
+    some media
+  else none
+
+/-- Fetch an allowlisted HTTPS avatar image over TLS 1.3 without sending a Referer header. -/
+def defaultAvatarFetcher (http : HttpLean.Client) : AvatarFetcher := fun url => do
+  unless isAllowedAvatarUrl url do return .error "avatar host not allowed"
+  try
+    match ← http.send {
+      url
+      headers := #[("accept", "image/webp,image/png,image/jpeg,image/*;q=0.8")]
+    } with
+    | .error _ => return .error "avatar fetch failed"
+    | .ok resp =>
+      if resp.status != 200 || resp.body.isEmpty || resp.body.size > 524288 then
+        return .error "invalid avatar response"
+      let some ct := (resp.headers.get? "content-type").bind allowedAvatarContentType
+        | return .error "unsupported avatar content-type"
+      return .ok (ct, resp.body)
+  catch _ => return .error "avatar fetch exception"
+
+private def avatarCacheTtlSeconds : Nat := 3600
+
+private def serveAvatar (app : App) (user : User) : ContextAsync Http.Reply := do
+  if let some url := user.avatarUrl then
+    if isAllowedAvatarUrl url then
+      let now ← unixSeconds
+      if let some cache := app.avatarCache then
+        let hit? ← cache.atomically do
+          let map ← get
+          match map[url]? with
+          | some (fetchedAt, ct, bytes) =>
+            if now < fetchedAt + avatarCacheTtlSeconds then return some (ct, bytes)
+            else return none
+          | none => return none
+        if let some (ct, bytes) := hit? then
+          return {
+            contentType := ct
+            body := bytes
+            headers := #[("cache-control", "private, max-age=3600")]
+          }
+      if let some fetch := app.avatarFetcher then
+        let task ← IO.asTask (fetch url) .dedicated
+        match ← Async.ofAsyncTask task with
+        | .ok (ct, bytes) =>
+          if let some validCt := allowedAvatarContentType ct then
+            if !bytes.isEmpty && bytes.size ≤ 524288 then
+              if let some cache := app.avatarCache then
+                cache.atomically do
+                  let map ← get
+                  let pruned := if map.size ≥ 256 then ({} : Std.HashMap String (Nat × String × ByteArray)) else map
+                  set (pruned.insert url (now, validCt, bytes))
+              return {
+                contentType := validCt
+                body := bytes
+                headers := #[("cache-control", "private, max-age=3600")]
+              }
+        | .error _ => pure ()
+      return avatarSvg user "private, max-age=60"
+  return avatarSvg user
 
 private def dispatch (app : App) (req : Http.Incoming) : ContextAsync Http.Reply := do
   match req.method, req.path with
@@ -369,11 +456,7 @@ private def dispatch (app : App) (req : Http.Incoming) : ContextAsync Http.Reply
     let state ← app.store.read
     let some (_, _) ← credentials state req | return Http.failure (ApiError.unauthorized)
     let some user := id.toNat?.bind state.user? | return Http.failure (ApiError.notFound "User not found")
-    if let some dir := app.staticDir then
-      if ← (dir / "images" / "default-avatar.png").pathExists then
-        let reply := Http.redirect "/static/images/default-avatar.png"
-        return { reply with headers := reply.headers.push ("cache-control", "private, max-age=3600") }
-    return avatarSvg user
+    return ← serveAvatar app user
   | "GET", ["user_uploads", "1", key] =>
     let state ← app.store.read
     let some (user, _) ← credentials state req | return Http.failure (ApiError.unauthorized)

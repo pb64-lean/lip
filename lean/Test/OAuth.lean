@@ -26,13 +26,17 @@ private def testJwks : String :=
 
 private def signIdToken (issuer clientId sub nonce email : String)
     (emailVerified : Bool := true) (name : String := "Test User")
-    (issuedAt : Nat := 1000) (expiresAt : Nat := 2000) : String := Id.run do
+    (issuedAt : Nat := 1000) (expiresAt : Nat := 2000)
+    (picture? : Option String := none) : String := Id.run do
   let header := Json.mkObj [("alg", .str "Ed25519"), ("kid", .str "k1"), ("typ", .str "JWT")]
-  let claims := Json.mkObj [
+  let baseClaims := [
     ("iss", .str issuer), ("sub", .str sub), ("aud", .str clientId),
     ("iat", toJson issuedAt), ("exp", toJson expiresAt), ("nonce", .str nonce),
     ("email", .str email), ("email_verified", .bool emailVerified), ("name", .str name)
   ]
+  let claims := Json.mkObj (match picture? with
+    | some pic => baseClaims ++ [("picture", .str pic)]
+    | none => baseClaims)
   let input := Base64Url.encode header.compress.toUTF8 ++ "." ++ Base64Url.encode claims.compress.toUTF8
   return input ++ "." ++ Base64Url.encode (HaclStar.Signature.ed25519Sign seed input.toUTF8)
 
@@ -62,6 +66,7 @@ private def mkConfig : ProviderConfig := {
 private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
   let nowRef ← Std.Mutex.new (1000 : Nat)
   let nextSub ← Std.Mutex.new ("sub-alice", "alice@example.com", "Alice", true)
+  let nextPic ← Std.Mutex.new (some "https://lh3.googleusercontent.com/a/alice-v1")
   let nextNonce ← Std.Mutex.new ""
   let revoked ← Std.Mutex.new false
   let cfg := mkConfig
@@ -72,8 +77,9 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       if url == cfg.tokenEndpoint then
         if body.contains "grant_type=authorization_code" then
           let (sub, email, name, verified) ← nextSub.atomically get
+          let pic? ← nextPic.atomically get
           let nonce ← nextNonce.atomically get
-          let idt := signIdToken cfg.issuer cfg.clientId sub nonce email verified name now (now + 600)
+          let idt := signIdToken cfg.issuer cfg.clientId sub nonce email verified name now (now + 600) pic?
           let resp := Json.mkObj [
             ("access_token", .str s!"at-{sub}-1"), ("token_type", .str "Bearer"),
             ("expires_in", toJson (300 : Nat)), ("refresh_token", .str s!"rt-{sub}"),
@@ -120,6 +126,17 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       | throw (IO.userError "complete 1 failed")
     ensure (alice.role == 100 && alice.email == "alice@example.com" && alice.fullName == "Alice" && alice.passwordHash.isEmpty)
       "first Google user is passwordless owner"
+    ensure (alice.avatarUrl == some "https://lh3.googleusercontent.com/a/alice-v1")
+      "Google picture claim persisted on new OAuth user"
+    ensure (alice.publicAvatarUrl.any (·.startsWith "/avatar/1?v="))
+      "public avatar URL uses same-origin cache-busted path"
+    -- Verify SSRF allowlist on avatar proxy host validation
+    ensure (App.isAllowedAvatarUrl "https://lh3.googleusercontent.com/a/alice-v1") "Google CDN avatar URL allowed"
+    ensure (App.isAllowedAvatarUrl "https://yt3.ggpht.com/avatar") "ggpht CDN avatar URL allowed"
+    ensure (!App.isAllowedAvatarUrl "http://lh3.googleusercontent.com/a/alice-v1") "non-HTTPS avatar rejected"
+    ensure (!App.isAllowedAvatarUrl "https://169.254.169.254/latest/meta-data/") "metadata IP avatar rejected"
+    ensure (!App.isAllowedAvatarUrl "https://evil.example.com/pic.png") "arbitrary host avatar rejected"
+    ensure (!App.isAllowedAvatarUrl "https://lh3.googleusercontent.com:8443/a/pic") "custom port avatar rejected"
     ensure (ret1 == "/#narrow/channel/general") "returnTo preserved"
     ensure ((← store.read).subscription? alice.id 1 |>.isSome) "default channel subscribed"
     -- Passwordless account must reject password login
@@ -209,12 +226,21 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     ensure (!(← restrictedSvc.complete store tx7 { code? := some "c7", state? := some st7 }).isOk)
       "disallowed domain rejected"
 
-    -- 6. Real HTTP route test via Lip.App + Std.Http.Server
+    -- 6. Real HTTP route test via Lip.App + Std.Http.Server (including same-origin avatar proxy & bootstrap)
+    let avatarCache ← Std.Mutex.new ({} : Std.HashMap String (Nat × String × ByteArray))
+    let avatarFetches ← Std.Mutex.new (0 : Nat)
+    let samplePng : ByteArray := ByteArray.mk #[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    let mockAvatarFetch : AvatarFetcher := fun url => do
+      avatarFetches.atomically (modify (· + 1))
+      if url.contains "dave-v1" then return .ok ("image/png", samplePng)
+      else return .error "upstream error"
     let app : App := {
       store
       presence := ← Std.Mutex.new (0, {})
       passwordWorkers := ← Std.Semaphore.new 4
       oauth := some svc
+      avatarCache := some avatarCache
+      avatarFetcher := some mockAvatarFetch
       origin := some "https://lean.softshell.ai"
     }
     let server ← (Std.Http.Server.serve (.v4 { addr := .ofParts 127 0 0 1, port := 0 }) app Http.config).block
@@ -242,6 +268,7 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       let some nHttp := queryParamOfUrl loc "nonce" | throw (IO.userError "http nonce")
       nextNonce.atomically (set nHttp)
       nextSub.atomically (set ("sub-dave", "dave@softshell.ai", "Dave", true))
+      nextPic.atomically (set (some "https://lh3.googleusercontent.com/a/dave-v1"))
 
       let .ok cbResp ← http.send {
         url := s!"http://127.0.0.1:{port}/auth/google/callback?code=http-code&state={stHttp}"
@@ -261,6 +288,44 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       let statusBody := (String.fromUTF8? statusResp.body).getD ""
       ensure (statusResp.status == 200 && statusBody.contains "dave@softshell.ai" && statusBody.contains "\"google_enabled\":true")
         "/json/oauth/status returns Dave's linked identity"
+
+      -- Bootstrap exposes oauth_status, has_password=false, and same-origin avatar path (never raw external URL)
+      let .ok bootResp ← http.send {
+        url := s!"http://127.0.0.1:{port}/json/bootstrap"
+        headers := #[("cookie", sessPair)]
+      } | throw (IO.userError "GET /json/bootstrap")
+      let bootBody := (String.fromUTF8? bootResp.body).getD ""
+      ensure (bootResp.status == 200 && bootBody.contains "\"has_password\":false" &&
+          bootBody.contains "\"oauth_status\"" && bootBody.contains "/avatar/4?v=" &&
+          !bootBody.contains "lh3.googleusercontent.com")
+        "/json/bootstrap includes oauth_status, has_password, and same-origin avatar URL"
+
+      -- Unauthenticated avatar fetch rejected
+      let .ok unauthAv ← http.send { url := s!"http://127.0.0.1:{port}/avatar/4" }
+        | throw (IO.userError "unauth GET /avatar/4")
+      ensure (unauthAv.status == 401) "unauthenticated /avatar/4 rejected"
+
+      -- Authenticated avatar fetch proxies image bytes and caches across repeated requests
+      let .ok av1 ← http.send {
+        url := s!"http://127.0.0.1:{port}/avatar/4"
+        headers := #[("cookie", sessPair)]
+      } | throw (IO.userError "GET /avatar/4 (1)")
+      ensure (av1.status == 200 && av1.headers.get? "content-type" == some "image/png" && av1.body == samplePng)
+        "/avatar/4 proxied Google avatar PNG bytes"
+      let .ok av2 ← http.send {
+        url := s!"http://127.0.0.1:{port}/avatar/4"
+        headers := #[("cookie", sessPair)]
+      } | throw (IO.userError "GET /avatar/4 (2)")
+      ensure (av2.status == 200 && av2.body == samplePng && (← avatarFetches.atomically get) == 1)
+        "/avatar/4 served from cache on second request"
+
+      -- Upstream fetch error gracefully falls back to initials SVG (no broken image)
+      let .ok avFallback ← http.send {
+        url := s!"http://127.0.0.1:{port}/avatar/1"
+        headers := #[("cookie", sessPair)]
+      } | throw (IO.userError "GET /avatar/1 fallback")
+      ensure (avFallback.status == 200 && (avFallback.headers.get? "content-type" |>.getD "").startsWith "image/svg+xml")
+        "/avatar/1 falls back to SVG when upstream fetch fails"
     finally
       http.close
       server.shutdownAndWait.block
@@ -274,8 +339,9 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     let state ← reloaded.read
     ensure (state.users.size == 4) "all 4 OAuth/local users persisted in PostgreSQL"
     ensure (state.externalIdentities.size == 4) "all 4 external identities persisted in PostgreSQL"
-    ensure ((state.userByExternalIdentity? cfg.issuer "sub-dave").any (·.email == "dave@softshell.ai"))
-      "Dave's external identity survived restart"
+    ensure ((state.userByExternalIdentity? cfg.issuer "sub-dave").any fun u =>
+      u.email == "dave@softshell.ai" && u.avatarUrl == some "https://lh3.googleusercontent.com/a/dave-v1")
+      "Dave's external identity and Google picture URL survived restart"
     ensure (state.oauthGrant? "google" 1 |>.isNone) "revoked grant remained deleted"
   finally
     reloaded.close

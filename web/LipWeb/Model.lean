@@ -18,6 +18,32 @@ structure UserProfile where
   timezone : String := "UTC"
   deriving BEq, Repr, Inhabited
 
+structure LinkedIdentity where
+  provider : String
+  issuer : String
+  email : String
+  linkedAt : Nat := 0
+  deriving BEq, Repr, Inhabited
+
+structure OAuthGrantSummary where
+  provider : String
+  scopes : Array String := #[]
+  expiresAt : Option Nat := none
+  updatedAt : Nat := 0
+  deriving BEq, Repr, Inhabited
+
+structure OAuthStatus where
+  googleEnabled : Bool := false
+  identities : Array LinkedIdentity := #[]
+  grants : Array OAuthGrantSummary := #[]
+  deriving BEq, Repr, Inhabited
+
+inductive AccountMenuAnchor where
+  | topbar
+  | rail
+  | mobile
+  deriving BEq, DecidableEq, Repr
+
 structure Channel where
   id : Nat
   name : String
@@ -221,7 +247,12 @@ structure BootstrapData where
   selfUserId : Nat
   selfEmail : String
   selfFullName : String
+  selfAvatarUrl : String := ""
+  selfRole : Nat := 400
+  selfIsOwner : Bool := false
   selfIsAdmin : Bool
+  hasPassword : Bool := true
+  oauthStatus : OAuthStatus := {}
   colorScheme : Nat
   enterSends : Bool
   users : Array UserProfile
@@ -259,7 +290,13 @@ structure Model where
   selfUserId : Nat := 0
   selfEmail : String := ""
   selfFullName : String := ""
+  selfAvatarUrl : String := ""
+  selfRole : Nat := 400
+  selfIsOwner : Bool := false
   selfIsAdmin : Bool := false
+  hasPassword : Bool := true
+  oauthStatus : OAuthStatus := {}
+  revokingGoogle : Bool := false
   colorScheme : Nat := 1 -- 1=auto, 2=dark, 3=light
   enterSends : Bool := true
   users : Array UserProfile := #[]
@@ -303,7 +340,7 @@ structure Model where
   newMessageInput : Forms.EditingState := textEditing ""
   threadPanel : Option ThreadPanelState := none
   openActionMenu : Option MessageActionMenu := none
-  personalMenuOpen : Bool := false
+  accountMenuAnchor : Option AccountMenuAnchor := none
   gearMenuOpen : Bool := false
   mentionPickerTarget : Option String := none -- "main" | "thread"
   emojiInsertTarget : Option String := none -- "main" | "thread"

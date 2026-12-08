@@ -33,7 +33,7 @@ def keyboardRules (model : Model) : Array (Browser.Application.KeyboardRule Msg)
   let escMsg : Option Msg :=
     match model.modal with
     | .none =>
-      if model.openActionMenu.isSome || model.personalMenuOpen || model.gearMenuOpen ||
+      if model.openActionMenu.isSome || model.accountMenuAnchor.isSome || model.gearMenuOpen ||
           model.mentionPickerTarget.isSome || model.emojiInsertTarget.isSome then
         some .closePopovers
       else if model.threadPanel.isSome then some .closeThread

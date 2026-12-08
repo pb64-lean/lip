@@ -1,4 +1,5 @@
 import Lip.App
+import HttpLean.Transport
 
 namespace Lip.Server
 open Lean Std.Async System
@@ -121,6 +122,18 @@ private def webFiles (config : Options) : IO WebConfig := do
 
 private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
     (web : WebConfig) (oauth : Option OAuthService) : Async Unit := do
+  let avatarCache ← Std.Mutex.new ({} : Std.HashMap String (Nat × String × ByteArray))
+  let avatarHttp ← HttpLean.Transport.create {
+    client := {
+      maximumRequestBytes := 16384
+      maximumResponseBytes := 524288
+      maximumHeaderBytes := 16384
+      maximumConnections := 4
+      maximumIdleConnections := 2
+      timeoutMs := 5000
+      redirects := .disabled
+    }
+  }
   let app : App := {
     store
     staticDir := web.staticDir
@@ -128,6 +141,8 @@ private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
     homeTemplate := web.homeTemplate
     wasmIndexHtml := web.wasmIndexHtml
     oauth
+    avatarCache := some avatarCache
+    avatarFetcher := some (App.defaultAvatarFetcher avatarHttp)
     origin := config.origin
     uploads := config.uploads
     presence := ← Std.Mutex.new (0, {})
@@ -148,8 +163,10 @@ private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
       if stopped then break
   catch error =>
     server.shutdownAndWait
+    avatarHttp.close
     if let some svc := oauth then svc.close
     throw error
+  avatarHttp.close
   if let some svc := oauth then svc.close
 
 private def run (config : Options) : IO UInt32 := do

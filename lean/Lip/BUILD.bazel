@@ -119,7 +119,13 @@ lean_library(
     name = "app",
     srcs = ["App.lean"],
     strip_module_prefix = "lean",
-    deps = [":files", ":oauth", ":realm", ":web"],
+    deps = [
+        ":files",
+        ":oauth",
+        ":realm",
+        ":web",
+        "@http_lean//:transport",
+    ],
 )
 
 lean_library(
@@ -127,5 +133,8 @@ lean_library(
     srcs = ["Server.lean"],
     strip_module_prefix = "lean",
     visibility = ["//lean:__pkg__", "//cmd/lip:__pkg__"],
-    deps = [":app"],
+    deps = [
+        ":app",
+        "@http_lean//:transport",
+    ],
 )

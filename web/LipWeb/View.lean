@@ -143,11 +143,126 @@ private def iconSmile : Html Msg :=
 private def iconPlus : Html Msg :=
   svgIcon "0 0 24 24" ["M12 5v14", "M5 12h14"] 15 "2"
 
-private def avatarEl (userId : Nat) (fullName : String) (sizeCls : String := "") : Html Msg :=
+private def iconGoogle (size : Nat := 14) : Html Msg :=
+  .element ⟨.svg, "svg"⟩
+    [attr "viewBox" "0 0 18 18", attr "width" (toString size), attr "height" (toString size),
+     attr "aria-hidden" "true", cls "nyc-google-icon"] [] [] [
+    .element ⟨.svg, "path"⟩ [attr "fill" "#4285F4", attr "d" "M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.7-1.57 2.68-3.88 2.68-6.62z"] [] [] [],
+    .element ⟨.svg, "path"⟩ [attr "fill" "#34A853", attr "d" "M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.33-1.58-5.04-3.71H.96v2.33A9 9 0 0 0 9 18z"] [] [] [],
+    .element ⟨.svg, "path"⟩ [attr "fill" "#FBBC05", attr "d" "M3.96 10.71a5.41 5.41 0 0 1 0-3.42V4.96H.96a9 9 0 0 0 0 8.08l3-2.33z"] [] [] [],
+    .element ⟨.svg, "path"⟩ [attr "fill" "#EA4335", attr "d" "M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.59C13.46.89 11.43 0 9 0A9 9 0 0 0 .96 4.96l3 2.33C4.67 5.16 6.66 3.58 9 3.58z"] [] [] []
+  ]
+
+private def iconExternal : Html Msg :=
+  svgIcon "0 0 24 24" ["M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6", "M15 3h6v6", "M10 14L21 3"] 14 "1.8"
+private def iconSwitchAccount : Html Msg :=
+  svgIcon "0 0 24 24" ["M16 3l4 4-4 4", "M20 7H4", "M8 21l-4-4 4-4", "M4 17h16"] 14 "1.8"
+private def iconSignOut : Html Msg :=
+  svgIcon "0 0 24 24" ["M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4", "M16 17l5-5-5-5", "M21 12H9"] 14 "1.8"
+private def iconCopy : Html Msg :=
+  svgIcon "0 0 24 24" ["M9 9h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z", "M5 15H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1"] 14 "1.8"
+private def iconRefresh : Html Msg :=
+  svgIcon "0 0 24 24" ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"] 14 "1.8"
+private def iconShield : Html Msg :=
+  svgIcon "0 0 24 24" ["M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z", "M9 12l2 2 4-4"] 15 "1.8"
+
+private def avatarEl (userId : Nat) (fullName : String) (avatarUrl : String := "")
+    (sizeCls : String := "") : Html Msg :=
   let bg := Util.avatarColor userId
   let initials := Util.userInitials fullName
-  let classes := if sizeCls.isEmpty then "nyc-avatar" else s!"nyc-avatar {sizeCls}"
-  el "span" [cls classes, attr "style" s!"background:{bg}", attr "aria-hidden" "true"] [] [.text initials]
+  let hasPhoto := State.isCustomAvatarUrl avatarUrl
+  let classes := "nyc-avatar" ++
+    (if sizeCls.isEmpty then "" else " " ++ sizeCls) ++
+    (if hasPhoto then " has-photo" else "")
+  el "span" [cls classes, attr "style" s!"background:{bg}", attr "aria-hidden" "true"] [] ([
+    .text initials
+  ] ++ (if hasPhoto then [
+    el "img" [cls "nyc-avatar-img", attr "src" avatarUrl, attr "alt" "",
+      attr "loading" "lazy", attr "decoding" "async"] [] []
+  ] else []))
+
+private def userAvatar (model : Model) (userId : Nat) (fallbackName : String := "")
+    (sizeCls : String := "") : Html Msg :=
+  let name := if fallbackName.isEmpty then State.userName model userId else fallbackName
+  avatarEl userId name (State.userAvatarUrl model userId) sizeCls
+
+private def viewAccountPopover (model : Model) (posCls : String) : Html Msg :=
+  let googleId? := State.googleIdentity? model
+  let selfAvatar := State.userAvatarUrl model model.selfUserId
+  let selfStatus := ((State.userStatusText model model.selfUserId).map UserStatus.statusText).getD ""
+  let roleLabel? := State.selfRoleLabel model
+  div s!"nyc-popover-menu nyc-account-popover {posCls}" ([
+    -- Account Identity Header
+    div "nyc-account-header" [
+      div "nyc-account-avatar-wrap" [
+        avatarEl model.selfUserId model.selfFullName selfAvatar "nyc-avatar-lg nyc-avatar-round",
+        el "span" [cls "nyc-avatar-status-dot is-lg", attr "title" "Active"] [] []
+      ],
+      div "nyc-account-identity" [
+        div "nyc-account-name-row" ([
+          span "nyc-account-name" model.selfFullName
+        ] ++ match roleLabel? with
+          | some roleLbl => [span "nyc-role-pill" roleLbl]
+          | none => []),
+        div "nyc-account-email" [.text model.selfEmail],
+        match googleId? with
+        | some _ =>
+          div "nyc-provider-pill" [
+            iconGoogle 12,
+            span "" (if model.hasPassword then "Google connected" else "Signed in with Google")
+          ]
+        | none => .fragment []
+      ]
+    ],
+    if !selfStatus.isEmpty then
+      div "nyc-account-status-line" [.text selfStatus]
+    else .fragment [],
+    -- Compact 3-way theme switcher
+    div "nyc-account-theme-row" [
+      span "nyc-account-theme-label" "Theme",
+      div "nyc-theme-seg" [
+        btn ("nyc-theme-seg-btn" ++ if model.colorScheme == 1 then " is-active" else "")
+          (.setColorScheme 1) [.text "Auto"] [] true,
+        btn ("nyc-theme-seg-btn" ++ if model.colorScheme == 3 then " is-active" else "")
+          (.setColorScheme 3) [.text "Light"] [] true,
+        btn ("nyc-theme-seg-btn" ++ if model.colorScheme == 2 then " is-active" else "")
+          (.setColorScheme 2) [.text "Dark"] [] true
+      ]
+    ],
+    div "nyc-popover-sep" [],
+    btn "nyc-popover-item" (.navigate .settings) [
+      el "span" [cls "nyc-popover-icon"] [] [iconGear],
+      .text "Settings & Theme"
+    ] [] true,
+    btn "nyc-popover-item" .copySelfEmail [
+      el "span" [cls "nyc-popover-icon"] [] [iconCopy],
+      .text "Copy email address"
+    ] [] true
+  ] ++ (if googleId?.isSome then [
+    div "nyc-popover-sep" [],
+    el "a" [cls "nyc-popover-item nyc-popover-link", attr "href" "https://myaccount.google.com",
+      attr "target" "_blank", attr "rel" "noopener noreferrer"] [onClickStop .closePopovers] [
+      el "span" [cls "nyc-popover-icon"] [] [iconGoogle 14],
+      span "nyc-popover-label" "Manage your Google Account",
+      el "span" [cls "nyc-popover-trailing"] [] [iconExternal]
+    ],
+    btn "nyc-popover-item" (.startGoogleAuth "/" none) [
+      el "span" [cls "nyc-popover-icon"] [] [iconSwitchAccount],
+      .text "Switch Google account"
+    ] [] true
+  ] else if model.oauthStatus.googleEnabled then [
+    div "nyc-popover-sep" [],
+    btn "nyc-popover-item" (.startGoogleAuth "/#settings" (some model.selfEmail)) [
+      el "span" [cls "nyc-popover-icon"] [] [iconGoogle 14],
+      .text "Connect Google account"
+    ] [] true
+  ] else []) ++ [
+    div "nyc-popover-sep" [],
+    btn "nyc-popover-item is-danger" .signOut [
+      el "span" [cls "nyc-popover-icon"] [] [iconSignOut],
+      .text "Sign out"
+    ] [idAttr "sign-out-btn"] true
+  ]) [attr "role" "menu", attr "aria-label" "Account menu"] [onClickStop .noop]
 
 private def rawContent (identity htmlStr : String) (className : String := "nyc-msg-raw") : Html Msg :=
   .raw {
@@ -183,6 +298,15 @@ private def viewTopbar (model : Model) : Html Msg :=
     div "nyc-topbar-actions" [
       btn "nyc-topbar-btn" .openHelpModal [iconHelp] [attr "title" "Keyboard shortcuts & help", attr "aria-label" "Help"],
       btn "nyc-topbar-btn" .toggleGearMenu [iconGear] [idAttr "gear-menu-btn", attr "title" "Menu", attr "aria-label" "Menu"] true,
+      btn ("nyc-topbar-avatar-btn" ++ if model.accountMenuAnchor == some .topbar then " is-open" else "")
+        (.toggleAccountMenu .topbar) [
+        userAvatar model model.selfUserId model.selfFullName "nyc-avatar-topbar nyc-avatar-round",
+        el "span" [cls "nyc-avatar-status-dot", attr "aria-hidden" "true"] [] []
+      ] [idAttr "topbar-account-btn",
+         attr "title" s!"{model.selfFullName} ({model.selfEmail})",
+         attr "aria-label" s!"Account menu · {model.selfFullName}",
+         attr "aria-haspopup" "menu",
+         attr "aria-expanded" (if model.accountMenuAnchor == some .topbar then "true" else "false")] true,
       if model.gearMenuOpen then
         div "nyc-popover-menu nyc-popover-right" [
           btn "nyc-popover-item" (.navigate (.channels "available")) [.text "Browse channels"] [] true,
@@ -193,6 +317,9 @@ private def viewTopbar (model : Model) : Html Msg :=
             [.text (if model.colorScheme == 2 then "Switch to Light theme" else "Switch to Dark theme")] [] true,
           btn "nyc-popover-item" .openHelpModal [.text "Keyboard shortcuts"] [] true
         ]
+      else .fragment [],
+      if model.accountMenuAnchor == some .topbar then
+        viewAccountPopover model "nyc-popover-right"
       else .fragment []
     ]
   ]
@@ -222,20 +349,17 @@ private def viewRail (model : Model) : Html Msg :=
       railItem model.mobileSearchOpen "search" "Search" iconSearch .toggleMobileSearch "slack-rail-phone-only"
     ],
     div "slack-rail-bottom" [
-      btn "slack-rail-avatar-btn" .togglePersonalMenu [
-        avatarEl model.selfUserId model.selfFullName
-      ] [idAttr "personal-menu", attr "title" model.selfFullName, attr "aria-label" "Personal menu"] true,
-      if model.personalMenuOpen then
-        div "nyc-popover-menu nyc-popover-up" [
-          div "nyc-card-title" [.text model.selfFullName] [attr "style" "padding:6px 10px 2px"],
-          div "nyc-card-meta" [.text model.selfEmail] [attr "style" "padding:0 10px 6px"],
-          div "nyc-popover-sep" [],
-          btn "nyc-popover-item" (.navigate .settings) [.text "Settings & Theme"] [] true,
-          btn "nyc-popover-item" (.setColorScheme (if model.colorScheme == 2 then 3 else 2))
-            [.text (if model.colorScheme == 2 then "Light theme" else "Dark theme")] [] true,
-          div "nyc-popover-sep" [],
-          btn "nyc-popover-item is-danger" .signOut [.text "Sign out"] [idAttr "sign-out-btn"] true
-        ]
+      btn ("slack-rail-avatar-btn" ++ if model.accountMenuAnchor == some .rail then " is-open" else "")
+        (.toggleAccountMenu .rail) [
+        userAvatar model model.selfUserId model.selfFullName,
+        el "span" [cls "nyc-avatar-status-dot", attr "aria-hidden" "true"] [] []
+      ] [idAttr "personal-menu",
+         attr "title" s!"{model.selfFullName} ({model.selfEmail})",
+         attr "aria-label" "Personal menu",
+         attr "aria-haspopup" "menu",
+         attr "aria-expanded" (if model.accountMenuAnchor == some .rail then "true" else "false")] true,
+      if model.accountMenuAnchor == some .rail then
+        viewAccountPopover model "nyc-popover-up"
       else .fragment []
     ]
   ]
@@ -264,12 +388,12 @@ private def viewDmSidebarList (model : Model) : Html Msg :=
             let u1 := d.userIds[0]!
             let u2 := d.userIds[1]!
             div "slack-dm-avatars slack-dm-avatars-group" [
-              avatarEl u1 (State.userName model u1),
-              avatarEl u2 (State.userName model u2) "nyc-avatar-second"
+              userAvatar model u1,
+              userAvatar model u2 "" "nyc-avatar-second"
             ]
           else
             let u1 := d.userIds[0]?.getD model.selfUserId
-            div "slack-dm-avatars" [avatarEl u1 (State.userName model u1)]
+            div "slack-dm-avatars" [userAvatar model u1]
         (key, btn classes (.navigate (.dm d.userIds)) [
           avatars,
           div "slack-dm-text" [
@@ -347,7 +471,19 @@ private def viewLeftSidebar (model : Model) : Html Msg :=
       span "nyc-brand-name" (if inDms then "Direct messages" else model.realmName),
       btn ("slack-new-message-button" ++ if model.newMessageActive then " is-active" else "")
         .openNewMessage [iconCompose]
-        [idAttr "new-message-btn", attr "title" "New message", attr "aria-label" "New message"]
+        [idAttr "new-message-btn", attr "title" "New message", attr "aria-label" "New message"],
+      div "nyc-mobile-account-wrap" [
+        btn ("nyc-mobile-account-btn" ++ if model.accountMenuAnchor == some .mobile then " is-open" else "")
+          (.toggleAccountMenu .mobile) [
+          userAvatar model model.selfUserId model.selfFullName "nyc-avatar-topbar nyc-avatar-round",
+          el "span" [cls "nyc-avatar-status-dot", attr "aria-hidden" "true"] [] []
+        ] [idAttr "mobile-account-btn", attr "aria-label" s!"Account menu · {model.selfFullName}",
+           attr "aria-haspopup" "menu",
+           attr "aria-expanded" (if model.accountMenuAnchor == some .mobile then "true" else "false")] true,
+        if model.accountMenuAnchor == some .mobile then
+          viewAccountPopover model "nyc-popover-right"
+        else .fragment []
+      ]
     ],
     div ("nyc-sidebar-filter" ++ if inDms then " is-dm-filter" else "") [
       if inDms then
@@ -403,7 +539,10 @@ private def viewMessageRow (model : Model) (msg : Message) (showSender : Bool) (
   div rowClasses [
     -- Avatar / hover timestamp gutter
     div "nyc-msg-avatar-col" [
-      if showSender then avatarEl msg.senderId msg.senderFullName
+      if showSender then
+        let url := State.userAvatarUrl model msg.senderId
+        let effectiveUrl := if url.isEmpty then msg.avatarUrl else url
+        avatarEl msg.senderId msg.senderFullName effectiveUrl
       else span "nyc-msg-hover-time" timeText
     ],
     -- Sender header
@@ -454,7 +593,7 @@ private def viewMessageRow (model : Model) (msg : Message) (showSender : Bool) (
       let sid := msg.streamId.getD 0
       btn "slack-thread-summary" (.openThread sid s.topic (some s.rootMessageId)) [
         div "slack-thread-summary-avatars"
-          (s.replierIds.toList.map fun uid => avatarEl uid (State.userName model uid) "nyc-avatar-sm"),
+          (s.replierIds.toList.map fun uid => userAvatar model uid "" "nyc-avatar-sm"),
         span "slack-thread-summary-count" label,
         if s.unreadCount > 0 then span "slack-thread-summary-unread" s!"{s.unreadCount} new" else .fragment [],
         span "slack-thread-summary-view" "View thread ›"
@@ -549,7 +688,7 @@ private def viewComposer (model : Model) (target : String) (placeholder : String
       div "nyc-picker-popover" (
         (model.users.filter (·.isActive)).toList.map fun u =>
           btn "nyc-popover-item" (.insertMention target u) [
-            avatarEl u.id u.fullName "nyc-avatar-xs",
+            avatarEl u.id u.fullName u.avatarUrl "nyc-avatar-xs",
             .text u.fullName
           ] [] true
       )
@@ -634,7 +773,7 @@ private def viewNewMessageBar (model : Model) (isEmpty : Bool) : Html Msg :=
       span "slack-new-message-to-label" "To:",
       .fragment (model.newMessageRecipients.toList.map fun uid =>
         div "slack-new-message-recipient" [
-          avatarEl uid (State.userName model uid) "nyc-avatar-xs",
+          userAvatar model uid "" "nyc-avatar-xs",
           .text (State.userName model uid),
           btn "slack-new-message-recipient-remove" (.removeNewMessageRecipient uid) [.text "×"]
             [attr "aria-label" "Remove recipient"]
@@ -661,7 +800,7 @@ private def viewNewMessageBar (model : Model) (isEmpty : Bool) : Html Msg :=
           ]
         | .user u =>
           btn rowCls (.addNewMessageRecipient u.id) [
-            avatarEl u.id u.fullName "nyc-avatar-xs",
+            avatarEl u.id u.fullName u.avatarUrl "nyc-avatar-xs",
             span "slack-new-message-suggestion-name" u.fullName,
             span "slack-new-message-suggestion-hint" "Enter"
           ])
@@ -870,7 +1009,7 @@ private def viewRightSidebar (model : Model) : Html Msg :=
       let statusTxt := ((State.userStatusText model u.id).map UserStatus.statusText).getD ""
       btn "nyc-member-row" (.navigate (.dm #[u.id])) [
         el "span" [cls dotCls, attr "title" st] [] [],
-        avatarEl u.id u.fullName "nyc-avatar-sm",
+        avatarEl u.id u.fullName u.avatarUrl "nyc-avatar-sm",
         div "" [
           div "" [.text u.fullName],
           if !statusTxt.isEmpty then div "nyc-member-status" [.text statusTxt] else .fragment []
@@ -961,24 +1100,34 @@ private def viewDraftsPage (model : Model) : Html Msg :=
   ]
 
 private def viewSettingsPage (model : Model) : Html Msg :=
-  div "nyc-page-scroll" [
+  let googleId? := State.googleIdentity? model
+  let googleGrant? := State.googleGrant? model
+  let selfAvatar := State.userAvatarUrl model model.selfUserId
+  let roleLabel? := State.selfRoleLabel model
+  let showConnectedAccounts := model.oauthStatus.googleEnabled || !model.oauthStatus.identities.isEmpty
+  div "nyc-page-scroll" ([
     if !model.settingsMessage.isEmpty then
       div "nyc-card" [.text model.settingsMessage]
     else .fragment [],
     div "nyc-card nyc-card-stack" [
-      div "nyc-card-title" [.text "Appearance"],
-      div "nyc-theme-pills" [
-        btn ("nyc-theme-pill" ++ if model.colorScheme == 1 then " is-active" else "") (.setColorScheme 1) [.text "Automatic"] [idAttr "theme-auto"],
-        btn ("nyc-theme-pill" ++ if model.colorScheme == 3 then " is-active" else "") (.setColorScheme 3) [.text "Light"] [idAttr "theme-light"],
-        btn ("nyc-theme-pill" ++ if model.colorScheme == 2 then " is-active" else "") (.setColorScheme 2) [.text "Dark"] [idAttr "theme-dark"]
+      div "nyc-settings-profile-hero" [
+        avatarEl model.selfUserId model.selfFullName selfAvatar "nyc-avatar-xl nyc-avatar-round",
+        div "nyc-settings-profile-meta" [
+          div "nyc-account-name-row" ([
+            span "nyc-settings-profile-name" model.selfFullName
+          ] ++ match roleLabel? with
+            | some roleLbl => [span "nyc-role-pill" roleLbl]
+            | none => []),
+          div "nyc-card-meta" [.text model.selfEmail],
+          match googleId? with
+          | some _ =>
+            div "nyc-provider-pill" [
+              iconGoogle 12,
+              span "" (if model.hasPassword then "Google account connected" else "Signed in with Google")
+            ]
+          | none => .fragment []
+        ]
       ],
-      el "label" [cls "slack-thread-also-send"] [] [
-        el "input" [attr "type" "checkbox", boolAttr "checked" model.enterSends] [onClick .toggleEnterSends] [],
-        .text "Press Enter to send messages (Shift+Enter for newline)"
-      ]
-    ],
-    div "nyc-card nyc-card-stack" [
-      div "nyc-card-title" [.text "Profile & Status"],
       div "nyc-field" [
         el "label" [attr "for" "settings-fullname"] [] [.text "Display name"],
         Forms.textInput {
@@ -997,28 +1146,107 @@ private def viewSettingsPage (model : Model) : Html Msg :=
         } [idAttr "settings-status", attr "placeholder" "What are you working on?"]
       ],
       div "" [btn "nyc-btn-primary" .saveUserStatus [.text "Update status"]]
-    ],
-    div "nyc-card nyc-card-stack" [
-      div "nyc-card-title" [.text "Change password"],
-      div "nyc-field" [
-        el "label" [attr "for" "settings-old-pw"] [] [.text "Current password"],
-        Forms.textInput {
-          identity := "settings-old-pw"
-          state := model.settingsOldPw
-          handle := some ∘ .settingsOldPwInput
-        } [idAttr "settings-old-pw", attr "type" "password"]
-      ],
-      div "nyc-field" [
-        el "label" [attr "for" "settings-new-pw"] [] [.text "New password"],
-        Forms.textInput {
-          identity := "settings-new-pw"
-          state := model.settingsNewPw
-          handle := some ∘ .settingsNewPwInput
-        } [idAttr "settings-new-pw", attr "type" "password"]
-      ],
-      div "" [btn "nyc-btn-primary" .submitChangePassword [.text "Change password"]]
     ]
-  ]
+  ] ++ (if showConnectedAccounts then [
+    div "nyc-card nyc-card-stack" ([
+      div "nyc-card-title" [.text "Connected accounts"],
+      div "nyc-oauth-row" [
+        div "nyc-oauth-provider-info" [
+          el "span" [cls "nyc-oauth-emblem"] [] [iconGoogle 20],
+          div "" [
+            div "nyc-oauth-provider-title" [
+              .text "Google",
+              match googleId? with
+              | some _ => span "nyc-status-pill is-connected" "Connected"
+              | none => span "nyc-status-pill" "Not connected"
+            ],
+            div "nyc-card-meta" [.text (match googleId? with
+              | some ext =>
+                let linkedDate := if ext.linkedAt > 0 then
+                  s!" · Linked {Util.formatLongDate ext.linkedAt model.tzOffsetMinutes}"
+                else ""
+                s!"{ext.email}{linkedDate}"
+              | none => "Link your Google account for one-click sign-in and profile photo sync.")]
+          ]
+        ]
+      ]
+    ] ++ (match googleGrant? with
+      | some grant =>
+        [div "nyc-oauth-scopes-row" ([
+          span "nyc-card-meta" "Granted scopes:"
+        ] ++ (grant.scopes.toList.map fun s => span "nyc-scope-pill" s))]
+      | none => []) ++ [
+      div "nyc-oauth-actions" (match googleId? with
+        | some ext => [
+            btn "nyc-btn-subtle nyc-btn-icon" (.startGoogleAuth "/#settings" (some ext.email)) [
+              iconRefresh, .text "Sync profile from Google"
+            ] [idAttr "sync-google-profile-btn"],
+            btn "nyc-btn-subtle nyc-btn-icon" (.startGoogleAuth "/" none) [
+              iconSwitchAccount, .text "Switch account"
+            ],
+            el "a" [cls "nyc-btn-subtle nyc-btn-icon nyc-btn-link",
+              attr "href" "https://myaccount.google.com",
+              attr "target" "_blank", attr "rel" "noopener noreferrer"] [] [
+              .text "Manage Google Account", iconExternal
+            ]
+          ] ++ (if googleGrant?.isSome then [
+            btn "nyc-btn-subtle is-danger-outline" .revokeGoogleGrant
+              [.text (if model.revokingGoogle then "Revoking…" else "Revoke OAuth token")]
+              [idAttr "revoke-google-btn", boolAttr "disabled" model.revokingGoogle]
+          ] else [])
+        | none => [
+            btn "nyc-btn-primary nyc-btn-icon" (.startGoogleAuth "/#settings" (some model.selfEmail)) [
+              iconGoogle 14, .text "Connect Google account"
+            ] [idAttr "connect-google-btn"]
+          ])
+    ]) [idAttr "settings-connected-accounts"]
+  ] else []) ++ [
+    div "nyc-card nyc-card-stack" [
+      div "nyc-card-title" [.text "Appearance"],
+      div "nyc-theme-pills" [
+        btn ("nyc-theme-pill" ++ if model.colorScheme == 1 then " is-active" else "") (.setColorScheme 1) [.text "Automatic"] [idAttr "theme-auto"],
+        btn ("nyc-theme-pill" ++ if model.colorScheme == 3 then " is-active" else "") (.setColorScheme 3) [.text "Light"] [idAttr "theme-light"],
+        btn ("nyc-theme-pill" ++ if model.colorScheme == 2 then " is-active" else "") (.setColorScheme 2) [.text "Dark"] [idAttr "theme-dark"]
+      ],
+      el "label" [cls "slack-thread-also-send"] [] [
+        el "input" [attr "type" "checkbox", boolAttr "checked" model.enterSends] [onClick .toggleEnterSends] [],
+        .text "Press Enter to send messages (Shift+Enter for newline)"
+      ]
+    ],
+    if model.hasPassword then
+      div "nyc-card nyc-card-stack" [
+        div "nyc-card-title" [.text "Change password"],
+        div "nyc-field" [
+          el "label" [attr "for" "settings-old-pw"] [] [.text "Current password"],
+          Forms.textInput {
+            identity := "settings-old-pw"
+            state := model.settingsOldPw
+            handle := some ∘ .settingsOldPwInput
+          } [idAttr "settings-old-pw", attr "type" "password"]
+        ],
+        div "nyc-field" [
+          el "label" [attr "for" "settings-new-pw"] [] [.text "New password"],
+          Forms.textInput {
+            identity := "settings-new-pw"
+            state := model.settingsNewPw
+            handle := some ∘ .settingsNewPwInput
+          } [idAttr "settings-new-pw", attr "type" "password"]
+        ],
+        div "" [btn "nyc-btn-primary" .submitChangePassword [.text "Change password"]]
+      ]
+    else
+      div "nyc-card nyc-card-stack" [
+        div "nyc-card-title nyc-title-with-icon" [iconShield, .text "Sign-in & security"],
+        div "nyc-card-meta" [.text "Your account uses Google OAuth sign-in with no local password. Manage your password, passkeys, and 2-Step Verification in your Google Account."],
+        div "nyc-oauth-actions" [
+          el "a" [cls "nyc-btn-subtle nyc-btn-icon nyc-btn-link",
+            attr "href" "https://myaccount.google.com/security",
+            attr "target" "_blank", attr "rel" "noopener noreferrer"] [] [
+            .text "Google Security settings", iconExternal
+          ]
+        ]
+      ] [idAttr "settings-oauth-security"]
+  ])
 
 -- Modals
 private def viewModal (model : Model) : Html Msg :=
@@ -1132,7 +1360,7 @@ private def viewModal (model : Model) : Html Msg :=
       if loading then div "nyc-card-meta" [.text "Loading…"]
       else if userIds.isEmpty then div "nyc-card-meta" [.text "No one else has read this message yet."]
       else div "" (userIds.toList.map fun uid =>
-        div "nyc-member-row" [avatarEl uid (State.userName model uid) "nyc-avatar-sm", .text (State.userName model uid)])
+        div "nyc-member-row" [userAvatar model uid "" "nyc-avatar-sm", .text (State.userName model uid)])
     ] [btn "nyc-btn-primary" .closeModal [.text "Done"]]
   | .emojiPicker msgId _ =>
     wrap "Add reaction" [

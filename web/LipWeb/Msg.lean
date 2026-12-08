@@ -24,7 +24,7 @@ inductive Msg where
   | toggleMobileSidebar
   | toggleMobileSearch
   | toggleRightSidebar
-  | togglePersonalMenu
+  | toggleAccountMenu (anchor : AccountMenuAnchor)
   | toggleGearMenu
   | closePopovers
   -- Filters & Search
@@ -138,6 +138,11 @@ inductive Msg where
   | settingsSaved (message : String) (result : Except Api.ApiFailure Unit)
   | openHelpModal
   | closeModal
+  | copySelfEmail
+  | startGoogleAuth (returnPath : String) (loginHint : Option String)
+  | revokeGoogleGrant
+  | googleGrantRevoked (result : Except Api.ApiFailure Unit)
+  | oauthStatusLoaded (result : Except Api.ApiFailure OAuthStatus)
   | signOut
   | signOutDone
   -- Generic action completion

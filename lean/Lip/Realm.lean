@@ -72,13 +72,13 @@ private def initialState (state : ChatState) (user : User) (baseUrl queueId : St
   let messages := state.messages.filter (state.canReadMessage user.id)
   let settings := Json.mkObj (objectFields WebDefaults.userSettings ++ objectFields user.settings)
   let channelList := channels.map (Channels.channelJson state)
-  let avatar := user.avatarUrl.getD "/static/images/default-avatar.png"
+  let avatar := user.publicAvatarUrl.getD "/static/images/default-avatar.png"
   ok (WebDefaults.realm ++ WebDefaults.register ++ presence ++ Scheduled.initialJson state user.id ++ Preferences.initialJson user ++ [
     ("queue_id", toJson queueId), ("last_event_id", toJson cursor),
     ("event_queue_longpoll_timeout_seconds", toJson (30 : Nat)),
     ("server_generation", toJson (1 : Nat)), ("max_message_id", toJson (messages.foldl (fun acc m => max acc m.id) 0)),
     ("user_id", toJson user.id), ("email", toJson user.email), ("delivery_email", toJson user.email),
-    ("full_name", toJson user.fullName), ("avatar_source", toJson "G"),
+    ("full_name", toJson user.fullName), ("avatar_source", toJson (if user.avatarUrl.isSome then "U" else "G")),
     ("avatar_url", toJson avatar), ("avatar_url_medium", toJson avatar),
     ("is_owner", toJson (user.role == 100)), ("is_admin", toJson user.isAdministrator),
     ("is_moderator", toJson user.isModerator), ("is_guest", toJson user.isGuest),

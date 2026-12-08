@@ -43,6 +43,7 @@ interface PgTools {
   postgres: string;
   pg_isready: string;
   pg_ctl: string;
+  psql: string;
 }
 
 async function pickFreePort(): Promise<number> {
@@ -64,6 +65,7 @@ async function startPostgres(dir: string) {
   const postgres = resolveRunfile(manifest.postgres);
   const pgIsReady = resolveRunfile(manifest.pg_isready);
   const pgCtl = resolveRunfile(manifest.pg_ctl);
+  const psql = resolveRunfile(manifest.psql);
 
   const pgData = join(dir, "pgdata");
   const pgEnv = { ...process.env, TZ: "UTC", LC_ALL: "C" };
@@ -108,6 +110,11 @@ async function startPostgres(dir: string) {
 
   return {
     databaseUrl: `postgres://postgres@127.0.0.1:${port}/postgres?sslmode=disable`,
+    async execSql(sql: string) {
+      await execFileAsync(psql, ["-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", String(port), "-U", "postgres", "-d", "postgres", "-c", sql], {
+        env: pgEnv,
+      });
+    },
     async stop() {
       if (pgProc.exitCode === null) {
         const exited = once(pgProc, "exit");
@@ -122,7 +129,7 @@ async function startPostgres(dir: string) {
   };
 }
 
-async function startLipServer() {
+async function startLipServer(opts: { googleOAuth?: boolean; seedSql?: string } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "lip-wasm-e2e-"));
   const uploadsDir = join(dir, "uploads");
   const lipBin = resolveRunfile(process.env.LIP_BIN!);
@@ -136,11 +143,22 @@ async function startLipServer() {
     await execFileAsync(lipBin, ["add-user", "--realm", "NYC Lean Chat", "bob@nyc.lean", "Bob Builder"], {
       env: { ...process.env, LIP_DATABASE_URL: pg.databaseUrl, LIP_PASSWORD: "bob-password-123" },
     });
+    if (opts.seedSql) {
+      await pg.execSql(opts.seedSql);
+    }
+
+    const serveEnv: NodeJS.ProcessEnv = { ...process.env, LIP_DATABASE_URL: pg.databaseUrl };
+    const serveArgs = ["serve", "--host", "127.0.0.1", "--port", "0", "--uploads", uploadsDir, "--web-root", webRoot];
+    if (opts.googleOAuth) {
+      serveArgs.push("--google-client-id", "test-google-client-id");
+      serveEnv.LIP_GOOGLE_CLIENT_SECRET = "test-google-client-secret";
+      serveEnv.LIP_OAUTH_TOKEN_KEY = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    }
 
     const child = spawn(
       lipBin,
-      ["serve", "--host", "127.0.0.1", "--port", "0", "--uploads", uploadsDir, "--web-root", webRoot],
-      { env: { ...process.env, LIP_DATABASE_URL: pg.databaseUrl }, stdio: ["ignore", "pipe", "pipe"] }
+      serveArgs,
+      { env: serveEnv, stdio: ["ignore", "pipe", "pipe"] }
     );
 
     let stdout = "";
@@ -395,6 +413,94 @@ test("NYC Lean Chat lean-wasm frontend: full multi-user E2E workflow", { timeout
     const bobCsp = await bob.evaluate(() => (globalThis as { __cspViolations?: string[] }).__cspViolations ?? []);
     assert.deepEqual(aliceCsp, [], `Alice CSP violations: ${aliceCsp.join(", ")}`);
     assert.deepEqual(bobCsp, [], `Bob CSP violations: ${bobCsp.join(", ")}`);
+    assert.deepEqual(errors, [], `Browser errors:\n${errors.join("\n")}`);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
+test("Google OAuth user profile image, account popover, and Settings affordances", { timeout: 60000 }, async () => {
+  const pw = await loadPlaywright();
+  const futureExp = Math.floor(Date.now() / 1000) + 86400;
+  const seedSql = `
+    UPDATE lip.users
+      SET password_hash = '',
+          avatar_url = 'https://lh3.googleusercontent.com/a/test-google-photo'
+      WHERE id = 1;
+    INSERT INTO lip.external_identities (issuer, subject, provider, email, user_id, linked_at)
+      VALUES ('https://accounts.google.com', 'sub-alice-google', 'google', 'alice@nyc.lean', 1, 1765070000);
+    INSERT INTO lip.oauth_grants (provider, user_id, issuer, subject, scopes, encrypted_token, expires_at, updated_at)
+      VALUES ('google', 1, 'https://accounts.google.com', 'sub-alice-google', ARRAY['openid', 'email', 'profile'], 'enc-placeholder', ${futureExp}, 1765070000);
+    INSERT INTO lip.sessions (token, csrf, user_id, expires_at)
+      VALUES ('google-e2e-session-token', '0123456789abcdef0123456789abcdef', 1, ${futureExp});
+  `;
+  const server = await startLipServer({ googleOAuth: true, seedSql });
+  const browser = await pw.chromium.launch({ headless: true });
+  const errors: string[] = [];
+  const shotsDir = process.env.TEST_UNDECLARED_OUTPUTS_DIR || join(server.dir, "shots");
+  await mkdir(shotsDir, { recursive: true });
+
+  try {
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 920 } });
+    const parsedUrl = new URL(server.url);
+    await ctx.addCookies([{
+      name: "sessionid",
+      value: "google-e2e-session-token",
+      domain: parsedUrl.hostname,
+      path: "/",
+      httpOnly: true,
+    }]);
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(15000);
+    attachErrorCollector(page, "google-user", errors);
+    await page.addInitScript(() => {
+      (globalThis as { __cspViolations?: string[] }).__cspViolations = [];
+      document.addEventListener("securitypolicyviolation", e => {
+        (globalThis as { __cspViolations?: string[] }).__cspViolations?.push(`${e.violatedDirective}:${e.blockedURI}`);
+      });
+    });
+
+    await page.goto(`${server.url}/`);
+    await page.locator("#nyc-app").waitFor({ timeout: 20000 });
+
+    // 1. Top-right circular profile button displays same-origin /avatar/1?v=... image (loaded, zero broken images)
+    const topbarAvatarImg = page.locator("#topbar-account-btn img.nyc-avatar-img");
+    await topbarAvatarImg.waitFor();
+    const avatarSrc = await topbarAvatarImg.getAttribute("src");
+    assert.ok(avatarSrc && avatarSrc.startsWith("/avatar/1?v="), `Expected same-origin /avatar/1?v=... src, got ${avatarSrc}`);
+    await page.waitForFunction(() => {
+      const img = document.querySelector("#topbar-account-btn img.nyc-avatar-img") as HTMLImageElement | null;
+      return Boolean(img && img.complete && img.naturalWidth > 0);
+    });
+
+    // 2. Clicking top-right profile button opens idiomatic Google Account Popover
+    await page.locator("#topbar-account-btn").click();
+    const popover = page.locator(".nyc-account-popover");
+    await popover.waitFor();
+    await popover.filter({ hasText: "Alice Admin" }).waitFor();
+    await popover.filter({ hasText: "Owner" }).waitFor();
+    await popover.filter({ hasText: "Signed in with Google" }).waitFor();
+    const manageHref = await popover.getByRole("link", { name: /Manage your Google Account/ }).getAttribute("href");
+    assert.equal(manageHref, "https://myaccount.google.com");
+    await popover.getByRole("button", { name: "Switch Google account" }).waitFor();
+    await page.screenshot({ path: join(shotsDir, "google-account-popover.png") });
+
+    // 3. Settings page shows profile hero, Connected Accounts (Google) with scopes + actions, and passwordless security note
+    await popover.getByRole("button", { name: "Settings & Theme" }).click();
+    const connectedCard = page.locator("#settings-connected-accounts");
+    await connectedCard.waitFor();
+    await connectedCard.filter({ hasText: "Connected" }).waitFor();
+    await connectedCard.filter({ hasText: "alice@nyc.lean" }).waitFor();
+    await connectedCard.filter({ hasText: "openid" }).waitFor();
+    await connectedCard.locator("#sync-google-profile-btn").waitFor();
+    await connectedCard.locator("#revoke-google-btn").waitFor();
+    await page.locator("#settings-oauth-security").filter({ hasText: "Google OAuth sign-in" }).waitFor();
+    await page.screenshot({ path: join(shotsDir, "google-settings.png") });
+
+    // Assert zero CSP or browser errors
+    const csp = await page.evaluate(() => (globalThis as { __cspViolations?: string[] }).__cspViolations ?? []);
+    assert.deepEqual(csp, [], `Google user CSP violations: ${csp.join(", ")}`);
     assert.deepEqual(errors, [], `Browser errors:\n${errors.join("\n")}`);
   } finally {
     await browser.close();

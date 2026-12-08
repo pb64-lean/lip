@@ -365,6 +365,14 @@ def updateUserStatus (csrf statusText : String) : Task AppEffects (Except ApiFai
   (sendJson apiClient "POST" "/json/users/me/status" csrf [("status_text", statusText)]).bind fun res =>
     .pure <| res.map (fun _ => ())
 
+def fetchOAuthStatus : Task AppEffects (Except ApiFailure OAuthStatus) :=
+  (sendJson apiClient "GET" "/json/oauth/status" "").bind fun res =>
+    .pure <| res.map JsonCodec.decodeOAuthStatus
+
+def revokeGoogleGrant (csrf : String) : Task AppEffects (Except ApiFailure Unit) :=
+  (sendJson apiClient "POST" "/json/oauth/google/revoke" csrf).bind fun res =>
+    .pure <| res.map (fun _ => ())
+
 def logout (csrf : String) : Task AppEffects Unit :=
   let req : HttpLean.Request := {
     method := "POST"

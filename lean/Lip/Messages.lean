@@ -102,7 +102,7 @@ def responseMessage (state : ChatState) (userId : Nat) (message : Message)
      ("content_type", toJson (if applyMarkdown then "text/html" else "text/x-markdown")),
      ("sender_id", toJson sender.id), ("sender_email", toJson sender.email),
      ("sender_full_name", toJson sender.fullName), ("sender_realm_str", toJson ""),
-     ("avatar_url", toJson sender.avatarUrl), ("client", toJson message.client),
+     ("avatar_url", toJson sender.publicAvatarUrl), ("client", toJson message.client),
      ("timestamp", toJson message.timestamp), ("is_me_message", toJson (isMe message.content)),
      ("reactions", toJson (message.reactions.map (Json.mkObj ∘ reactionFields))),
      ("flags", toJson (sharedFlags message userId)), ("submessages", Json.arr #[]),

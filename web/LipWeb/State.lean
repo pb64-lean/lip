@@ -13,6 +13,30 @@ def findUser (model : Model) (userId : Nat) : Option UserProfile :=
 def userName (model : Model) (userId : Nat) : String :=
   (findUser model userId).map (·.fullName) |>.getD s!"User #{userId}"
 
+def isCustomAvatarUrl (url : String) : Bool :=
+  !url.isEmpty && url != "/static/images/default-avatar.png"
+
+def userAvatarUrl (model : Model) (userId : Nat) : String :=
+  match findUser model userId with
+  | some u => if isCustomAvatarUrl u.avatarUrl then u.avatarUrl else ""
+  | none =>
+    if userId == model.selfUserId && isCustomAvatarUrl model.selfAvatarUrl then model.selfAvatarUrl
+    else ""
+
+def googleIdentity? (model : Model) : Option LinkedIdentity :=
+  model.oauthStatus.identities.find? (·.provider == "google")
+
+def googleGrant? (model : Model) : Option OAuthGrantSummary :=
+  model.oauthStatus.grants.find? (·.provider == "google")
+
+def selfRoleLabel (model : Model) : Option String :=
+  match model.selfRole with
+  | 100 => some "Owner"
+  | 200 => some "Admin"
+  | 300 => some "Moderator"
+  | 600 => some "Guest"
+  | _ => none
+
 def findChannel (model : Model) (streamId : Nat) : Option Channel :=
   model.channels.find? (·.id == streamId)
 
@@ -271,7 +295,12 @@ def applyBootstrap (model : Model) (b : BootstrapData) (initialHash : String) : 
     selfUserId := b.selfUserId
     selfEmail := b.selfEmail
     selfFullName := b.selfFullName
+    selfAvatarUrl := b.selfAvatarUrl
+    selfRole := b.selfRole
+    selfIsOwner := b.selfIsOwner
     selfIsAdmin := b.selfIsAdmin
+    hasPassword := b.hasPassword
+    oauthStatus := b.oauthStatus
     colorScheme := b.colorScheme
     enterSends := b.enterSends
     users := b.users
@@ -598,7 +627,11 @@ def applyEvent (model : Model) (ev : Json) : Model :=
       | some u =>
         let users := (model.users.filter (·.id != u.id)).push u
         let selfFullName := if u.id == model.selfUserId then u.fullName else model.selfFullName
-        { model with users, selfFullName }
+        let selfAvatarUrl := if u.id == model.selfUserId then u.avatarUrl else model.selfAvatarUrl
+        let selfRole := if u.id == model.selfUserId then u.role else model.selfRole
+        let selfIsOwner := if u.id == model.selfUserId then u.isOwner else model.selfIsOwner
+        let selfIsAdmin := if u.id == model.selfUserId then (u.isAdmin || u.isOwner) else model.selfIsAdmin
+        { model with users, selfFullName, selfAvatarUrl, selfRole, selfIsOwner, selfIsAdmin }
       | none => model
     else model
   | "user_settings" =>

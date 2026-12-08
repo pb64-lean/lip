@@ -100,7 +100,9 @@ def person (user : User) : Json :=
   ("date_joined", toJson (Std.Time.DateTime.ofTimestampWithZone
     (Std.Time.Timestamp.ofSecondsSinceUnixEpoch (Std.Time.Second.Offset.ofInt user.joinedAt))
     Std.Time.TimeZone.UTC).toISO8601String),
-  ("avatar_url", toJson (user.avatarUrl.getD "/static/images/default-avatar.png")), ("avatar_version", toJson (1 : Nat)),
+  ("avatar_url", toJson (user.publicAvatarUrl.getD "/static/images/default-avatar.png")),
+  ("avatar_source", toJson (if user.avatarUrl.isSome then "U" else "G")),
+  ("avatar_version", toJson (1 : Nat)),
   ("is_active", toJson user.active), ("is_bot", toJson user.isBot),
   ("is_owner", toJson (user.role == 100)), ("is_admin", toJson user.isAdministrator),
   ("is_moderator", toJson (user.role == 300)), ("is_guest", toJson user.isGuest),
@@ -188,6 +190,14 @@ private def sanitizeDisplayName (name? : Option String) (email : String) : Strin
     let fallback := String.ofList (fallback.toList.take 100)
     if fallback.isEmpty then "User" else fallback
 
+private def sanitizeAvatarUrl (url? : Option String) : Option String := do
+  let raw ← url?
+  let cleaned := raw.trimAscii.toString
+  guard (cleaned.startsWith "https://" && cleaned.utf8ByteSize ≤ 1024)
+  guard (cleaned.toList.all fun c =>
+    c.toNat ≥ 33 && c.toNat < 127 && !(['<', '>', '"', '\''].contains c))
+  return cleaned
+
 /-- Resolve an authenticated OIDC identity to a Lip `User`:
 1. Existing `(issuer, subject)` binding takes precedence (even if email changed).
 2. Otherwise requires `email_verified == true` and optional domain allowlist.
@@ -198,6 +208,7 @@ def findOrProvisionOAuthUser (store : Store) (provider : String)
     IO (Except ApiError User) := do
   let apiKey ← randomToken 16
   let now ← unixSeconds
+  let picture? := sanitizeAvatarUrl claims.picture?
   store.modify fun state => do
     -- 1. Existing immutable (issuer, subject) link
     if let some existingLink := state.externalIdentities.find? (fun ext =>
@@ -209,7 +220,17 @@ def findOrProvisionOAuthUser (store : Store) (provider : String)
         if ext.issuer == claims.issuer && ext.subject == claims.subject then
           { ext with email := updatedEmail }
         else ext
-      return (user, { state with externalIdentities }, #[])
+      let (user, users, events) :=
+        if picture?.isSome && picture? != user.avatarUrl then
+          let nextUser := { user with avatarUrl := picture? }
+          let nextUsers := state.users.map fun u => if u.id == user.id then nextUser else u
+          let ev : PendingEvent := {
+            data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "update"), ("person", person nextUser)]
+          }
+          (nextUser, nextUsers, #[ev])
+        else
+          (user, state.users, #[])
+      return (user, { state with users, externalIdentities }, events)
 
     -- 2. New binding requires verified email
     unless claims.emailVerified do
@@ -235,7 +256,17 @@ def findOrProvisionOAuthUser (store : Store) (provider : String)
         provider, issuer := claims.issuer, subject := claims.subject,
         email, userId := existing.id, linkedAt := now
       }
-      return (existing, { state with externalIdentities := state.externalIdentities.push link }, #[])
+      let (linkedUser, users, events) :=
+        if existing.avatarUrl.isNone && picture?.isSome then
+          let nextUser := { existing with avatarUrl := picture? }
+          let nextUsers := state.users.map fun u => if u.id == existing.id then nextUser else u
+          let ev : PendingEvent := {
+            data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "update"), ("person", person nextUser)]
+          }
+          (nextUser, nextUsers, #[ev])
+        else
+          (existing, state.users, #[])
+      return (linkedUser, { state with users, externalIdentities := state.externalIdentities.push link }, events)
 
     -- 5. Provision a new passwordless account
     unless policy.allowSignup do
@@ -244,7 +275,7 @@ def findOrProvisionOAuthUser (store : Store) (provider : String)
     let fullName := sanitizeDisplayName claims.name? email
     let user : User := {
       id := state.nextUserId, email, fullName, apiKey, passwordHash := ""
-      role, joinedAt := now
+      role, joinedAt := now, avatarUrl := picture?
     }
     let link : ExternalIdentity := {
       provider, issuer := claims.issuer, subject := claims.subject,

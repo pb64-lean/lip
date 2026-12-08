@@ -55,7 +55,7 @@ lip_web_site = rule(
 def _pg_tools_manifest_impl(ctx):
     out = ctx.actions.declare_file(ctx.label.name + ".json")
     tools = {}
-    for name in ["initdb", "postgres", "pg_isready", "pg_ctl"]:
+    for name in ["initdb", "postgres", "pg_isready", "pg_ctl", "psql"]:
         matches = [f for f in ctx.files.postgres if f.basename == name and f.dirname.endswith("/bin")]
         if len(matches) != 1:
             fail("PostgreSQL toolchain must contain bin/%s (found %s)" % (name, len(matches)))
