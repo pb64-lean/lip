@@ -168,7 +168,7 @@ def testEventReduction : IO Unit := do
 def testBootstrapUnreadsAndTimezone : IO Unit := do
   let bootJson := Json.mkObj [
     ("csrf_token", toJson "tok"),
-    ("realm_name", toJson "NYC Lean Chat"),
+    ("realm_name", toJson "Lean Chat in Lean"),
     ("state_data", Json.mkObj [
       ("user_id", toJson (1 : Nat)),
       ("email", toJson "alice@nyc.lean"),
@@ -212,7 +212,7 @@ def testBootstrapUnreadsAndTimezone : IO Unit := do
 def testOAuthBootstrapAndAvatar : IO Unit := do
   let bootJson := Json.mkObj [
     ("csrf_token", toJson "tok"),
-    ("realm_name", toJson "NYC Lean Chat"),
+    ("realm_name", toJson "Lean Chat in Lean"),
     ("has_password", toJson false),
     ("oauth_status", Json.mkObj [
       ("google_enabled", toJson true),

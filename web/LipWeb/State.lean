@@ -58,7 +58,7 @@ def subscribedChannels (model : Model) : Array Channel :=
     if a.pinToTop != b.pinToTop then a.pinToTop
     else a.name.toLower < b.name.toLower
 
-/-- Choose NYC Lean Chat default channel: `#general` if subscribed, else first subscribed alphabetically. -/
+/-- Choose Lean Chat in Lean default channel: `#general` if subscribed, else first subscribed alphabetically. -/
 def defaultRoute (model : Model) : ViewRoute :=
   let subs := subscribedChannels model
   if let some general := subs.find? (fun c => c.name.toLower == "general") then
@@ -288,7 +288,7 @@ def applyBootstrap (model : Model) (b : BootstrapData) (initialHash : String) : 
     bootstrapped := true
     bootError := ""
     csrfToken := b.csrfToken
-    realmName := if b.realmName.isEmpty then "NYC Lean Chat" else b.realmName
+    realmName := if b.realmName.isEmpty then "Lean Chat in Lean" else b.realmName
     realmDescription := b.realmDescription
     queueId := b.queueId
     lastEventId := b.lastEventId

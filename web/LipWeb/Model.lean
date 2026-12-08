@@ -282,7 +282,7 @@ structure Model where
   bootstrapped : Bool := false
   bootError : String := ""
   csrfToken : String := ""
-  realmName : String := "NYC Lean Chat"
+  realmName : String := "Lean Chat in Lean"
   realmDescription : String := ""
   queueId : String := ""
   lastEventId : Int := -1

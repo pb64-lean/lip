@@ -137,10 +137,10 @@ async function startLipServer(opts: { googleOAuth?: boolean; seedSql?: string } 
   const pg = await startPostgres(dir);
 
   try {
-    await execFileAsync(lipBin, ["add-user", "--realm", "NYC Lean Chat", "alice@nyc.lean", "Alice Admin"], {
+    await execFileAsync(lipBin, ["add-user", "--realm", "Lean Chat in Lean", "alice@nyc.lean", "Alice Admin"], {
       env: { ...process.env, LIP_DATABASE_URL: pg.databaseUrl, LIP_PASSWORD: "alice-password-123" },
     });
-    await execFileAsync(lipBin, ["add-user", "--realm", "NYC Lean Chat", "bob@nyc.lean", "Bob Builder"], {
+    await execFileAsync(lipBin, ["add-user", "--realm", "Lean Chat in Lean", "bob@nyc.lean", "Bob Builder"], {
       env: { ...process.env, LIP_DATABASE_URL: pg.databaseUrl, LIP_PASSWORD: "bob-password-123" },
     });
     if (opts.seedSql) {
@@ -243,7 +243,7 @@ const TINY_PNG = Buffer.from(
   "base64"
 );
 
-test("NYC Lean Chat lean-wasm frontend: full multi-user E2E workflow", { timeout: 120000 }, async () => {
+test("Lean Chat in Lean lean-wasm frontend: full multi-user E2E workflow", { timeout: 120000 }, async () => {
   const pw = await loadPlaywright();
   const server = await startLipServer();
   const browser = await pw.chromium.launch({ headless: true });
@@ -268,7 +268,7 @@ test("NYC Lean Chat lean-wasm frontend: full multi-user E2E workflow", { timeout
     // 2. Alice creates #general channel via UI modal
     await alice.locator("#open-create-channel-btn").click();
     await alice.locator("#create-ch-name").fill("general");
-    await alice.locator("#create-ch-desc").fill("Main NYC Lean Chat channel");
+    await alice.locator("#create-ch-desc").fill("Main Lean Chat in Lean channel");
     await alice.locator("#submit-create-channel").click();
     await alice.locator('[data-channel-id]').filter({ hasText: "general" }).waitFor();
     await alice.locator('[data-channel-id]').filter({ hasText: "general" }).click();

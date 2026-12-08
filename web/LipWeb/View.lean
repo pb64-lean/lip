@@ -59,7 +59,7 @@ private def emojiSpan (emojiName emojiCode : String) : Html Msg :=
   el "span" [cls s!"emoji emoji-{emojiCode}", attr "title" s!":{emojiName}:", attr "aria-label" s!":{emojiName}:"]
     [] [.text glyph]
 
--- Navigation & Action Icons (matching NYC Lean Chat / Zulip Slack-mode iconography)
+-- Navigation & Action Icons (matching Lean Chat in Lean / Zulip Slack-mode iconography)
 private def iconHome : Html Msg :=
   svgIcon "0 0 24 24" ["M3 10.5L12 3l9 7.5", "M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5", "M9 21V13h6v8"] 18 "1.7"
 private def iconDm : Html Msg :=
@@ -115,7 +115,7 @@ private def iconGroupHeader : Html Msg :=
 private def iconUserHeader : Html Msg :=
   svgIcon "0 0 24 24" ["M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2", "M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"] 18 "1.75"
 
--- Composer Formatting Icons (exact paths from NYC Lean Chat custom CSS)
+-- Composer Formatting Icons (exact paths from Lean Chat in Lean custom CSS)
 private def iconLink : Html Msg :=
   svgIcon "0 0 24 24" ["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"] 17 "1.6"
 private def iconBold : Html Msg :=
@@ -1375,7 +1375,7 @@ private def viewModal (model : Model) : Html Msg :=
       btn "nyc-btn-danger" (.confirmDeleteMessage msgId) [.text "Delete"] [idAttr "confirm-delete-btn"]
     ]
   | .help =>
-    wrap "NYC Lean Chat shortcuts" [
+    wrap s!"{model.realmName} shortcuts" [
       div "nyc-card-meta" [.text "⌘K / Ctrl+K or / — Focus search"],
       div "nyc-card-meta" [.text "Enter — Send message (Shift+Enter for newline)"],
       div "nyc-card-meta" [.text "Esc — Close open thread, modal, or menu"],
@@ -1485,8 +1485,8 @@ def view (_ : Unit) (model : Model) : Html Msg :=
   if !model.bootstrapped then
     div "nyc-splash" [
       div "nyc-splash-card" [
-        el "img" [attr "src" "/static/images/nyc-lean/logo.svg", attr "alt" "NYC Lean Chat"] [] [],
-        el "h1" [cls "nyc-splash-title"] [] [.text "NYC Lean Chat"],
+        el "img" [attr "src" "/static/images/nyc-lean/logo.svg", attr "alt" "Lean Chat in Lean"] [] [],
+        el "h1" [cls "nyc-splash-title"] [] [.text "Lean Chat in Lean"],
         if !model.bootError.isEmpty then
           .fragment [
             div "nyc-splash-err" [.text model.bootError],

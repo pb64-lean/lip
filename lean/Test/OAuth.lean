@@ -111,7 +111,7 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
   let svc ← OAuthService.create client { allowSignup := true, linkByVerifiedEmail := true } (some tokenKey)
 
   let store ← Store.open databaseUrl {
-    realmName := "NYC Lean Chat"
+    realmName := "Lean Chat in Lean"
     channels := #[{ id := 1, name := "general", creatorId := 1 }]
     defaultChannelIds := #[1]
     nextChannelId := 2

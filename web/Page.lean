@@ -3,7 +3,7 @@ import Render.Page
 namespace LipWeb
 
 def document : Web.Render.Document :=
-  let base := Web.Render.Document.application "NYC Lean Chat" "app" [
+  let base := Web.Render.Document.application "Lean Chat in Lean" "app" [
     .themeColor "#083450",
     .colorScheme .lightDark,
   ]

@@ -1,6 +1,6 @@
 # Lip
 
-Lip is a Lean 4 chat server for the Zulip 13.3 API used by the NYC Lean Chat web client. It serves the client and its `/json/` routes on the same origin, and also provides the HTTP Basic-authenticated `/api/v1/` routes.
+Lip is a Lean 4 chat server for the Zulip 13.3 API used by the Lean Chat in Lean web client. It serves the client and its `/json/` routes on the same origin, and also provides the HTTP Basic-authenticated `/api/v1/` routes.
 
 Channel timelines use Zulip topics. Starting a Slack-style thread moves the selected message from the empty topic into a named topic. The server implements live events, channel and DM history, search, channel membership and topic preferences, message edits and reactions, unread and starred flags, attachments, drafts, presence and typing, scheduled messages, and private reminders.
 
@@ -63,9 +63,9 @@ curl --user alice@example.test \
 
 Pass `--uploads DIR` to choose the directory for uploaded attachment bytes. State changes commit incrementally inside PostgreSQL transactions, and a session advisory lock ensures one writer process owns the database at a time. Each process keeps its event queues and presence in memory. Clients register a new queue after a restart.
 
-## NYC Lean Chat frontend (`lean-wasm`)
+## Lean Chat in Lean frontend (`lean-wasm`)
 
-Lip ships a native Lean WebAssembly port of the customized NYC Lean Chat frontend (`web/`), built with `lean-wasm` and `lean-web`. It implements the NYC Lean visual shell (framed navy/cream/orange theme, light/dark/auto color schemes, `Bricolage Grotesque` & `Lato` typography, far-left navigation rail, and `<768px` mobile pill bar) and Slack-mode workflows (collapsed channel timelines with thread summaries, "Reply in thread" topic creation, right-hand thread panel with "Also send to #channel", DM rail view with previews, "New message" `To:` recipient bar, reactions, inline editing, file uploads, search, drafts, scheduled messages, and real-time event long-polling).
+Lip ships a native Lean WebAssembly port of the Lean Chat in Lean frontend (`web/`), built with `lean-wasm` and `lean-web`. It implements the visual shell (framed navy/cream/orange theme, light/dark/auto color schemes, `Bricolage Grotesque` & `Lato` typography, far-left navigation rail, and `<768px` mobile pill bar) and Slack-mode workflows (collapsed channel timelines with thread summaries, "Reply in thread" topic creation, right-hand thread panel with "Also send to #channel", DM rail view with previews, "New message" `To:` recipient bar, reactions, inline editing, file uploads, search, drafts, scheduled messages, and real-time event long-polling).
 
 ```sh
 bazel build //cmd/lip:lip //web:site
@@ -74,7 +74,7 @@ bazel-bin/cmd/lip/lip serve --web-root bazel-bin/web/site --port 8080
 
 ### Legacy Zulip 13.3 JS bundle (optional)
 
-You can also serve the prepared Zulip 13.3 JS bundle using Python 3 with Jinja2 and the [Zulip 13.3 release archive](https://download.zulip.com/server/zulip-server-13.3.tar.gz). The preparation tool downloads and verifies the published NYC Lean Chat asset overlay. Use the same command without `--nyc-lean` for the upstream frontend.
+You can also serve the prepared Zulip 13.3 JS bundle using Python 3 with Jinja2 and the [Zulip 13.3 release archive](https://download.zulip.com/server/zulip-server-13.3.tar.gz). The preparation tool downloads and verifies the published `nyc-lean` asset overlay. Use the same command without `--nyc-lean` for the upstream frontend.
 
 ```sh
 curl -fLO https://download.zulip.com/server/zulip-server-13.3.tar.gz
@@ -87,4 +87,4 @@ Lip owns the sign-in page, session, and initial-state payload. The compiled fron
 
 ## Compatibility
 
-The target is the NYC Lean Chat build `13.3-42-g0fd479f585`, which uses Zulip feature level 517. Lip implements the chat workflows exercised by that frontend. It supports one organization with local accounts, Google OAuth / OIDC sign-in, and a single-server store. Zulip database import, federation or multi-organization hosting, email invitations and delivery, mobile push, bots and outgoing integrations, billing, and some organization administration endpoints are outside the current implementation. Markdown covers common chat syntax and selected Zulip extensions.
+The target is the Zulip 13.3 build `13.3-42-g0fd479f585`, which uses Zulip feature level 517. Lip implements the chat workflows exercised by that frontend. It supports one organization with local accounts, Google OAuth / OIDC sign-in, and a single-server store. Zulip database import, federation or multi-organization hosting, email invitations and delivery, mobile push, bots and outgoing integrations, billing, and some organization administration endpoints are outside the current implementation. Markdown covers common chat syntax and selected Zulip extensions.

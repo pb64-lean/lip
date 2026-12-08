@@ -293,7 +293,7 @@ def decodeBootstrap (root : Json) : Except String BootstrapData := do
   let csrfToken := getStr root "csrf_token"
   let realmName :=
     let r := getStr root "realm_name"
-    if r.isEmpty then getStr stateData "realm_name" "NYC Lean Chat" else r
+    if r.isEmpty then getStr stateData "realm_name" "Lean Chat in Lean" else r
   let users := (getArr stateData "realm_users").filterMap decodeUser
   let subs := (getArr stateData "subscriptions").filterMap (decodeChannel · true)
   let unsubs := (getArr stateData "unsubscribed").filterMap (decodeChannel · false)

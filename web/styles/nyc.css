@@ -1,4 +1,4 @@
-/* NYC Lean Chat — Unified Slack-mode Zulip theme for Lean WASM */
+/* Lean Chat in Lean — Unified Slack-mode Zulip theme for Lean WASM */
 
 @property --nyc-color-sidebar-resolved {
   syntax: "<color>";
@@ -2110,7 +2110,7 @@ a:hover { text-decoration: underline; }
   }
 }
 
-/* Mobile Responsive Shell (< 768px) — matching NYC Lean Chat phone UX */
+/* Mobile Responsive Shell (< 768px) — matching Lean Chat in Lean phone UX */
 @media (max-width: 767px) {
   :root {
     --nyc-frame-gap: 0px;
