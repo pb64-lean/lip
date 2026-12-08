@@ -461,8 +461,19 @@ test("Google OAuth user profile image, account popover, and Settings affordances
       });
     });
 
+    await page.goto(`${server.url}/login/`);
+    await page.waitForFunction(() => {
+      const img = document.querySelector(".brand img") as HTMLImageElement | null;
+      return Boolean(img && img.src.endsWith("/static/images/nyc-lean/logo.svg") && img.complete && img.naturalWidth > 0);
+    });
+    await page.screenshot({ path: join(shotsDir, "login-page.png") });
+
     await page.goto(`${server.url}/`);
     await page.locator("#nyc-app").waitFor({ timeout: 20000 });
+    await page.waitForFunction(() => {
+      const img = document.querySelector(".slack-rail-brand img") as HTMLImageElement | null;
+      return Boolean(img && img.src.endsWith("/static/images/nyc-lean/mark.svg") && img.complete && img.naturalWidth > 0);
+    });
 
     // 1. Top-right circular profile button displays same-origin /avatar/1?v=... image (loaded, zero broken images)
     const topbarAvatarImg = page.locator("#topbar-account-btn img.nyc-avatar-img");

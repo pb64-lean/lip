@@ -195,7 +195,7 @@ def realm : List (String × Json) := [
   ("realm_enable_spectator_access", off),
   ("realm_gif_rating_policy", num 0),
   ("realm_icon_source", str "D"),
-  ("realm_icon_url", str "/static/images/logo/zulip-icon-square.svg"),
+  ("realm_icon_url", str "/static/favicon.svg"),
   ("realm_incoming_webhook_bots", emptyList),
   ("realm_media_preview_size", num 150),
   ("realm_inline_image_preview", on),

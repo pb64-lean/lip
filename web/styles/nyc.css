@@ -104,7 +104,7 @@ a:hover { text-decoration: underline; }
   gap: 14px;
   max-width: 360px;
 }
-.nyc-splash-card img { width: 52px; height: 52px; border-radius: 12px; }
+.nyc-splash-card img { width: 148px; height: auto; display: block; }
 .nyc-splash-title { font-family: var(--nyc-font-display); font-size: 22px; font-weight: 800; margin: 0; }
 .nyc-splash-err { color: hsl(15deg 90% 72%); font-size: 14px; }
 
@@ -263,15 +263,17 @@ a:hover { text-decoration: underline; }
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 58px;
+  height: 34px;
   border: 0;
   padding: 0;
   border-radius: 9px;
   background: transparent;
   margin-bottom: 4px;
+  transition: background 0.12s;
 }
-.slack-rail-brand img { width: 36px; height: 36px; display: block; }
+.slack-rail-brand:hover { background: hsl(35deg 58% 93% / 12%); }
+.slack-rail-brand img { width: 54px; height: 20px; display: block; }
 
 .slack-rail-nav {
   display: flex;
@@ -372,7 +374,7 @@ a:hover { text-decoration: underline; }
   padding: 0 10px 0 16px;
   border-bottom: 0;
 }
-.nyc-brand-mobile-logo { display: none; width: 24px; height: 24px; }
+.nyc-brand-mobile-logo { display: none; width: 52px; height: 19px; flex-shrink: 0; }
 .nyc-brand-name {
   font-family: var(--nyc-font-display);
   font-size: 18px;

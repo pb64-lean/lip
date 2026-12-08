@@ -52,7 +52,7 @@ def serverSettings (state : ChatState) (baseUrl : String) : Json := ok [
   ("zulip_version", toJson "13.3"), ("zulip_feature_level", toJson (517 : Nat)),
   ("zulip_merge_base", toJson "13.3"), ("realm_name", toJson state.realmName),
   ("realm_uri", toJson baseUrl), ("realm_url", toJson baseUrl),
-  ("realm_icon", toJson "/static/images/logo/zulip-icon-128x128.png"),
+  ("realm_icon", toJson "/static/favicon.svg"),
   ("realm_description", toJson ((jget state.realmSettings "description" : Option String).getD "")),
   ("authentication_methods", Json.mkObj [("password", toJson true), ("email", toJson true)]),
   ("external_authentication_methods", Json.arr #[]),

@@ -337,7 +337,7 @@ private def railItem (active : Bool) (viewKey label : String) (icon : Html Msg) 
 private def viewRail (model : Model) : Html Msg :=
   el "nav" [idAttr "slack-rail", cls "slack-rail", attr "aria-label" "Views"] [] [
     btn "slack-rail-brand" (.selectRail .home) [
-      el "img" [attr "src" "/static/images/nyc-lean/apple.png", attr "alt" model.realmName] [] []
+      el "img" [attr "src" "/static/images/nyc-lean/mark.svg", attr "alt" model.realmName] [] []
     ] [attr "title" model.realmName],
     div "slack-rail-nav" [
       railItem (model.railTab == .home) "home" "Home" iconHome (.selectRail .home),
@@ -467,7 +467,7 @@ private def viewLeftSidebar (model : Model) : Html Msg :=
   let inDms := model.railTab == .dms
   el "aside" [idAttr "left-sidebar", cls "nyc-sidebar", attr "aria-label" "Conversations"] [] [
     div "nyc-sidebar-header" [
-      el "img" [cls "nyc-brand-mobile-logo", attr "src" "/static/images/nyc-lean/apple.png", attr "alt" ""] [] [],
+      el "img" [cls "nyc-brand-mobile-logo", attr "src" "/static/images/nyc-lean/mark.svg", attr "alt" ""] [] [],
       span "nyc-brand-name" (if inDms then "Direct messages" else model.realmName),
       btn ("slack-new-message-button" ++ if model.newMessageActive then " is-active" else "")
         .openNewMessage [iconCompose]
@@ -1485,7 +1485,7 @@ def view (_ : Unit) (model : Model) : Html Msg :=
   if !model.bootstrapped then
     div "nyc-splash" [
       div "nyc-splash-card" [
-        el "img" [attr "src" "/static/images/nyc-lean/apple.png", attr "alt" "NYC Lean Chat"] [] [],
+        el "img" [attr "src" "/static/images/nyc-lean/logo.svg", attr "alt" "NYC Lean Chat"] [] [],
         el "h1" [cls "nyc-splash-title"] [] [.text "NYC Lean Chat"],
         if !model.bootError.isEmpty then
           .fragment [
