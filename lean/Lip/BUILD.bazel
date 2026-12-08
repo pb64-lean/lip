@@ -25,7 +25,21 @@ lean_library(
     name = "auth",
     srcs = ["Auth.lean"],
     strip_module_prefix = "lean",
-    deps = [":api", ":store"],
+    deps = [
+        ":api",
+        ":store",
+        "@lean_auth//:oauth",
+    ],
+)
+
+lean_library(
+    name = "oauth",
+    srcs = ["OAuth.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        ":auth",
+        "@lean_auth//:oauth_http",
+    ],
 )
 
 lean_library(
@@ -100,7 +114,7 @@ lean_library(
     name = "app",
     srcs = ["App.lean"],
     strip_module_prefix = "lean",
-    deps = [":files", ":realm", ":web"],
+    deps = [":files", ":oauth", ":realm", ":web"],
 )
 
 lean_library(

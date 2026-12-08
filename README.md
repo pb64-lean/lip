@@ -30,6 +30,25 @@ bazel-bin/cmd/lip/lip serve --port 8080
 
 The default listener is `127.0.0.1:8080`. Forward traffic through an HTTPS reverse proxy for network use and set `--origin` to the public HTTPS origin. Its scheme controls the browser session cookie's Secure attribute. Use browser sign-in at `/login/` when a web bundle is configured.
 
+### Google OAuth / OpenID Connect sign-in
+
+Lip supports server-side Google OAuth 2.0 / OIDC sign-in (Authorization Code + PKCE `S256`, backed by `lean-auth`) alongside local email/password login. Configure it either with a downloaded GCP OAuth Web Client JSON or with environment variables/secret files:
+
+```sh
+export LIP_GOOGLE_CLIENT_ID='...apps.googleusercontent.com'
+export LIP_GOOGLE_CLIENT_SECRET_FILE='/run/secrets/lip_google_client_secret'
+export LIP_OAUTH_TOKEN_KEY_FILE='/run/secrets/lip_oauth_token_key' # optional 32-byte key for encrypted token storage
+bazel-bin/cmd/lip/lip serve --origin https://lean.softshell.ai --web-root bazel-bin/web/site
+```
+
+Or for local development:
+
+```sh
+bazel-bin/cmd/lip/lip serve --google-oauth-json ~/client_secret_*.json --port 8080 --web-root bazel-bin/web/site
+```
+
+Google sign-in uses `/auth/google/start` and `/auth/google/callback`, links external identities by immutable `(issuer, subject)`, auto-links matching verified Google emails to existing accounts (disable with `--google-no-email-link`), and provisions new verified Google users by default (`--google-signup existing` or repeatable `--google-allowed-domain DOMAIN` to restrict). Authenticated users can inspect linked identities and granted scopes at `GET /json/oauth/status`.
+
 For API access, retrieve the API key with `lip api-key EMAIL` while the server is stopped, or post the account's username and password to `/api/v1/fetch_api_key`. An authenticated request such as the following prompts for the API key.
 
 ```sh
@@ -65,4 +84,4 @@ Lip owns the sign-in page, session, and initial-state payload. The compiled fron
 
 ## Compatibility
 
-The target is the NYC Lean Chat build `13.3-42-g0fd479f585`, which uses Zulip feature level 517. Lip implements the chat workflows exercised by that frontend. It supports one organization with local accounts and a single-server store. Zulip database import, federation or multi-organization hosting, email invitations and delivery, OAuth, mobile push, bots and outgoing integrations, billing, and some organization administration endpoints are outside the current implementation. Markdown covers common chat syntax and selected Zulip extensions.
+The target is the NYC Lean Chat build `13.3-42-g0fd479f585`, which uses Zulip feature level 517. Lip implements the chat workflows exercised by that frontend. It supports one organization with local accounts, Google OAuth / OIDC sign-in, and a single-server store. Zulip database import, federation or multi-organization hosting, email invitations and delivery, mobile push, bots and outgoing integrations, billing, and some organization administration endpoints are outside the current implementation. Markdown covers common chat syntax and selected Zulip extensions.

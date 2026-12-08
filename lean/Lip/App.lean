@@ -1,4 +1,5 @@
 import Lip.Files
+import Lip.OAuth
 import Lip.Realm
 import Lip.Web
 import Std.Sync.Semaphore
@@ -10,6 +11,7 @@ structure App where
   store : Store
   presence : Users.Presence
   passwordWorkers : Std.Semaphore
+  oauth : Option OAuthService := none
   origin : Option String := none
   staticDir : Option FilePath := none
   assetsDir : Option FilePath := none
@@ -35,14 +37,26 @@ private def credentials (state : ChatState) (req : Http.Incoming) :
   let some session ← browserSession state req | return none
   return (state.user? session.userId).map (·, some session)
 
-private def cookie (secure : Bool) (key value : String) (age : Nat) (httpOnly : Bool) : String :=
-  s!"{key}={value}; Path=/; Max-Age={age}; SameSite=Lax" ++
+private def cookie (secure : Bool) (key value : String) (age : Nat) (httpOnly : Bool)
+    (path : String := "/") : String :=
+  s!"{key}={value}; Path={path}; Max-Age={age}; SameSite=Lax" ++
     (if httpOnly then "; HttpOnly" else "") ++ (if secure then "; Secure" else "")
 
-private def signInPage (state : ChatState) (csrf : String) (message : String := "") (status : Nat := 200) :
-    Http.Reply :=
+private def googleButtonHtml : String :=
+  "<a class=google href=\"/auth/google/start\">" ++
+  "<svg viewBox=\"0 0 18 18\" width=\"18\" height=\"18\" aria-hidden=\"true\">" ++
+  "<path fill=\"#4285F4\" d=\"M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.7-1.57 2.68-3.88 2.68-6.62z\"/>" ++
+  "<path fill=\"#34A853\" d=\"M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.33-1.58-5.04-3.71H.96v2.33A9 9 0 0 0 9 18z\"/>" ++
+  "<path fill=\"#FBBC05\" d=\"M3.96 10.71a5.41 5.41 0 0 1 0-3.42V4.96H.96a9 9 0 0 0 0 8.08l3-2.33z\"/>" ++
+  "<path fill=\"#EA4335\" d=\"M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.59C13.46.89 11.43 0 9 0A9 9 0 0 0 .96 4.96l3 2.33C4.67 5.16 6.66 3.58 9 3.58z\"/>" ++
+  "</svg><span>Continue with Google</span></a>" ++
+  "<div class=divider><span>or sign in with email</span></div>"
+
+private def signInPage (state : ChatState) (csrf : String) (message : String := "")
+    (status : Nat := 200) (googleEnabled : Bool := false) : Http.Reply :=
   let realm := Web.htmlEscape state.realmName
   let error := if message.isEmpty then "" else "<p role=alert class=err>" ++ Web.htmlEscape message ++ "</p>"
+  let googleSection := if googleEnabled then googleButtonHtml else ""
   Http.html (String.join [
     "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\">",
     "<link rel=icon type=\"image/svg+xml\" href=\"/static/favicon.svg\">",
@@ -58,6 +72,12 @@ private def signInPage (state : ChatState) (csrf : String) (message : String := 
     ".brand img{width:36px;height:36px;border-radius:8px}",
     "h1{margin:0;font-size:1.35rem;font-weight:800;letter-spacing:-.01em}",
     ".err{margin:0 0 1rem;padding:.65rem .8rem;border-radius:8px;background:hsl(4deg 70% 50% / 14%);color:hsl(4deg 68% 48%);font-size:.92rem}",
+    ".google{display:flex;align-items:center;justify-content:center;gap:.65rem;padding:.72rem 1rem;",
+    "border:1px solid light-dark(rgb(0 0 0 / 18%),rgb(255 255 255 / 22%));border-radius:8px;",
+    "text-decoration:none;font-weight:700;color:inherit;background:light-dark(#fff,hsl(214deg 12% 18%))}",
+    ".google:hover{background:light-dark(hsl(210deg 20% 96%),hsl(214deg 12% 22%))}",
+    ".divider{display:flex;align-items:center;gap:.75rem;margin:1.15rem 0;font-size:.82rem;opacity:.7}",
+    ".divider::before,.divider::after{content:\"\";flex:1;height:1px;background:currentColor;opacity:.25}",
     "form{display:grid;gap:1rem}",
     "label{display:grid;gap:.35rem;font-size:.88rem;font-weight:700}",
     "input{font:inherit;padding:.65rem .75rem;border:1px solid light-dark(rgb(0 0 0 / 20%),rgb(255 255 255 / 20%));",
@@ -68,7 +88,7 @@ private def signInPage (state : ChatState) (csrf : String) (message : String := 
     "button:hover{background:hsl(15deg 76% 40%)}",
     "</style>",
     "<main><div class=brand><img src=\"/static/images/nyc-lean/apple.png\" alt=\"\" onerror=\"this.style.display='none'\">",
-    "<h1>Sign in to ", realm, "</h1></div>", error, "<form action=/login/ method=post>",
+    "<h1>Sign in to ", realm, "</h1></div>", error, googleSection, "<form action=/login/ method=post>",
     "<input type=hidden name=csrfmiddlewaretoken value=\"", csrf, "\">",
     "<label>Email<input name=username type=email autocomplete=username required></label>",
     "<label>Password<input name=password type=password autocomplete=current-password required></label>",
@@ -96,9 +116,10 @@ private def passwordLogin (app : App) (state : ChatState) (req : Request) :
 private def login (app : App) (incoming : Http.Incoming) : ContextAsync Http.Reply := do
   let state ← app.store.read
   let secure := (app.baseUrl incoming).startsWith "https://"
+  let googleEnabled := app.oauth.isSome
   if incoming.method == "GET" then
     let csrf ← randomToken 16
-    let reply := signInPage state csrf
+    let reply := signInPage state csrf "" 200 googleEnabled
     return { reply with headers := #[("set-cookie", cookie secure "lip_login" csrf 600 true)] }
   unless incoming.method == "POST" do return Http.failure { status := 405, msg := "Method not allowed" }
   let params ← Http.formParams incoming
@@ -111,8 +132,8 @@ private def login (app : App) (incoming : Http.Incoming) : ContextAsync Http.Rep
     return Http.failure { status := 403, code := "CSRF_FAILED", msg := "Invalid login form" }
   let auth ← passwordLogin app state req
   let .ok user := auth | return match auth with
-    | .error error => signInPage state csrf error.msg error.status
-    | .ok _ => signInPage state csrf "Invalid email or password" 401
+    | .error error => signInPage state csrf error.msg error.status googleEnabled
+    | .ok _ => signInPage state csrf "Invalid email or password" 401 googleEnabled
   match ← Auth.createSession app.store user with
   | .error error => return Http.failure error
   | .ok session =>
@@ -121,6 +142,68 @@ private def login (app : App) (incoming : Http.Incoming) : ContextAsync Http.Rep
       ("set-cookie", cookie secure "sessionid" session.token (14 * 86400) true),
       ("set-cookie", cookie secure "lip_login" "" 0 true)
     ] }
+
+private def queryParam (incoming : Http.Incoming) (key : String) : Option String :=
+  (incoming.query.find? (·.1 == key)).map Prod.snd
+
+private def oauthStart (app : App) (incoming : Http.Incoming) : ContextAsync Http.Reply := do
+  let some svc := app.oauth | return Http.failure (ApiError.notFound "Google sign-in is not configured")
+  let secure := (app.baseUrl incoming).startsWith "https://"
+  let returnTo? := queryParam incoming "next"
+  let extraScopes := match queryParam incoming "scope" with
+    | some s => ((s.splitOn " ").filter (!·.isEmpty)).toArray
+    | none => #[]
+  let loginHint? := queryParam incoming "login_hint"
+  match ← svc.start returnTo? extraScopes loginHint? with
+  | .error error =>
+    let state ← app.store.read
+    let csrf ← randomToken 16
+    let reply := signInPage state csrf error.msg error.status true
+    return { reply with headers := #[("set-cookie", cookie secure "lip_login" csrf 600 true)] }
+  | .ok (txId, url) =>
+    let reply := Http.redirect url 302
+    let oauthCookie := cookie secure "lip_oauth" txId 600 true "/auth/google"
+    return { reply with headers := reply.headers.push ("set-cookie", oauthCookie) }
+
+private def oauthCallback (app : App) (incoming : Http.Incoming) : ContextAsync Http.Reply := do
+  let some svc := app.oauth | return Http.failure (ApiError.notFound "Google sign-in is not configured")
+  let secure := (app.baseUrl incoming).startsWith "https://"
+  let clearOAuth := ("set-cookie", cookie secure "lip_oauth" "" 0 true "/auth/google")
+  let txId := (incoming.cookie "lip_oauth").getD ""
+  let params : LeanAuth.OAuth.CallbackParams := {
+    code? := queryParam incoming "code"
+    state? := queryParam incoming "state"
+    error? := queryParam incoming "error"
+  }
+  -- Run outbound TLS 1.3 code exchange / JWKS fetch off the HTTP event loop thread.
+  let task ← IO.asTask (svc.complete app.store txId params) .dedicated
+  let result ← Async.ofAsyncTask task
+  match result with
+  | .error error =>
+    let state ← app.store.read
+    let csrf ← randomToken 16
+    let reply := signInPage state csrf error.msg error.status true
+    return { reply with headers := #[
+      clearOAuth,
+      ("set-cookie", cookie secure "lip_login" csrf 600 true)
+    ] }
+  | .ok (user, returnTo) =>
+    match ← Auth.createSession app.store user with
+    | .error error =>
+      let state ← app.store.read
+      let csrf ← randomToken 16
+      let reply := signInPage state csrf error.msg error.status true
+      return { reply with headers := #[
+        clearOAuth,
+        ("set-cookie", cookie secure "lip_login" csrf 600 true)
+      ] }
+    | .ok session =>
+      let reply := Http.redirect returnTo 303
+      return { reply with headers := reply.headers ++ #[
+        clearOAuth,
+        ("set-cookie", cookie secure "sessionid" session.token (14 * 86400) true),
+        ("set-cookie", cookie secure "lip_login" "" 0 true)
+      ] }
 
 private def logout (app : App) (request : Http.Incoming) : ContextAsync Http.Reply := do
   unless request.method == "POST" do return Http.failure { status := 405, msg := "Method not allowed" }
@@ -181,6 +264,12 @@ private def apiRoutes (app : App) (incoming : Http.Incoming) (path : List String
   if let some session := session then
     unless safe || (incoming.header "x-csrftoken").any (Auth.equal session.csrf) do
       return Http.failure { status := 403, code := "CSRF_FAILED", msg := "Invalid CSRF token" }
+  if browser && incoming.method == "GET" && path == ["oauth", "status"] then
+    return Http.json (OAuthService.statusJson state user.id app.oauth.isSome)
+  if browser && incoming.method == "POST" && path == ["oauth", "google", "revoke"] then
+    let some svc := app.oauth | return Http.failure (ApiError.notFound "Google OAuth is not configured")
+    let task ← IO.asTask (svc.revokeUserGrant app.store user.id) .dedicated
+    return Http.api ((← Async.ofAsyncTask task).map fun _ => ok [])
   if browser && incoming.method == "GET" && path == ["bootstrap"] then
     let regReq : Request := { path := ["register"], method := "POST", client := "website", browser := true }
     let data ← Realm.register app.store app.presence (app.baseUrl incoming) regReq user
@@ -258,6 +347,8 @@ private def dispatch (app : App) (req : Http.Incoming) : ContextAsync Http.Reply
   | "GET", ["favicon.ico"] => return Http.redirect "/static/favicon.svg" 302
   | "GET", [] | "GET", ["desktop_home"] => home app req
   | _, ["login"] | _, ["accounts", "login"] => login app req
+  | "GET", ["auth", "google", "start"] => oauthStart app req
+  | "GET", ["auth", "google", "callback"] => oauthCallback app req
   | _, ["logout"] | _, ["accounts", "logout"] => logout app req
   | "GET", "assets" :: pieces | "HEAD", "assets" :: pieces =>
     let some dir := app.assetsDir | return Http.failure (ApiError.notFound "Asset not found")

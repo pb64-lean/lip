@@ -40,6 +40,7 @@ def _lip_web_site_impl(ctx):
         arguments = [out.path, dist_dir.path],
         command = "\n".join(commands),
         mnemonic = "LipWebSite",
+        use_default_shell_env = True,
     )
     return [DefaultInfo(files = depset([out]))]
 

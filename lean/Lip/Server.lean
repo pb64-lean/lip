@@ -15,13 +15,20 @@ structure Options where
   admin : Bool := false
   help : Bool := false
   positional : List String := []
+  google : OAuthService.GoogleStartupOptions := {}
 
 private def usage : String :=
   "Usage: lip serve [--host IPV4] [--port PORT] [--data FILE]\n" ++
   "                 [--realm NAME] [--origin URL] [--web-root DIR] [--uploads DIR]\n" ++
+  "                 [--google-client-id ID] [--google-oauth-json FILE]\n" ++
+  "                 [--google-redirect-uri URL] [--google-signup open|existing]\n" ++
+  "                 [--google-allowed-domain DOMAIN] [--google-hd DOMAIN]\n" ++
+  "                 [--google-no-email-link] [--google-offline]\n" ++
   "       lip add-user [--data FILE] [--realm NAME] [--admin] EMAIL FULL_NAME\n" ++
   "       lip api-key [--data FILE] EMAIL\n" ++
-  "Set LIP_PASSWORD for add-user. The first user is the organization owner.\n"
+  "Set LIP_PASSWORD for add-user. The first user is the organization owner.\n" ++
+  "Google OAuth also reads LIP_GOOGLE_CLIENT_ID, LIP_GOOGLE_CLIENT_SECRET(_FILE),\n" ++
+  "LIP_GOOGLE_OAUTH_JSON, and optional LIP_OAUTH_TOKEN_KEY(_FILE).\n"
 
 def parseOptions (args : List String) : Except String Options :=
   match args with
@@ -43,6 +50,25 @@ where
     | "--origin" :: value :: rest, opts => go rest { opts with origin := some value }
     | "--web-root" :: value :: rest, opts => go rest { opts with webRoot := some (FilePath.mk value) }
     | "--realm" :: value :: rest, opts => go rest { opts with realmName := value }
+    | "--google-client-id" :: value :: rest, opts =>
+      go rest { opts with google := { opts.google with clientId? := some value } }
+    | "--google-oauth-json" :: value :: rest, opts =>
+      go rest { opts with google := { opts.google with oauthJsonPath? := some (FilePath.mk value) } }
+    | "--google-redirect-uri" :: value :: rest, opts =>
+      go rest { opts with google := { opts.google with redirectUri? := some value } }
+    | "--google-signup" :: value :: rest, opts =>
+      match value.toLower with
+      | "open" => go rest { opts with google := { opts.google with signupOpen := true } }
+      | "existing" => go rest { opts with google := { opts.google with signupOpen := false } }
+      | _ => .error "--google-signup must be 'open' or 'existing'"
+    | "--google-allowed-domain" :: value :: rest, opts =>
+      go rest { opts with google := { opts.google with allowedDomains := opts.google.allowedDomains.push value } }
+    | "--google-hd" :: value :: rest, opts =>
+      go rest { opts with google := { opts.google with hostedDomain? := some value } }
+    | "--google-no-email-link" :: rest, opts =>
+      go rest { opts with google := { opts.google with linkByVerifiedEmail := false } }
+    | "--google-offline" :: rest, opts =>
+      go rest { opts with google := { opts.google with offlineAccess := true } }
     | "--admin" :: rest, opts => go rest { opts with admin := true }
     | value :: rest, opts =>
       if value.startsWith "-" then .error s!"Unknown option or missing argument: {value}"
@@ -80,13 +106,14 @@ private def webFiles (config : Options) : IO WebConfig := do
   | .ok _ => return { staticDir := some staticDir, homeTemplate := some template }
 
 private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
-    (web : WebConfig) : Async Unit := do
+    (web : WebConfig) (oauth : Option OAuthService) : Async Unit := do
   let app : App := {
     store
     staticDir := web.staticDir
     assetsDir := web.assetsDir
     homeTemplate := web.homeTemplate
     wasmIndexHtml := web.wasmIndexHtml
+    oauth
     origin := config.origin
     uploads := config.uploads
     presence := ← Std.Mutex.new (0, {})
@@ -96,6 +123,8 @@ private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
   try
     if let some address := server.localAddr then
       IO.println s!"Lip listening on http://{address}"
+      if oauth.isSome then
+        IO.println "Google OAuth sign-in enabled"
       (← IO.getStdout).flush
     repeat
       try Scheduled.runDue store catch error => IO.eprintln s!"Scheduled delivery failed: {error}"
@@ -105,7 +134,9 @@ private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
       if stopped then break
   catch error =>
     server.shutdownAndWait
+    if let some svc := oauth then svc.close
     throw error
+  if let some svc := oauth then svc.close
 
 private def run (config : Options) : IO UInt32 := do
   if config.help then IO.print usage; return 0
@@ -118,7 +149,8 @@ private def run (config : Options) : IO UInt32 := do
     let some host := Std.Net.IPv4Addr.ofString config.host | throw (IO.userError "Invalid IPv4 listener address")
     let web ← webFiles config
     let store ← Store.open (some config.data) { realmName }
-    (serve config store host web).block
+    let oauth ← OAuthService.loadGoogle? config.google config.origin config.port
+    (serve config store host web oauth).block
     return 0
   | "add-user", [email, fullName] =>
     let some password ← IO.getEnv "LIP_PASSWORD" | throw (IO.userError "Set LIP_PASSWORD to create a user")

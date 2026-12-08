@@ -96,6 +96,8 @@ private def migrateVersionOne (object : Json) : Except String Json := do
       ("client", toJson "API"), ("deliveredTo", toJson (legacyRecipients channels subscriptions message))]
   let object := object.setObjValAs! "messages" messages
   return fillMissing object [
+    ("externalIdentities", .arr #[]),
+    ("oauthGrants", .arr #[]),
     ("channelFolders", .arr #[]),
     ("defaultChannelIds", .arr #[]),
     ("scheduledMessages", .arr #[]),

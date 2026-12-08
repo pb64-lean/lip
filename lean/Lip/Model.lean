@@ -216,12 +216,34 @@ structure Upload where
   timestamp : Nat
   deriving Inhabited, ToJson, FromJson
 
+structure ExternalIdentity where
+  provider : String
+  issuer : String
+  subject : String
+  email : String
+  userId : Nat
+  linkedAt : Nat := 0
+  deriving Inhabited, ToJson, FromJson
+
+structure OAuthGrant where
+  provider : String
+  issuer : String
+  subject : String
+  userId : Nat
+  scopes : Array String := #[]
+  encryptedToken : String
+  expiresAt : Option Nat := none
+  updatedAt : Nat := 0
+  deriving Inhabited, ToJson, FromJson
+
 structure ChatState where
   formatVersion : Nat := 1
   realmName : String := "Lip"
   realmSettings : Json := Json.mkObj []
   users : Array User := #[]
   sessions : Array Session := #[]
+  externalIdentities : Array ExternalIdentity := #[]
+  oauthGrants : Array OAuthGrant := #[]
   channels : Array Channel := #[]
   channelFolders : Array ChannelFolder := #[]
   subscriptions : Array Subscription := #[]
@@ -250,6 +272,20 @@ def user? (state : ChatState) (id : Nat) : Option User :=
 def userByEmail? (state : ChatState) (email : String) : Option User :=
   let email := email.trimAscii.toString.toLower
   state.users.find? (fun user => user.email.toLower == email)
+
+def userByExternalIdentity? (state : ChatState) (issuer subject : String) : Option User := do
+  let link ← state.externalIdentities.find? fun ext =>
+    ext.issuer == issuer && ext.subject == subject
+  state.user? link.userId
+
+def externalIdentitiesForUser (state : ChatState) (userId : Nat) : Array ExternalIdentity :=
+  state.externalIdentities.filter (·.userId == userId)
+
+def oauthGrant? (state : ChatState) (provider : String) (userId : Nat) : Option OAuthGrant :=
+  state.oauthGrants.find? fun g => g.provider == provider && g.userId == userId
+
+def oauthGrantsForUser (state : ChatState) (userId : Nat) : Array OAuthGrant :=
+  state.oauthGrants.filter (·.userId == userId)
 
 def session? (state : ChatState) (token : String) (now : Nat) : Option Session :=
   state.sessions.find? fun session =>

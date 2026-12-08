@@ -1,5 +1,6 @@
 import Lip.Store
 import Lip.Api
+import LeanAuth.OAuth
 import Std.Time
 
 namespace Lip.Auth
@@ -74,7 +75,7 @@ def verify (candidate : Option User) (password : String) : IO (Option User) := d
     | ["pbkdf2-sha256-600000", salt, key] => (salt, key)
     | _ => ("00000000000000000000000000000000", "")
   let derived ← derivePassword salt password
-  return if equal expected derived then candidate.filter (·.active) else none
+  return if !expected.isEmpty && equal expected derived then candidate.filter (·.active) else none
 
 def changePassword (store : Store) (user : User) (currentSession : Option Session)
     (oldPassword newPassword : String) : IO ApiResult := do
@@ -158,5 +159,126 @@ def createSession (store : Store) (user : User) : IO (Except ApiError Session) :
       throw (ApiError.unauthorized)
     let sessions := (state.sessions.filter (now < ·.expiresAt)).push session
     return (session, { state with sessions }, #[])
+
+structure OAuthProvisionPolicy where
+  allowSignup : Bool := true
+  linkByVerifiedEmail : Bool := true
+  allowedDomains : Array String := #[]
+  deriving Inhabited
+
+private def emailDomain? (email : String) : Option String :=
+  match email.splitOn "@" with
+  | [localPart, domain] =>
+    if !localPart.isEmpty && !domain.isEmpty then some domain.toLower else none
+  | _ => none
+
+private def validNormalizedEmail (email : String) : Bool :=
+  match email.splitOn "@" with
+  | [localPart, domain] =>
+    !localPart.isEmpty && !domain.isEmpty && email.utf8ByteSize ≤ 254 &&
+      email.toList.all (fun c => !c.isWhitespace && c != ':' && c.toNat ≥ 32)
+  | _ => false
+
+private def sanitizeDisplayName (name? : Option String) (email : String) : String :=
+  let cleaned := (name?.getD "").trimAscii.toString.toList.filter (fun c => c.toNat ≥ 32 && c != '\x7f')
+  let candidate := (String.ofList (cleaned.take 100)).trimAscii.toString
+  if !candidate.isEmpty then candidate
+  else
+    let fallback := (email.splitOn "@").headD "User"
+    let fallback := String.ofList (fallback.toList.take 100)
+    if fallback.isEmpty then "User" else fallback
+
+/-- Resolve an authenticated OIDC identity to a Lip `User`:
+1. Existing `(issuer, subject)` binding takes precedence (even if email changed).
+2. Otherwise requires `email_verified == true` and optional domain allowlist.
+3. If `linkByVerifiedEmail` is enabled and a local account has that email, links it.
+4. If `allowSignup` is enabled, provisions a new passwordless account (first user becomes owner). -/
+def findOrProvisionOAuthUser (store : Store) (provider : String)
+    (claims : LeanAuth.OAuth.OidcClaims) (policy : OAuthProvisionPolicy := {}) :
+    IO (Except ApiError User) := do
+  let apiKey ← randomToken 16
+  let now ← unixSeconds
+  store.modify fun state => do
+    -- 1. Existing immutable (issuer, subject) link
+    if let some existingLink := state.externalIdentities.find? (fun ext =>
+        ext.issuer == claims.issuer && ext.subject == claims.subject) then
+      let some user := state.user? existingLink.userId | throw (ApiError.unauthorized "Account not found")
+      unless user.active do throw (ApiError.forbidden "Account is deactivated")
+      let updatedEmail := (claims.email?.map (·.trimAscii.toString.toLower)).getD existingLink.email
+      let externalIdentities := state.externalIdentities.map fun ext =>
+        if ext.issuer == claims.issuer && ext.subject == claims.subject then
+          { ext with email := updatedEmail }
+        else ext
+      return (user, { state with externalIdentities }, #[])
+
+    -- 2. New binding requires verified email
+    unless claims.emailVerified do
+      throw (ApiError.forbidden "A verified email address is required to sign in with Google")
+    let some rawEmail := claims.email? | throw (ApiError.forbidden "Email claim missing from identity token")
+    let email := rawEmail.trimAscii.toString.toLower
+    unless validNormalizedEmail email do
+      throw (ApiError.badRequest "Invalid email address")
+
+    -- 3. Optional domain allowlist
+    if !policy.allowedDomains.isEmpty then
+      let some domain := emailDomain? email | throw (ApiError.forbidden "Email domain not allowed")
+      unless policy.allowedDomains.any (fun allowed => allowed.trimAscii.toString.toLower == domain) do
+        throw (ApiError.forbidden "Email domain is not permitted for this organization")
+
+    -- 4. Link to existing account with matching verified email
+    if let some existing := state.userByEmail? email then
+      unless policy.linkByVerifiedEmail do
+        throw (ApiError.forbidden "An account with this email already exists")
+      unless existing.active do
+        throw (ApiError.forbidden "Account is deactivated")
+      let link : ExternalIdentity := {
+        provider, issuer := claims.issuer, subject := claims.subject,
+        email, userId := existing.id, linkedAt := now
+      }
+      return (existing, { state with externalIdentities := state.externalIdentities.push link }, #[])
+
+    -- 5. Provision a new passwordless account
+    unless policy.allowSignup do
+      throw (ApiError.forbidden "New account registration is disabled; contact an administrator")
+    let role := if state.users.isEmpty then 100 else 400
+    let fullName := sanitizeDisplayName claims.name? email
+    let user : User := {
+      id := state.nextUserId, email, fullName, apiKey, passwordHash := ""
+      role, joinedAt := now
+    }
+    let link : ExternalIdentity := {
+      provider, issuer := claims.issuer, subject := claims.subject,
+      email, userId := user.id, linkedAt := now
+    }
+    let state := { state with
+      users := state.users.push user
+      externalIdentities := state.externalIdentities.push link
+      nextUserId := user.id + 1
+    }
+    let state := state.subscribeToDefaults user
+    let event : PendingEvent := {
+      data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "add"), ("person", person user)]
+    }
+    return (user, state, #[event])
+
+/-- Upsert an AEAD-encrypted OAuth token grant for `userId` and `provider`. -/
+def saveOAuthGrant (store : Store) (provider issuer subject : String) (userId : Nat)
+    (scopes : Array String) (encryptedToken : String) (expiresAt : Option Nat) :
+    IO (Except ApiError Unit) := do
+  let now ← unixSeconds
+  store.modify fun state => do
+    unless (state.user? userId).any (·.active) do throw (ApiError.unauthorized)
+    let others := state.oauthGrants.filter fun g => !(g.provider == provider && g.userId == userId)
+    let grant : OAuthGrant := {
+      provider, issuer, subject, userId, scopes, encryptedToken, expiresAt, updatedAt := now
+    }
+    return ((), { state with oauthGrants := others.push grant }, #[])
+
+/-- Remove a stored OAuth token grant for `userId` and `provider`. -/
+def deleteOAuthGrant (store : Store) (provider : String) (userId : Nat) :
+    IO (Except ApiError Unit) := do
+  store.modify fun state =>
+    let remaining := state.oauthGrants.filter fun g => !(g.provider == provider && g.userId == userId)
+    .ok ((), { state with oauthGrants := remaining }, #[])
 
 end Lip.Auth

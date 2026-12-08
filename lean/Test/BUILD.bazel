@@ -35,3 +35,16 @@ lean_test(
         "//lean/Lip:store",
     ],
 )
+
+lean_test(
+    name = "oauth_test",
+    size = "small",
+    srcs = ["OAuth.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        "//lean/Lip:app",
+        "//lean/Lip:oauth",
+        "@http_lean//:transport",
+        "@tls13_lean//HaclStar:haclstar",
+    ],
+)
