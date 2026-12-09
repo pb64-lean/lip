@@ -1,5 +1,7 @@
 /.lake/
+/.bazelbsp/
 /.bazelrc.local
+/.idea/
 /bazel-*
 /lip-uploads/
 /lip-web/
