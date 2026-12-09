@@ -49,6 +49,7 @@ lean_library(
         "@lean_auth//:oauth",
         "@lean_auth//:password",
         "@lean_auth//:web_auth",
+        "@tls13_lean//HaclStar:haclstar",
     ],
 )
 

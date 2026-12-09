@@ -1,6 +1,7 @@
 import Lip.Store
 import Lip.Api
 import LipProto.Wire
+import HaclStar.ConstantTime
 import LeanAuth.OAuth
 import LeanAuth.Password
 import LeanAuth.WebAuth
@@ -10,7 +11,7 @@ namespace Lip.Auth
 open Lean Std.Async
 
 def equal (expected actual : String) : Bool :=
-  LeanAuth.OAuth.constantTimeEqual expected actual
+  HaclStar.ConstantTime.stringEqual expected actual
 
 def basic (store : Store) (authorization : String) : IO (Option User) := do
   let some (email, apiKey) := LeanAuth.BasicAuth.parse authorization | return none

@@ -77,19 +77,14 @@ def inPermissionGroup (user : User) (group : Json) : Bool :=
     let subgroups := (group.getObjValAs? (Array Nat) "direct_subgroups").toOption.getD #[]
     user.active && (members.contains user.id || subgroups.any user.inRoleGroup)
 
-private def hexDigit32 (n : UInt32) : Char :=
-  let idx := (n &&& 0xf).toNat
-  if idx < 10 then Char.ofNat (48 + idx) else Char.ofNat (87 + idx)
-
 /-- Short deterministic FNV-1a 32-bit hex tag for cache-busting same-origin avatar URLs. -/
 def avatarVersionTag (url : String) : String := Id.run do
   let mut h : UInt32 := 2166136261
   for b in url.toUTF8.data do
     h := (h ^^^ b.toUInt32) * 16777619
-  let mut chars : List Char := []
-  for shift in [28, 24, 20, 16, 12, 8, 4, 0] do
-    chars := chars ++ [hexDigit32 (h >>> shift.toUInt32)]
-  return String.ofList chars
+  return HaclStar.Hex.encode <| ByteArray.mk #[
+    (h >>> 24).toUInt8, (h >>> 16).toUInt8, (h >>> 8).toUInt8, h.toUInt8
+  ]
 
 /-- Same-origin cache-busted avatar path when the user has a profile photo URL stored. -/
 def publicAvatarUrl (user : User) : Option String := do

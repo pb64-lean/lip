@@ -24,7 +24,7 @@ archive_override(
 bazel_dep(name = "lean-auth", version = "0.1.0", repo_name = "lean_auth")
 git_override(
     module_name = "lean-auth",
-    commit = "bbf97d3ab706f1e7247fdebd1a6821044584ff45",
+    commit = "8e68ab229be1c6369aa9cf529edfee6e4b4836c2",
     remote = "https://github.com/pb64-lean/lean-auth.git",
 )
 
@@ -95,9 +95,9 @@ archive_override(
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 archive_override(
     module_name = "tls13-lean",
-    integrity = "sha256-rabqbIi12F6qrgmos9zsrxZ4CT6OkzhHTN6v1BHst+A=",
-    strip_prefix = "tls13-lean-dfad9f1dd13405482794aeee8c78382e34ef3879",
-    urls = ["https://github.com/pb64-lean/tls13-lean/archive/dfad9f1dd13405482794aeee8c78382e34ef3879.tar.gz"],
+    integrity = "sha256-W51MS5CuxAfnrD5MTScwGKoklwpFcJyisoI7OgN+cx4=",
+    strip_prefix = "tls13-lean-33bac211d8f437397c5e32fae9fba762b1c76802",
+    urls = ["https://github.com/pb64-lean/tls13-lean/archive/33bac211d8f437397c5e32fae9fba762b1c76802.tar.gz"],
 )
 
 bazel_dep(name = "lean-logger", version = "0.1.0", repo_name = "lean_logger")
