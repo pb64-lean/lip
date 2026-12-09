@@ -3,6 +3,7 @@ import Lip.Files
 import Lip.Markdown
 import Lip.OAuth
 import Lip.Realm
+import Lip.Telemetry
 import Lip.WebDefaults
 import LipProto.Avatar
 import HttpLean.Transport
@@ -117,6 +118,7 @@ structure App where
   assetsDir : Option FilePath := none
   wasmIndexHtml : Option String := none
   uploads : BlobStore := BlobStore.localFs "lip-uploads"
+  telemetry : Option Telemetry := none
 
 namespace App
 
@@ -566,6 +568,23 @@ private def serveAvatar (app : App) (user : User) : ContextAsync Http.Reply := d
 private def dispatch (app : App) (req : Http.Incoming) : ContextAsync Http.Reply := do
   match req.method, req.path with
   | "GET", ["healthz"] => return Http.json (Json.mkObj [("status", toJson "ok")])
+  | "GET", ["metrics"] =>
+    let rawHeaders := req.headers.toArray.map fun h => (toString h.1, toString h.2)
+    unless Telemetry.isLoopbackMetricsRequest rawHeaders do
+      return Http.failure (ApiError.forbidden "Metrics endpoint is loopback-only")
+    let some tel := app.telemetry
+      | return Http.failure (ApiError.notFound "Metrics unavailable")
+    let stats ← app.store.poolStats
+    let cacheSize ← match app.avatarCache with
+      | some cache => cache.size
+      | none => pure 0
+    let body ← tel.prometheusMetrics stats cacheSize
+    return {
+      status := 200
+      contentType := "text/plain; version=0.0.4; charset=utf-8"
+      body := body.toUTF8
+      headers := #[("cache-control", "no-store")]
+    }
   | "GET", ["favicon.ico"] => return Http.redirect "/static/favicon.svg" 302
   | "GET", [] | "GET", ["desktop_home"] => home app req
   | _, ["login"] | _, ["accounts", "login"] => login app req
@@ -603,13 +622,28 @@ private def dispatch (app : App) (req : Http.Incoming) : ContextAsync Http.Reply
 instance : Std.Http.Server.Handler App where
   ResponseBody := Std.Http.Body.Full
   onRequest app raw := do
+    let startMs ← IO.monoMsNow
+    let rawHeaders := raw.line.headers.toArray.map fun h => (toString h.1, toString h.2)
+    let method := toString raw.line.method
+    let parsed := Http.incoming raw
+    let route := match parsed with
+      | .ok req => Telemetry.routeLabel req.path
+      | .error _ => "/_invalid"
+    let (traceId, spanId) ← match app.telemetry with
+      | some tel => tel.startTrace rawHeaders method route
+      | none => pure ("", "")
     let reply ← try
-      match Http.incoming raw with
+      match parsed with
       | .ok req => dispatch app req
       | .error error => pure (Http.failure error)
     catch err =>
-      IO.eprintln s!"Lip internal error: {err}"
+      match app.telemetry with
+      | some tel => tel.logError "lip.http" s!"Unhandled request error on {method} {route}: {err}" traceId
+      | none => IO.eprintln s!"Lip internal error: {err}"
       pure (Http.failure { status := 500, code := "INTERNAL_ERROR", msg := "Internal server error" })
+    if let some tel := app.telemetry then
+      let elapsedMs := (← IO.monoMsNow) - startMs
+      tel.recordHttp method route reply.status elapsedMs traceId spanId
     Http.respond reply
 
 end App

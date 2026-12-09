@@ -78,7 +78,9 @@ lean_binary(
         ":pg_helper",
         "//lean/Lip:app",
         "//lean/Lip:oauth",
+        "//lean/Lip:telemetry",
         "@http_lean//:transport",
+        "@lean_logger//:lean_logger",
         "@tls13_lean//HaclStar:haclstar",
     ],
 )

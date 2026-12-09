@@ -1,8 +1,10 @@
 import Lip.App
 import Lip.OAuth
+import Lip.Telemetry
 import HaclStar.Hex
 import HaclStar.Signature
 import HttpLean.Transport
+import Loggers
 import Test.PgHelper
 
 open Lip LeanAuth LeanAuth.OAuth
@@ -254,6 +256,11 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     IO.FS.writeFile (staticRoot / "hello.txt") "hello-etag"
     IO.FS.writeFile outsideFile "top-secret"
     let _ ← IO.Process.output { cmd := "ln", args := #["-s", outsideFile.toString, (staticRoot / "escape.txt").toString] }
+    let logLines ← Std.Mutex.new (#[] : Array String)
+    let logCapture := Loggers.Runtime.AppenderSpec.custom "capture" fun _ => pure {
+      append := fun event => logLines.atomically (modify (·.push (Loggers.Format.json event)))
+    }
+    let telemetry ← Telemetry.createWithAppenders #[logCapture]
     let app : App := {
       store
       presence := ← Std.Mutex.new (0, {})
@@ -266,6 +273,7 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       staticDir := some staticRoot
       uploads := BlobStore.localFs (tmpBase / "uploads")
       origin := some "https://lean.softshell.ai"
+      telemetry := some telemetry
     }
     let server ← (Std.Http.Server.serve (.v4 { addr := .ofParts 127 0 0 1, port := 0 }) app Http.config).block
     let some addr := server.localAddr | throw (IO.userError "localAddr")
@@ -425,9 +433,53 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       ensure (authHdr.startsWith "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261209/us-east-1/s3/aws4_request" &&
           authHdr.contains "Signature=")
         "S3 SigV4 authorization header formatted cleanly"
+
+      -- Observability: W3C traceparent correlation into structured JSONL logs (never logging query params)
+      let testTraceId := "4bf92f3577b34da6a3ce929d0e0e4736"
+      let .ok healthResp ← http.send {
+        url := s!"http://127.0.0.1:{port}/healthz?token=super-secret-query"
+        headers := #[("traceparent", s!"00-{testTraceId}-00f067aa0ba902b7-01")]
+      } | throw (IO.userError "GET /healthz with traceparent")
+      ensure (healthResp.status == 200) "GET /healthz returned 200"
+      let capturedLogs ← logLines.atomically get
+      ensure (capturedLogs.any fun line =>
+        line.contains "\"logger\":\"lip.http\"" &&
+        line.contains s!"\"trace_id\":\"{testTraceId}\"" &&
+        line.contains "\"route\":\"/healthz\"" &&
+        line.contains "\"status\":200")
+        "structured JSONL log correlated W3C trace_id on /healthz"
+      ensure (!(capturedLogs.any (·.contains "super-secret-query")))
+        "structured JSONL logs never leak query string secrets"
+
+      -- Loopback GET /metrics exposes Prometheus HTTP + DB PoolMetrics + avatar cache metrics
+      let .ok metricsResp ← http.send { url := s!"http://127.0.0.1:{port}/metrics" }
+        | throw (IO.userError "GET /metrics")
+      let metricsBody := (String.fromUTF8? metricsResp.body).getD ""
+      ensure (metricsResp.status == 200 &&
+          metricsResp.headers.get? "content-type" == some "text/plain; version=0.0.4; charset=utf-8" &&
+          metricsBody.contains "lip_http_requests_total" &&
+          metricsBody.contains "lip_http_request_duration_seconds_bucket" &&
+          metricsBody.contains "db_pool_connections_used" &&
+          metricsBody.contains "db_pool_connections_idle" &&
+          metricsBody.contains "db_pool_pending_requests" &&
+          metricsBody.contains "lip_avatar_cache_entries")
+        "GET /metrics exposed Prometheus HTTP, DB pool, and avatar cache metrics"
+
+      -- Proxied GET /metrics rejected with 403
+      let .ok proxiedMetrics ← http.send {
+        url := s!"http://127.0.0.1:{port}/metrics"
+        headers := #[("x-forwarded-for", "203.0.113.5")]
+      } | throw (IO.userError "proxied GET /metrics")
+      ensure (proxiedMetrics.status == 403) "proxied GET /metrics rejected with 403"
+      ensure (!Telemetry.isLoopbackMetricsRequest #[("host", "lean.softshell.ai")])
+        "non-loopback Host rejected for /metrics"
+      ensure (Telemetry.routeLabel ["json", "messages", "999", "reactions"] == "/json/messages/:id/reactions" &&
+          Telemetry.routeLabel ["wp-admin", "secret"] == "/_other")
+        "routeLabel normalizes dynamic IDs and collapses unknown paths"
     finally
       http.close
       server.shutdownAndWait.block
+      telemetry.close
       let _ ← (IO.FS.removeDirAll tmpBase).toBaseIO
   finally
     store.close

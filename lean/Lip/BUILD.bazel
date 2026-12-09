@@ -148,6 +148,18 @@ lean_library(
 )
 
 lean_library(
+    name = "telemetry",
+    srcs = ["Telemetry.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        ":store",
+        "@lean_logger//:lean_logger",
+        "@otel_lean//:otel",
+        "@otel_lean//:prometheus",
+    ],
+)
+
+lean_library(
     name = "app",
     srcs = ["App.lean"],
     strip_module_prefix = "lean",
@@ -157,6 +169,7 @@ lean_library(
         ":markdown",
         ":oauth",
         ":realm",
+        ":telemetry",
         ":web",
         "//proto:lip_proto",
         "@http_lean//:transport",

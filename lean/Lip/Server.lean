@@ -180,6 +180,7 @@ private def webFiles (config : Options) : IO WebConfig := do
 
 private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
     (web : WebConfig) (oauth : Option OAuthService) : Async Unit := do
+  let telemetry ← Telemetry.create (stderrJson := true)
   let avatarCache ← AvatarCache.create
   let (blobs, closeBlobs) ← loadBlobStore config
   let avatarHttp ← HttpLean.Transport.create {
@@ -207,6 +208,7 @@ private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
     passwordWorkers := ← Std.Semaphore.new 4
     oauthWorkers := ← Std.Semaphore.new 8
     avatarWorkers := ← Std.Semaphore.new 8
+    telemetry := some telemetry
   }
   let server ← Std.Http.Server.serve (.v4 { addr := host, port := config.port.toUInt16 }) app Http.config
   try
@@ -215,8 +217,9 @@ private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
       if oauth.isSome then
         IO.println "Google OAuth sign-in enabled"
       (← IO.getStdout).flush
+      telemetry.logInfo "lip.server" s!"Lip listening on http://{address}"
     repeat
-      try Scheduled.runDue store catch error => IO.eprintln s!"Scheduled delivery failed: {error}"
+      try Scheduled.runDue store catch error => telemetry.logError "lip.scheduled" s!"Scheduled delivery failed: {error}"
       let sleep ← Selector.sleep (Std.Time.Millisecond.Offset.ofInt 1000)
       let stopped ← Selectable.one #[⟨server.waitShutdownSelector, fun _ => pure true⟩,
         ⟨sleep, fun _ => pure false⟩]
@@ -226,10 +229,12 @@ private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
     avatarHttp.close
     closeBlobs
     if let some svc := oauth then svc.close
+    telemetry.close
     throw error
   avatarHttp.close
   closeBlobs
   if let some svc := oauth then svc.close
+  telemetry.close
 
 private def run (config : Options) : IO UInt32 := do
   if config.help then IO.print usage; return 0

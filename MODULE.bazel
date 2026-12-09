@@ -100,6 +100,44 @@ archive_override(
     urls = ["https://github.com/pb64-lean/tls13-lean/archive/dfad9f1dd13405482794aeee8c78382e34ef3879.tar.gz"],
 )
 
+bazel_dep(name = "lean-logger", version = "0.1.0", repo_name = "lean_logger")
+archive_override(
+    module_name = "lean-logger",
+    integrity = "sha256-O+Nto0BlPBEenhuZdObxflHVoD4YTpUkehkksrWh6/0=",
+    strip_prefix = "lean-logger-2a3fe1f3c58af0574f4b66f2337ddfb1d4455f6c",
+    urls = ["https://github.com/pb64-lean/lean-logger/archive/2a3fe1f3c58af0574f4b66f2337ddfb1d4455f6c.tar.gz"],
+)
+
+bazel_dep(name = "otel-lean", version = "0.1.0", repo_name = "otel_lean")
+archive_override(
+    module_name = "otel-lean",
+    integrity = "sha256-HjeTOW3r9lJKNH8B2joseN1M8nikanNpgr+Br8/Guic=",
+    strip_prefix = "otel-lean-de0a943f81e7c2be911dea226c66d72a75858711",
+    urls = ["https://github.com/pb64-lean/otel-lean/archive/de0a943f81e7c2be911dea226c66d72a75858711.tar.gz"],
+)
+
+# Bzlmod applies overrides only from the root module; pin otel-lean's transitive grpc-lean deps.
+archive_override(
+    module_name = "rules_lean_grpc",
+    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
+    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8",
+    urls = ["https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz"],
+)
+
+archive_override(
+    module_name = "grpc_lean_protobuf",
+    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
+    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8/third_party/Lean-zh/protobuf",
+    urls = ["https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz"],
+)
+
+archive_override(
+    module_name = "grpc_lean_protobuf_binary",
+    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
+    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8/third_party/Lean-zh/binary",
+    urls = ["https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz"],
+)
+
 bazel_dep(name = "rules_lean", version = "0.1.0")
 archive_override(
     module_name = "rules_lean",
