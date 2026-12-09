@@ -193,9 +193,20 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       | throw (IO.userError "complete 4 failed")
     ensure (bob.role == 400 && bob.id != alice.id) "second Google user is member"
 
-    -- 4. Existing local user auto-linked by verified Google email
+    -- 4. Existing local user auto-linked by verified Google email (plus OpenSSL PBKDF2 hash compatibility)
     let .ok localUser ← Auth.addUser store none "carol@softshell.ai" "Carol Local" "carol-secret-pw"
       | throw (IO.userError "addUser carol")
+    ensure ((← Auth.verify (some localUser) "carol-secret-pw").isSome) "HACL* PBKDF2 verifies newly hashed password"
+    ensure ((← Auth.verify (some localUser) "wrong-password-1").isNone) "HACL* PBKDF2 rejects wrong password"
+    let legacyOpenSslUser : User := {
+      localUser with
+      passwordHash := "pbkdf2-sha256-600000$0123456789abcdef0123456789abcdef$411a6c56295b2dd411fd7f8f5497fec302ab094a7c58eaaad1723e726920bc35"
+    }
+    ensure ((← Auth.verify (some legacyOpenSslUser) "alice-password-123").isSome)
+      "HACL* PBKDF2 verifies legacy OpenSSL-generated hash byte-for-byte"
+    let badSaltUser : User := { localUser with passwordHash := "pbkdf2-sha256-600000$not-hex$abcd" }
+    ensure ((← Auth.verify (some badSaltUser) "alice-password-123").isNone)
+      "malformed stored salt fails closed without throwing"
     let .ok (tx5, url5) ← svc.start | throw (IO.userError "start 5")
     let some st5 := queryParamOfUrl url5 "state" | throw (IO.userError "state 5")
     let some n5 := queryParamOfUrl url5 "nonce" | throw (IO.userError "nonce 5")

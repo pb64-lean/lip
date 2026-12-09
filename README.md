@@ -6,7 +6,7 @@ Channel timelines use Zulip topics. Starting a Slack-style thread moves the sele
 
 ## Build and test
 
-Install Bazel 8.5 or newer with Nix (for the pinned Lean 4.35.0, `lean-wasm` Emscripten 6.0.9, and Playwright 1.63.0 browser toolchains) and a C toolchain. Password operations use OpenSSL 3.2 or newer. Bazel is the primary build and test entry point.
+Install Bazel 8.5 or newer with Nix (for the pinned Lean 4.35.0, `lean-wasm` Emscripten 6.0.9, and Playwright 1.63.0 browser toolchains) and a C toolchain. Password hashing uses HACL* SHA-256 PBKDF2 via `lean-auth` (with Vale SHA-NI hardware acceleration on x86_64 and no external `openssl` CLI dependency). Bazel is the primary build and test entry point.
 
 ```sh
 bazel build //...

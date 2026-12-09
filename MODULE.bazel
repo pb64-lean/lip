@@ -24,7 +24,7 @@ archive_override(
 bazel_dep(name = "lean-auth", version = "0.1.0", repo_name = "lean_auth")
 git_override(
     module_name = "lean-auth",
-    commit = "1534945fb8a3c7a8470e0b2d8a9d01a389e2c575",
+    commit = "26656885c759be256e5c9d4a2649669d66ba84e3",
     remote = "https://github.com/pb64-lean/lean-auth.git",
 )
 

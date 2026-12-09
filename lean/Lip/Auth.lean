@@ -1,6 +1,7 @@
 import Lip.Store
 import Lip.Api
 import LeanAuth.OAuth
+import LeanAuth.Pbkdf2
 import Std.Time
 
 namespace Lip.Auth
@@ -48,33 +49,54 @@ def basic (state : ChatState) (authorization : String) : Option User := do
 private def passwordLengthValid (password : String) : Bool :=
   password.length >= 8 && password.utf8ByteSize <= 256
 
-private def derivePassword (salt password : String) : IO String := do
-  -- Hex input keeps all Unicode passwords and embedded control characters intact on stdin.
+private def bytesToHex (bytes : ByteArray) : String := Id.run do
   let digits := "0123456789abcdef".toList.toArray
-  let input := String.ofList <| password.toUTF8.data.toList.flatMap fun byte =>
-    [digits[byte.toNat / 16]!, digits[byte.toNat % 16]!]
-  let output ← IO.Process.output {
-    cmd := "openssl"
-    args := #["enc", "-aes-256-cbc", "-P", "-pbkdf2", "-iter", "600000",
-      "-md", "sha256", "-saltlen", "16", "-S", salt, "-pass", "stdin"]
-  } (some (input ++ "\n"))
-  unless output.exitCode == 0 do throw (IO.userError "OpenSSL PBKDF2 failed")
-  let some keyLine := (output.stdout.splitOn "\n").find? (·.startsWith "key=")
-    | throw (IO.userError "OpenSSL PBKDF2 returned no key")
-  return (keyLine.drop 4).toString.toLower
+  let mut out := ""
+  for byte in bytes.data do
+    out := out.push digits[byte.toNat / 16]! |>.push digits[byte.toNat % 16]!
+  return out
+
+private def hexDigit? (c : Char) : Option UInt8 :=
+  if '0' ≤ c && c ≤ '9' then some (UInt8.ofNat (c.toNat - '0'.toNat))
+  else if 'a' ≤ c && c ≤ 'f' then some (UInt8.ofNat (10 + c.toNat - 'a'.toNat))
+  else if 'A' ≤ c && c ≤ 'F' then some (UInt8.ofNat (10 + c.toNat - 'A'.toNat))
+  else none
+
+private def hexToBytes? (hex : String) : Option ByteArray := do
+  let chars := hex.toList.toArray
+  guard (chars.size % 2 == 0)
+  let mut out := ByteArray.emptyWithCapacity (chars.size / 2)
+  for index in [:chars.size / 2] do
+    let hi ← hexDigit? chars[2 * index]!
+    let lo ← hexDigit? chars[2 * index + 1]!
+    out := out.push ((hi <<< 4) ||| lo)
+  return out
+
+private def dummySaltBytes : ByteArray := ByteArray.mk (Array.replicate 16 0)
+
+private def derivePassword (saltBytes : ByteArray) (password : String) : IO String := do
+  -- Hex-encoding UTF-8 password bytes matches legacy `openssl enc -pbkdf2` hashes byte-for-byte.
+  let input := bytesToHex password.toUTF8
+  match LeanAuth.Pbkdf2.hmacSha256 input.toUTF8 saltBytes 600000 32 with
+  | .ok key => return bytesToHex key
+  | .error err => throw (IO.userError s!"PBKDF2-HMAC-SHA256 failed: {err}")
 
 private def passwordHash (password : String) : IO String := do
   let salt ← randomToken 16
-  let key ← derivePassword salt password
+  let some saltBytes := hexToBytes? salt | throw (IO.userError "Invalid generated PBKDF2 salt")
+  let key ← derivePassword saltBytes password
   return s!"pbkdf2-sha256-600000${salt}${key}"
 
 def verify (candidate : Option User) (password : String) : IO (Option User) := do
   unless passwordLengthValid password do return none
   let stored := candidate.map (·.passwordHash) |>.getD ""
-  let (salt, expected) := match stored.splitOn "$" with
-    | ["pbkdf2-sha256-600000", salt, key] => (salt, key)
-    | _ => ("00000000000000000000000000000000", "")
-  let derived ← derivePassword salt password
+  let (saltBytes, expected) := match stored.splitOn "$" with
+    | ["pbkdf2-sha256-600000", salt, key] =>
+      match hexToBytes? salt with
+      | some bytes => if bytes.size == 16 then (bytes, key.toLower) else (dummySaltBytes, "")
+      | none => (dummySaltBytes, "")
+    | _ => (dummySaltBytes, "")
+  let derived ← derivePassword saltBytes password
   return if !expected.isEmpty && equal expected derived then candidate.filter (·.active) else none
 
 def changePassword (store : Store) (user : User) (currentSession : Option Session)

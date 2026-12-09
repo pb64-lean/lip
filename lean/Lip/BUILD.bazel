@@ -34,6 +34,7 @@ lean_library(
         ":api",
         ":store",
         "@lean_auth//:oauth",
+        "@lean_auth//:pbkdf2",
     ],
 )
 
