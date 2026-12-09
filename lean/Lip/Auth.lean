@@ -1,103 +1,39 @@
 import Lip.Store
 import Lip.Api
+import LipProto.Wire
 import LeanAuth.OAuth
-import LeanAuth.Pbkdf2
+import LeanAuth.Password
+import LeanAuth.WebAuth
 import Std.Time
 
 namespace Lip.Auth
 open Lean
 
-def equal (expected actual : String) : Bool := Id.run do
-  let expected := expected.toUTF8
-  let actual := actual.toUTF8
-  let mut difference : UInt8 := if expected.size == actual.size then 0 else 1
-  for index in [:max expected.size actual.size] do
-    difference := difference ||| ((expected[index]?.getD 0) ^^^ (actual[index]?.getD 0))
-  return difference == 0
-
-private def fromBase64 (source : String) : Option String := do
-  let alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toList.toArray
-  let characters := source.toList.toArray
-  guard (!characters.isEmpty && characters.size % 4 == 0)
-  let mut bytes := ByteArray.empty
-  for index in [:characters.size / 4] do
-    let start := index * 4
-    let a ← alphabet.idxOf? characters[start]!
-    let b ← alphabet.idxOf? characters[start + 1]!
-    bytes := bytes.push (UInt8.ofNat (a * 4 + b / 16))
-    if characters[start + 2]! == '=' then
-      guard (start + 4 == characters.size && characters[start + 3]! == '=' && b % 16 == 0)
-    else
-      let c ← alphabet.idxOf? characters[start + 2]!
-      bytes := bytes.push (UInt8.ofNat (b % 16 * 16 + c / 4))
-      if characters[start + 3]! == '=' then
-        guard (start + 4 == characters.size && c % 4 == 0)
-      else
-        let d ← alphabet.idxOf? characters[start + 3]!
-        bytes := bytes.push (UInt8.ofNat (c % 4 * 64 + d))
-  String.fromUTF8? bytes
+def equal (expected actual : String) : Bool :=
+  LeanAuth.OAuth.constantTimeEqual expected actual
 
 def basic (state : ChatState) (authorization : String) : Option User := do
-  let [scheme, encoded] := authorization.splitOn " " | none
-  guard (scheme.toLower == "basic")
-  let credentials ← fromBase64 encoded
-  let [email, apiKey] := credentials.splitOn ":" | none
+  let (email, apiKey) ← LeanAuth.BasicAuth.parse authorization
   let user ← state.userByEmail? email
   guard (user.active && !user.apiKey.isEmpty && equal user.apiKey apiKey)
   return user
 
+private def passwordPolicy : LeanAuth.Password.Policy := {}
+
 private def passwordLengthValid (password : String) : Bool :=
-  password.length >= 8 && password.utf8ByteSize <= 256
-
-private def bytesToHex (bytes : ByteArray) : String := Id.run do
-  let digits := "0123456789abcdef".toList.toArray
-  let mut out := ""
-  for byte in bytes.data do
-    out := out.push digits[byte.toNat / 16]! |>.push digits[byte.toNat % 16]!
-  return out
-
-private def hexDigit? (c : Char) : Option UInt8 :=
-  if '0' ≤ c && c ≤ '9' then some (UInt8.ofNat (c.toNat - '0'.toNat))
-  else if 'a' ≤ c && c ≤ 'f' then some (UInt8.ofNat (10 + c.toNat - 'a'.toNat))
-  else if 'A' ≤ c && c ≤ 'F' then some (UInt8.ofNat (10 + c.toNat - 'A'.toNat))
-  else none
-
-private def hexToBytes? (hex : String) : Option ByteArray := do
-  let chars := hex.toList.toArray
-  guard (chars.size % 2 == 0)
-  let mut out := ByteArray.emptyWithCapacity (chars.size / 2)
-  for index in [:chars.size / 2] do
-    let hi ← hexDigit? chars[2 * index]!
-    let lo ← hexDigit? chars[2 * index + 1]!
-    out := out.push ((hi <<< 4) ||| lo)
-  return out
-
-private def dummySaltBytes : ByteArray := ByteArray.mk (Array.replicate 16 0)
-
-private def derivePassword (saltBytes : ByteArray) (password : String) : IO String := do
-  -- Hex-encoding UTF-8 password bytes matches legacy `openssl enc -pbkdf2` hashes byte-for-byte.
-  let input := bytesToHex password.toUTF8
-  match LeanAuth.Pbkdf2.hmacSha256 input.toUTF8 saltBytes 600000 32 with
-  | .ok key => return bytesToHex key
-  | .error err => throw (IO.userError s!"PBKDF2-HMAC-SHA256 failed: {err}")
+  passwordPolicy.valid password
 
 private def passwordHash (password : String) : IO String := do
-  let salt ← randomToken 16
-  let some saltBytes := hexToBytes? salt | throw (IO.userError "Invalid generated PBKDF2 salt")
-  let key ← derivePassword saltBytes password
-  return s!"pbkdf2-sha256-600000${salt}${key}"
+  match ← LeanAuth.Password.hash password passwordPolicy with
+  | .ok hashed => return hashed
+  | .error err => throw (IO.userError s!"Password hashing failed: {err}")
 
 def verify (candidate : Option User) (password : String) : IO (Option User) := do
-  unless passwordLengthValid password do return none
-  let stored := candidate.map (·.passwordHash) |>.getD ""
-  let (saltBytes, expected) := match stored.splitOn "$" with
-    | ["pbkdf2-sha256-600000", salt, key] =>
-      match hexToBytes? salt with
-      | some bytes => if bytes.size == 16 then (bytes, key.toLower) else (dummySaltBytes, "")
-      | none => (dummySaltBytes, "")
-    | _ => (dummySaltBytes, "")
-  let derived ← derivePassword saltBytes password
-  return if !expected.isEmpty && equal expected derived then candidate.filter (·.active) else none
+  let stored := candidate.map (·.passwordHash)
+  match LeanAuth.Password.verify stored password passwordPolicy with
+  | .ok true => return candidate.filter (·.active)
+  | .ok false => return none
+  | .error err => throw (IO.userError s!"Password verification failed: {err}")
 
 def changePassword (store : Store) (user : User) (currentSession : Option Session)
     (oldPassword newPassword : String) : IO ApiResult := do
@@ -116,27 +52,35 @@ def changePassword (store : Store) (user : User) (currentSession : Option Sessio
     return (ok [], { state with users, sessions }, #[])
 
 def person (user : User) : Json :=
-  let fields := [
-  ("user_id", toJson user.id), ("full_name", toJson user.fullName),
-  ("email", toJson user.email), ("delivery_email", toJson user.email),
-  ("date_joined", toJson (Std.Time.DateTime.ofTimestampWithZone
-    (Std.Time.Timestamp.ofSecondsSinceUnixEpoch (Std.Time.Second.Offset.ofInt user.joinedAt))
-    Std.Time.TimeZone.UTC).toISO8601String),
-  ("avatar_url", toJson (user.publicAvatarUrl.getD "/static/images/default-avatar.png")),
-  ("avatar_source", toJson (if user.avatarUrl.isSome then "U" else "G")),
-  ("avatar_version", toJson (1 : Nat)),
-  ("is_active", toJson user.active), ("is_bot", toJson user.isBot),
-  ("is_owner", toJson (user.role == 100)), ("is_admin", toJson user.isAdministrator),
-  ("is_moderator", toJson (user.role == 300)), ("is_guest", toJson user.isGuest),
-  ("is_imported_stub", toJson false), ("role", toJson user.role),
-  ("timezone", toJson ((jget user.settings "timezone" : Option String).getD "UTC")),
-  ("profile_data", user.settings.getObjValD "profile_data")
+  let wire : LipProto.Wire.UserWire := {
+    user_id := user.id
+    email := user.email
+    delivery_email := user.email
+    full_name := user.fullName
+    avatar_url := user.publicAvatarUrl.getD ""
+    avatar_source := if user.avatarUrl.isSome then "U" else "G"
+    avatar_version := 1
+    is_active := user.active
+    is_bot := user.isBot
+    is_owner := user.role == 100
+    is_admin := user.isAdministrator
+    is_moderator := user.isModerator
+    is_guest := user.isGuest
+    role := user.role
+    timezone := (jget user.settings "timezone" : Option String).getD "UTC"
+  }
+  let extra := [
+    ("date_joined", toJson (Std.Time.DateTime.ofTimestampWithZone
+      (Std.Time.Timestamp.ofSecondsSinceUnixEpoch (Std.Time.Second.Offset.ofInt user.joinedAt))
+      Std.Time.TimeZone.UTC).toISO8601String),
+    ("is_imported_stub", toJson false),
+    ("profile_data", user.settings.getObjValD "profile_data")
   ].filter (fun entry => entry.1 != "profile_data" || entry.2 != Json.null)
   let botFields := if user.isBot then
     [("bot_type", toJson (1 : Nat)), ("bot_owner_id", toJson user.botOwnerId)] else []
   let systemBot := if (jget user.settings "is_system_bot" : Option Bool) == some true then
     [("is_system_bot", toJson true)] else []
-  Json.mkObj (fields ++ botFields ++ systemBot)
+  (toJson wire).mergeObj (Json.mkObj (extra ++ botFields ++ systemBot))
 
 def addUser (store : Store) (actor : Option Nat) (email fullName password : String)
     (role : Nat := 400) : IO (Except ApiError User) := do

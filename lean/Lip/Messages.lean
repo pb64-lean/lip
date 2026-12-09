@@ -2,6 +2,8 @@ import Lip.Api
 import Lip.Markdown
 import Lip.Preferences
 import Lip.Store
+import LipProto.Avatar
+import LipProto.Wire
 import Std.Time
 
 namespace Lip.Messages
@@ -54,9 +56,13 @@ private def resolveMention (state : ChatState) (value : String) : Option (Nat ×
 private def render (state : ChatState) (content : String) : String :=
   Markdown.render content (resolveMention state)
 
-private def reactionFields (reaction : Reaction) : List (String × Json) :=
-  [("emoji_name", toJson reaction.emojiName), ("emoji_code", toJson reaction.emojiCode),
-   ("reaction_type", toJson reaction.reactionType), ("user_id", toJson reaction.userId)]
+private def reactionJson (reaction : Reaction) : Json :=
+  toJson ({
+    emoji_name := reaction.emojiName
+    emoji_code := reaction.emojiCode
+    reaction_type := reaction.reactionType
+    user_id := reaction.userId
+  } : LipProto.Wire.ReactionWire)
 
 private def messageType (message : Message) : String :=
   match message.recipient with
@@ -104,7 +110,7 @@ def responseMessage (state : ChatState) (userId : Nat) (message : Message)
      ("sender_full_name", toJson sender.fullName), ("sender_realm_str", toJson ""),
      ("avatar_url", toJson sender.publicAvatarUrl), ("client", toJson message.client),
      ("timestamp", toJson message.timestamp), ("is_me_message", toJson (isMe message.content)),
-     ("reactions", toJson (message.reactions.map (Json.mkObj ∘ reactionFields))),
+     ("reactions", toJson (message.reactions.map reactionJson)),
      ("flags", toJson (sharedFlags message userId)), ("submessages", Json.arr #[]),
      ("topic_links", Json.arr #[])]
   match message.recipient with
@@ -116,7 +122,7 @@ def responseMessage (state : ChatState) (userId : Nat) (message : Message)
   | .direct recipients =>
     let members := (directUsers message recipients).filterMap state.user?
     fields := fields ++ [("subject", toJson ""), ("display_recipient", toJson (members.map (fun member =>
-      Json.mkObj [("id", toJson member.id), ("email", toJson member.email), ("full_name", toJson member.fullName)])))]
+      ({ id := member.id, email := member.email, full_name := member.fullName } : LipProto.Wire.DirectRecipientWire))))]
   if let some edited := message.lastEditTimestamp then
     fields := fields ++ [("last_edit_timestamp", toJson edited)]
   if let some moved := message.lastMovedTimestamp then
@@ -415,8 +421,7 @@ private def termMatches (state : ChatState) (userId : Nat) (message : Message) (
       | "link" => hasLink
       | "attachment" => hasUpload
       | "image" =>
-        (hasUpload || hasLink) &&
-          [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif"].any (containsText message.content)
+        (hasUpload || hasLink) && LipProto.Avatar.isImageUrl message.content
       | "reaction" => !message.reactions.isEmpty
       | _ => false
     | "date" =>
@@ -770,8 +775,8 @@ private def reaction (req : Request) (store : Store) (authenticated : User) (id 
       pure { userId := user.id, emojiName := name, emojiCode := code, reactionType := kind }
     else existing.orApiError (ApiError.badRequest "Reaction does not exist")
     let updated := if add then message.reactions.push entry else message.reactions.filter (!matchesReaction ·)
-    let data := Json.mkObj ([("type", toJson "reaction"), ("op", toJson (if add then "add" else "remove")),
-      ("message_id", toJson id)] ++ reactionFields entry)
+    let data := (Json.mkObj [("type", toJson "reaction"), ("op", toJson (if add then "add" else "remove")),
+      ("message_id", toJson id)]).mergeObj (reactionJson entry)
     let event := { data, audience := some (state.messageAudience message) : PendingEvent }
     return (ok [], replaceMessage state { message with reactions := updated }, #[event])
 

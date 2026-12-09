@@ -8,9 +8,9 @@ bazel_dep(name = "aspect_rules_ts", version = "3.10.1", dev_dependency = True)
 bazel_dep(name = "lean-web", version = "0.1.0", repo_name = "lean_web")
 archive_override(
     module_name = "lean-web",
-    integrity = "sha256-pu5Pk3U09sKsUDHFmhoKYyVohO2NF4vO6tkaOy9eROA=",
-    strip_prefix = "lean-web-705f4921733768142babe5b9391878cd115022b1",
-    urls = ["https://github.com/pb64-lean/lean-web/archive/705f4921733768142babe5b9391878cd115022b1.tar.gz"],
+    integrity = "sha256-7QP5aJmYaFR0u16OBkrEk+/s7qzwxTCwK1cFLhhrw1s=",
+    strip_prefix = "lean-web-824851beeba6e6989d70c03aed22d31f00639b05",
+    urls = ["https://github.com/pb64-lean/lean-web/archive/824851beeba6e6989d70c03aed22d31f00639b05.tar.gz"],
 )
 
 bazel_dep(name = "lean-wasm", version = "0.1.0")
@@ -24,7 +24,7 @@ archive_override(
 bazel_dep(name = "lean-auth", version = "0.1.0", repo_name = "lean_auth")
 git_override(
     module_name = "lean-auth",
-    commit = "26656885c759be256e5c9d4a2649669d66ba84e3",
+    commit = "bbf97d3ab706f1e7247fdebd1a6821044584ff45",
     remote = "https://github.com/pb64-lean/lean-auth.git",
 )
 

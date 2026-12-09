@@ -1,6 +1,7 @@
 module
 
 public import Lean.Data.Json
+import HaclStar.Hex
 import Std.Time.DateTime
 
 public section
@@ -425,9 +426,6 @@ def unixSeconds : IO Nat := do
   return time.toSecondsSinceUnixEpoch.val.toNat
 
 def randomToken (byteCount : USize := 32) : IO String := do
-  let digits := "0123456789abcdef".toList.toArray
-  let bytes ← IO.getRandomBytes byteCount
-  return String.ofList <| bytes.data.toList.flatMap fun byte =>
-    [digits[byte.toNat / 16]!, digits[byte.toNat % 16]!]
+  return HaclStar.Hex.encode (← IO.getRandomBytes byteCount)
 
 end Lip

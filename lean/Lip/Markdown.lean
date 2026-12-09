@@ -1,4 +1,5 @@
 import Lean
+import LipProto.Emoji
 
 namespace Lip.Markdown
 
@@ -40,42 +41,9 @@ private def bareLink (input : List Char) : String × List Char :=
   let base := raw.take (raw.length - ending.length)
   (String.ofList base, input.drop base.length)
 
-/-- Common Zulip emoji aliases used in message rendering and API reactions. -/
+/-- Common emoji aliases shared with the frontend catalog (`LipProto.Emoji`). -/
 def emoji (name : String) : Option (String × String) :=
-  match name with
-  | "thumbs_up" | "+1" | "thumbsup" => some ("1f44d", "👍")
-  | "thumbs_down" | "-1" | "thumbsdown" => some ("1f44e", "👎")
-  | "smile" => some ("1f604", "😄")
-  | "grinning" => some ("1f600", "😀")
-  | "slightly_smiling_face" | "simple_smile" => some ("1f642", "🙂")
-  | "laughing" | "satisfied" => some ("1f606", "😆")
-  | "laughing_tears" | "joy" => some ("1f602", "😂")
-  | "wink" => some ("1f609", "😉")
-  | "heart_eyes" => some ("1f60d", "😍")
-  | "heart" => some ("2764", "❤️")
-  | "blue_heart" => some ("1f499", "💙")
-  | "fire" => some ("1f525", "🔥")
-  | "tada" => some ("1f389", "🎉")
-  | "raised_hands" => some ("1f64c", "🙌")
-  | "clap" => some ("1f44f", "👏")
-  | "wave" => some ("1f44b", "👋")
-  | "rocket" => some ("1f680", "🚀")
-  | "eyes" => some ("1f440", "👀")
-  | "thinking" | "thinking_face" => some ("1f914", "🤔")
-  | "check" | "white_check_mark" => some ("2705", "✅")
-  | "check_mark" | "heavy_check_mark" => some ("2714", "✔️")
-  | "x" => some ("274c", "❌")
-  | "cross_mark" => some ("274c", "❌")
-  | "warning" => some ("26a0", "⚠️")
-  | "100" => some ("1f4af", "💯")
-  | "cry" => some ("1f622", "😢")
-  | "sob" => some ("1f62d", "😭")
-  | "pray" => some ("1f64f", "🙏")
-  | "party_popper" => some ("1f389", "🎉")
-  | "slightly_frowning_face" => some ("1f641", "🙁")
-  | "sunglasses" => some ("1f60e", "😎")
-  | "ok" | "ok_hand" => some ("1f44c", "👌")
-  | _ => none
+  LipProto.Emoji.lookupByName name
 
 def mentionId (value : String) : Option Nat :=
   ((value.splitOn "|").getLast?).bind String.toNat?

@@ -72,19 +72,6 @@ bazel build //cmd/lip:lip //web:site
 bazel-bin/cmd/lip/lip serve --web-root bazel-bin/web/site --port 8080
 ```
 
-### Legacy Zulip 13.3 JS bundle (optional)
-
-You can also serve the prepared Zulip 13.3 JS bundle using Python 3 with Jinja2 and the [Zulip 13.3 release archive](https://download.zulip.com/server/zulip-server-13.3.tar.gz). The preparation tool downloads and verifies the published `nyc-lean` asset overlay. Use the same command without `--nyc-lean` for the upstream frontend.
-
-```sh
-curl -fLO https://download.zulip.com/server/zulip-server-13.3.tar.gz
-tar -xzf zulip-server-13.3.tar.gz
-python3 tools/prepare-zulip-web.py --nyc-lean ./zulip-server-13.3 ./lip-web
-bazel-bin/cmd/lip/lip serve --web-root ./lip-web --port 8080
-```
-
-Lip owns the sign-in page, session, and initial-state payload. The compiled frontend, its templates, and static assets remain in the prepared web root.
-
 ## Compatibility
 
-The target is the Zulip 13.3 build `13.3-42-g0fd479f585`, which uses Zulip feature level 517. Lip implements the chat workflows exercised by that frontend. It supports one organization with local accounts, Google OAuth / OIDC sign-in, and a single-server store. Zulip database import, federation or multi-organization hosting, email invitations and delivery, mobile push, bots and outgoing integrations, billing, and some organization administration endpoints are outside the current implementation. Markdown covers common chat syntax and selected Zulip extensions.
+Lip exposes both the `/json/` routes consumed by the `lean-wasm` web client and HTTP Basic-authenticated `/api/v1/` Zulip-compatible API routes. It supports one organization with local accounts, Google OAuth / OIDC sign-in, and a PostgreSQL-backed store. Zulip database import, federation or multi-organization hosting, email invitations and delivery, mobile push, bots and outgoing integrations, billing, and some organization administration endpoints are outside the current implementation. Markdown covers common chat syntax and selected Zulip extensions.

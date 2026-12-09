@@ -1,4 +1,5 @@
 import Lip.Auth
+import LipProto.Wire
 import Std.Sync.Mutex
 
 namespace Lip.Users
@@ -226,8 +227,11 @@ def draftJson (draft : Draft) : Json :=
   let (kind, recipients) := match draft.recipient with
     | .channel id => ("stream", #[id])
     | .direct users => (if users.isEmpty then "" else "private", users)
-  Json.mkObj [("id", toJson draft.id), ("type", toJson kind), ("to", toJson recipients),
-    ("topic", toJson draft.topic), ("content", toJson draft.content), ("timestamp", toJson draft.timestamp)]
+  let wire : LipProto.Wire.DraftWire := {
+    id := draft.id, type := kind, to := recipients,
+    topic := draft.topic, content := draft.content, timestamp := draft.timestamp
+  }
+  toJson wire
 
 private def parseDraft (state : ChatState) (user : User) (id now : Nat) (data : Json) :
     Except ApiError Draft := do

@@ -5,6 +5,7 @@ lean_library(
     name = "model",
     srcs = ["Model.lean"],
     strip_module_prefix = "lean",
+    deps = ["@tls13_lean//HaclStar:haclstar"],
 )
 
 lean_library(
@@ -33,8 +34,10 @@ lean_library(
     deps = [
         ":api",
         ":store",
+        "//proto:lip_proto",
         "@lean_auth//:oauth",
-        "@lean_auth//:pbkdf2",
+        "@lean_auth//:password",
+        "@lean_auth//:web_auth",
     ],
 )
 
@@ -44,6 +47,7 @@ lean_library(
     strip_module_prefix = "lean",
     deps = [
         ":auth",
+        "//proto:lip_proto",
         "@lean_auth//:oauth_http",
     ],
 )
@@ -52,6 +56,7 @@ lean_library(
     name = "markdown",
     srcs = ["Markdown.lean"],
     strip_module_prefix = "lean",
+    deps = ["//proto:lip_proto"],
 )
 
 lean_library(
@@ -65,7 +70,7 @@ lean_library(
     name = "messages",
     srcs = ["Messages.lean"],
     strip_module_prefix = "lean",
-    deps = [":api", ":markdown", ":preferences", ":store"],
+    deps = [":api", ":markdown", ":preferences", ":store", "//proto:lip_proto"],
 )
 
 lean_library(
@@ -100,12 +105,12 @@ lean_library(
     name = "users",
     srcs = ["Users.lean"],
     strip_module_prefix = "lean",
-    deps = [":auth"],
+    deps = [":auth", "//proto:lip_proto"],
 )
 
 lean_library(
     name = "web",
-    srcs = ["Web.lean", "WebDefaults.lean"],
+    srcs = ["WebDefaults.lean"],
     strip_module_prefix = "lean",
 )
 
@@ -122,10 +127,13 @@ lean_library(
     strip_module_prefix = "lean",
     deps = [
         ":files",
+        ":markdown",
         ":oauth",
         ":realm",
         ":web",
+        "//proto:lip_proto",
         "@http_lean//:transport",
+        "@lean_auth//:web_auth",
     ],
 )
 

@@ -1,4 +1,5 @@
 import Lip.Auth
+import LipProto.Wire
 import LeanAuth.OAuth.Http
 import Std.Data.HashMap
 import Std.Sync.Mutex
@@ -181,27 +182,14 @@ def revokeUserGrant (svc : OAuthService) (store : Store) (userId : Nat) :
 
 /-- Safe non-secret JSON summary of a user's linked external identities and granted OAuth scopes. -/
 def statusJson (state : ChatState) (userId : Nat) (oauthEnabled : Bool) : Json :=
-  let identities := (state.externalIdentitiesForUser userId).map fun ext =>
-    Json.mkObj [
-      ("provider", toJson ext.provider),
-      ("issuer", toJson ext.issuer),
-      ("email", toJson ext.email),
-      ("linked_at", toJson ext.linkedAt)
-    ]
-  let grants := (state.oauthGrantsForUser userId).map fun g =>
-    Json.mkObj [
-      ("provider", toJson g.provider),
-      ("scopes", toJson g.scopes),
-      ("expires_at", toJson g.expiresAt),
-      ("updated_at", toJson g.updatedAt)
-    ]
-  Json.mkObj [
-    ("result", toJson "success"),
-    ("msg", toJson ""),
-    ("google_enabled", toJson oauthEnabled),
-    ("identities", toJson identities),
-    ("grants", toJson grants)
-  ]
+  let wire : LipProto.Wire.OAuthStatusWire := {
+    google_enabled := oauthEnabled
+    identities := (state.externalIdentitiesForUser userId).map fun ext =>
+      { provider := ext.provider, issuer := ext.issuer, email := ext.email, linked_at := ext.linkedAt }
+    grants := (state.oauthGrantsForUser userId).map fun g =>
+      { provider := g.provider, scopes := g.scopes, expires_at := g.expiresAt, updated_at := g.updatedAt }
+  }
+  toJson wire
 
 structure GoogleStartupOptions where
   clientId? : Option String := none

@@ -1,0 +1,21 @@
+load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "lip_proto",
+    srcs = [
+        "LipProto/Avatar.lean",
+        "LipProto/Emoji.lean",
+        "LipProto/Wire.lean",
+    ],
+    strip_module_prefix = "proto",
+)
+
+lean_test(
+    name = "proto_test",
+    size = "small",
+    srcs = ["LipProto/ProtoTest.lean"],
+    strip_module_prefix = "proto",
+    deps = [":lip_proto"],
+)

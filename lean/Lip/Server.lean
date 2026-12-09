@@ -97,7 +97,6 @@ private def validateOrigin (source : String) : Bool :=
 private structure WebConfig where
   staticDir : Option FilePath := none
   assetsDir : Option FilePath := none
-  homeTemplate : Option String := none
   wasmIndexHtml : Option String := none
 
 private def webFiles (config : Options) : IO WebConfig := do
@@ -105,20 +104,14 @@ private def webFiles (config : Options) : IO WebConfig := do
   let wasmRoot ← if ← (dir / "public" / "index.html").pathExists then pure (some (dir / "public"))
     else if ← (dir / "index.html").pathExists then pure (some dir)
     else pure none
-  if let some root := wasmRoot then
-    let assetsDir := root / "assets"
-    unless (← assetsDir.isDir) do throw (IO.userError "The Wasm web root must contain an assets directory")
-    let indexHtml ← IO.FS.readFile (root / "index.html")
-    let staticDir ← if ← (root / "static").isDir then pure (some (root / "static"))
-      else if ← (dir / "static").isDir then pure (some (dir / "static"))
-      else pure none
-    return { staticDir, assetsDir := some assetsDir, wasmIndexHtml := some indexHtml }
-  let staticDir := dir / "static"
-  unless (← staticDir.isDir) do throw (IO.userError "The web root must contain a static directory")
-  let template ← IO.FS.readFile (dir / "home.html")
-  match Web.home template Json.null config.realmName "http://localhost" "" with
-  | .error error => throw (IO.userError error)
-  | .ok _ => return { staticDir := some staticDir, homeTemplate := some template }
+  let some root := wasmRoot | throw (IO.userError "The Wasm web root must contain index.html")
+  let assetsDir := root / "assets"
+  unless (← assetsDir.isDir) do throw (IO.userError "The Wasm web root must contain an assets directory")
+  let indexHtml ← IO.FS.readFile (root / "index.html")
+  let staticDir ← if ← (root / "static").isDir then pure (some (root / "static"))
+    else if ← (dir / "static").isDir then pure (some (dir / "static"))
+    else pure none
+  return { staticDir, assetsDir := some assetsDir, wasmIndexHtml := some indexHtml }
 
 private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
     (web : WebConfig) (oauth : Option OAuthService) : Async Unit := do
@@ -138,7 +131,6 @@ private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
     store
     staticDir := web.staticDir
     assetsDir := web.assetsDir
-    homeTemplate := web.homeTemplate
     wasmIndexHtml := web.wasmIndexHtml
     oauth
     avatarCache := some avatarCache

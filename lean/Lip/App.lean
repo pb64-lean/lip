@@ -1,8 +1,11 @@
 import Lip.Files
+import Lip.Markdown
 import Lip.OAuth
 import Lip.Realm
-import Lip.Web
+import Lip.WebDefaults
+import LipProto.Avatar
 import HttpLean.Transport
+import LeanAuth.WebAuth
 import Std.Sync.Semaphore
 
 namespace Lip
@@ -22,7 +25,6 @@ structure App where
   origin : Option String := none
   staticDir : Option FilePath := none
   assetsDir : Option FilePath := none
-  homeTemplate : Option String := none
   wasmIndexHtml : Option String := none
   uploads : FilePath := "lip-uploads"
 
@@ -46,8 +48,9 @@ private def credentials (state : ChatState) (req : Http.Incoming) :
 
 private def cookie (secure : Bool) (key value : String) (age : Nat) (httpOnly : Bool)
     (path : String := "/") : String :=
-  s!"{key}={value}; Path={path}; Max-Age={age}; SameSite=Lax" ++
-    (if httpOnly then "; HttpOnly" else "") ++ (if secure then "; Secure" else "")
+  LeanAuth.Cookie.formatSetCookie key value {
+    path, maxAge := some age, httpOnly, secure, sameSite := .lax
+  }
 
 private def googleButtonHtml : String :=
   "<a class=google href=\"/auth/google/start\">" ++
@@ -61,8 +64,8 @@ private def googleButtonHtml : String :=
 
 private def signInPage (state : ChatState) (csrf : String) (message : String := "")
     (status : Nat := 200) (googleEnabled : Bool := false) : Http.Reply :=
-  let realm := Web.htmlEscape state.realmName
-  let error := if message.isEmpty then "" else "<p role=alert class=err>" ++ Web.htmlEscape message ++ "</p>"
+  let realm := Markdown.escapeHtml state.realmName
+  let error := if message.isEmpty then "" else "<p role=alert class=err>" ++ Markdown.escapeHtml message ++ "</p>"
   let googleSection := if googleEnabled then googleButtonHtml else ""
   Http.html (String.join [
     "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\">",
@@ -135,7 +138,7 @@ private def login (app : App) (incoming : Http.Incoming) : ContextAsync Http.Rep
     | .ok _ => ApiError.badRequest "Invalid form")
   let req : Request := { method := incoming.method, path := incoming.path, params, browser := true }
   let csrf := (incoming.cookie "lip_login").getD ""
-  unless csrf.length == 32 && csrf.toList.all Char.isHexDigit && Auth.equal csrf (req.string "csrfmiddlewaretoken") do
+  unless LeanAuth.Csrf.validateHexToken csrf (req.string "csrfmiddlewaretoken") 32 do
     return Http.failure { status := 403, code := "CSRF_FAILED", msg := "Invalid login form" }
   let auth ← passwordLogin app state req
   let .ok user := auth | return match auth with
@@ -219,7 +222,7 @@ private def logout (app : App) (request : Http.Incoming) : ContextAsync Http.Rep
   let params ← Http.formParams request
   let .ok params := params | return Http.failure (ApiError.badRequest "Invalid form")
   let supplied := (request.header "x-csrftoken").or ((params.find? (·.1 == "csrfmiddlewaretoken")).map Prod.snd)
-  unless supplied.any (Auth.equal session.csrf) do
+  unless LeanAuth.Csrf.validateToken session.csrf supplied do
     return Http.failure { status := 403, code := "CSRF_FAILED", msg := "Invalid CSRF token" }
   let result ← app.store.modify fun state =>
     .ok ((), { state with sessions := state.sessions.filter (·.token != session.token) }, #[])
@@ -236,22 +239,11 @@ private def wasmCsp : String :=
 private def home (app : App) (incoming : Http.Incoming) : ContextAsync Http.Reply := do
   let state ← app.store.read
   let some session ← browserSession state incoming | return Http.redirect "/login/"
-  let some user := state.user? session.userId | return Http.redirect "/login/"
-  if let some indexHtml := app.wasmIndexHtml then
-    let reply := Http.html indexHtml
-    return { reply with headers := #[("content-security-policy", wasmCsp), ("cache-control", "no-store")] }
-  let some template := app.homeTemplate
+  let some _ := state.user? session.userId | return Http.redirect "/login/"
+  let some indexHtml := app.wasmIndexHtml
     | return Http.html "<!doctype html><meta charset=utf-8><title>Lip</title><p>Lip is running. The web client has not been configured.</p>" 503
-  let deferred := incoming.query.any (· == ("state_data", "deferred"))
-  let registration : Request := { path := ["register"], method := "POST", client := "website", browser := true }
-  let data ← if deferred then pure (Except.ok Json.null)
-    else Realm.register app.store app.presence (app.baseUrl incoming) registration user
-  match data with
-  | .error error => return Http.failure error
-  | .ok data =>
-    match Web.home template data state.realmName (app.baseUrl incoming) session.csrf with
-    | .ok page => return Http.html page
-    | .error error => return Http.failure { status := 500, code := "INTERNAL_ERROR", msg := error }
+  let reply := Http.html indexHtml
+  return { reply with headers := #[("content-security-policy", wasmCsp), ("cache-control", "no-store")] }
 
 private def apiRoutes (app : App) (incoming : Http.Incoming) (path : List String) (browser : Bool) :
     ContextAsync Http.Reply := do
@@ -269,7 +261,7 @@ private def apiRoutes (app : App) (incoming : Http.Incoming) (path : List String
   unless browser || session.isNone do return Http.failure (ApiError.unauthorized "HTTP Basic API credentials required")
   let safe := ["GET", "HEAD", "OPTIONS"].contains incoming.method
   if let some session := session then
-    unless safe || (incoming.header "x-csrftoken").any (Auth.equal session.csrf) do
+    unless safe || LeanAuth.Csrf.validateToken session.csrf (incoming.header "x-csrftoken") do
       return Http.failure { status := 403, code := "CSRF_FAILED", msg := "Invalid CSRF token" }
   if browser && incoming.method == "GET" && path == ["oauth", "status"] then
     return Http.json (OAuthService.statusJson state user.id app.oauth.isSome)
@@ -324,21 +316,9 @@ private def apiRoutes (app : App) (incoming : Http.Incoming) (path : List String
     return Http.api reply
   return Http.failure (ApiError.notFound "Unknown endpoint")
 
-private def avatarPalette : Array String := #[
-  "#0c5988", "#c74b1a", "#2b7a5b", "#6b4fa3", "#a65f1b", "#2a6f97", "#9b3b5a", "#3f7d20"
-]
-
-private def avatarInitials (name : String) : String :=
-  let parts := (name.trimAscii.toString.splitOn " ").filter (!·.isEmpty)
-  let chars := match parts with
-    | a :: b :: _ => (a.toList.take 1) ++ (b.toList.take 1)
-    | a :: _ => a.toList.take 2
-    | [] => ['?']
-  (String.ofList chars).toUpper
-
 private def avatarSvg (user : User) (cacheControl : String := "private, max-age=3600") : Http.Reply :=
-  let bg := avatarPalette[user.id % avatarPalette.size]!
-  let initials := Web.htmlEscape (avatarInitials user.fullName)
+  let bg := LipProto.Avatar.colorForUser user.id
+  let initials := Markdown.escapeHtml (LipProto.Avatar.initials user.fullName)
   let svg :=
     s!"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">" ++
     s!"<rect width=\"64\" height=\"64\" fill=\"{bg}\"/>" ++

@@ -72,8 +72,8 @@ private def initialState (state : ChatState) (user : User) (baseUrl queueId : St
   let messages := state.messages.filter (state.canReadMessage user.id)
   let settings := Json.mkObj (objectFields WebDefaults.userSettings ++ objectFields user.settings)
   let channelList := channels.map (Channels.channelJson state)
-  let avatar := user.publicAvatarUrl.getD "/static/images/default-avatar.png"
-  ok (WebDefaults.realm ++ WebDefaults.register ++ presence ++ Scheduled.initialJson state user.id ++ Preferences.initialJson user ++ [
+  let avatar := user.publicAvatarUrl.getD ""
+  ok (presence ++ Scheduled.initialJson state user.id ++ Preferences.initialJson user ++ [
     ("queue_id", toJson queueId), ("last_event_id", toJson cursor),
     ("event_queue_longpoll_timeout_seconds", toJson (30 : Nat)),
     ("server_generation", toJson (1 : Nat)), ("max_message_id", toJson (messages.foldl (fun acc m => max acc m.id) 0)),
@@ -85,7 +85,6 @@ private def initialState (state : ChatState) (user : User) (baseUrl queueId : St
     ("role", toJson user.role), ("can_create_streams", toJson canCreate),
     ("can_create_private_streams", toJson canCreate), ("can_create_public_streams", toJson canCreate),
     ("can_create_web_public_streams", toJson false), ("can_invite_others_to_realm", toJson false),
-    ("has_google_meet_token", toJson false), ("has_webex_token", toJson false), ("has_zoom_token", toJson false),
     ("realm_name", toJson state.realmName), ("realm_url", toJson baseUrl), ("realm_uri", toJson baseUrl),
     ("realm_description", toJson ((jget state.realmSettings "description" : Option String).getD "")),
     ("realm_users", toJson ((state.users.filter (·.active)).map Auth.person)),
@@ -97,7 +96,6 @@ private def initialState (state : ChatState) (user : User) (baseUrl queueId : St
     ("unsubscribed", toJson (unsubscribed.map (Channels.subscriptionJson state user))),
     ("never_subscribed", toJson (neverSubscribed.map (Channels.neverSubscribedJson state user))),
     ("streams", toJson channelList), ("user_settings", settings),
-    ("realm_user_settings_defaults", WebDefaults.realmUserSettings),
     ("drafts", toJson ((state.drafts.filter (·.userId == user.id)).map Users.draftJson)),
     ("user_topics", toJson ((state.topicPrefs.filter (·.userId == user.id)).map Channels.topicPreferenceJson)),
     ("user_status", Json.mkObj (state.userStatuses.toList.map fun entry => (toString entry.userId, Users.statusJson entry))),
