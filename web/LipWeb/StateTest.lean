@@ -345,6 +345,54 @@ def testChannelSubscriberCounts : IO Unit := do
     assertEq "after self leave count decremented" ch1After.memberCount 3
     assertEq "after self leave self removed" (ch1After.subscribers.contains 3) false
 
+def testPresenceEventReduction : IO Unit := do
+  let m0 : Model := {
+    selfUserId := 1
+    users := #[
+      { id := 1, email := "alice@nyc.lean", fullName := "Alice" },
+      { id := 2, email := "bob@nyc.lean", fullName := "Bob" }
+    ]
+  }
+  -- Backend emits both slim `presences` and legacy `presence.website` (without `aggregated`).
+  -- Previously `State.applyEvent` checked `presence` first and defaulted missing `aggregated` to `"active"`.
+  let idleEv := Json.mkObj [
+    ("id", toJson (10 : Int)),
+    ("type", toJson "presence"),
+    ("user_id", toJson (2 : Nat)),
+    ("email", toJson "bob@nyc.lean"),
+    ("presences", Json.mkObj [
+      ("2", Json.mkObj [("active_timestamp", toJson (1000 : Nat)), ("idle_timestamp", toJson (1200 : Nat))])
+    ]),
+    ("presence", Json.mkObj [
+      ("website", Json.mkObj [
+        ("client", toJson "website"),
+        ("status", toJson "idle"),
+        ("timestamp", toJson (1200 : Nat)),
+        ("pushable", toJson false)
+      ])
+    ]),
+    ("server_timestamp", toJson (1200 : Nat))
+  ]
+  let m1 := State.applyEvent m0 idleEv
+  assertEq "slim idle presence status" (State.userPresenceStatus m1 2) "idle"
+
+  -- Legacy event with only `presence.website` (no `presences`, no `aggregated`)
+  let legacyIdleEv := Json.mkObj [
+    ("id", toJson (11 : Int)),
+    ("type", toJson "presence"),
+    ("user_id", toJson (2 : Nat)),
+    ("presence", Json.mkObj [
+      ("website", Json.mkObj [
+        ("client", toJson "website"),
+        ("status", toJson "active"),
+        ("timestamp", toJson (1300 : Nat))
+      ])
+    ]),
+    ("server_timestamp", toJson (1300 : Nat))
+  ]
+  let m2 := State.applyEvent m1 legacyIdleEv
+  assertEq "legacy website presence status" (State.userPresenceStatus m2 2) "active"
+
 def main : IO Unit := do
   testHashRouting
   testThreadTopicGeneration
@@ -354,4 +402,5 @@ def main : IO Unit := do
   testBootstrapUnreadsAndTimezone
   testOAuthBootstrapAndAvatar
   testChannelSubscriberCounts
+  testPresenceEventReduction
   IO.println "LipWeb.StateTest passed!"

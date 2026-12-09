@@ -7,6 +7,7 @@ import LipWeb.Msg
 import LipWeb.State
 import LipWeb.Util
 import Wasm.BrowserEvents
+import Wasm.Window
 
 namespace LipWeb.Update
 
@@ -129,12 +130,7 @@ private def navigateTo (model : Model) (route : ViewRoute) (updateHash : Bool :=
   { state := next, plan := ⟨hashDir ++ feedDirs ++ dmDirs ++ oauthDirs⟩ }
 
 private def hashSubscription : Subscription AppEffects Msg :=
-  Api.liftEvents <|
-    Web.Wasm.Browser.Events.subscribe (.extension "lip.hashchange" "null")
-      (fun raw =>
-        let cleaned := (Json.parse raw).toOption.bind (·.getStr?.toOption) |>.getD raw
-        .hashChanged cleaned)
-      (fun _ => .noop)
+  Api.liftEvents <| Web.Wasm.Window.hashChanges .hashChanged (fun _ => .noop)
 
 def activate (_ : Unit) (_ : Model) : Plan AppEffects Msg :=
   let bootTask : Task AppEffects Msg :=

@@ -533,16 +533,22 @@ def applyEvent (model : Model) (ev : Json) : Model :=
     else
       { model with typingUsers := filtered }
   | "presence" =>
-    let uid := JsonCodec.getNat ev "user_id" 0
-    let updates : Array (Nat × UserPresence) := match ev.getObjVal? "presence" with
-      | .ok p =>
-        let (st, ts) := match p.getObjVal? "aggregated" with
-          | .ok agg => (JsonCodec.getStr agg "status" "active", JsonCodec.getNat agg "timestamp" 0)
-          | _ => ("active", JsonCodec.getNat ev "server_timestamp" 0)
-        if uid != 0 then #[(uid, { status := st, timestamp := ts })] else #[]
-      | _ =>
-        match ev.getObjVal? "presences" with
-        | .ok obj => JsonCodec.decodePresenceMap obj model.users
+    let fromSlim := match ev.getObjVal? "presences" with
+      | .ok obj => JsonCodec.decodePresenceMap obj model.users
+      | _ => #[]
+    let updates : Array (Nat × UserPresence) :=
+      if !fromSlim.isEmpty then fromSlim
+      else
+        let uid := JsonCodec.getNat ev "user_id" 0
+        match ev.getObjVal? "presence" with
+        | .ok p =>
+          let clientObj := match p.getObjVal? "aggregated" with
+            | .ok agg => some agg
+            | _ => (p.getObjVal? "website").toOption
+          let (st, ts) := match clientObj with
+            | some info => (JsonCodec.getStr info "status" "active", JsonCodec.getNat info "timestamp" 0)
+            | none => ("active", JsonCodec.getNat ev "server_timestamp" 0)
+          if uid != 0 then #[(uid, { status := st, timestamp := ts })] else #[]
         | _ => #[]
     let presence := updates.foldl (init := model.presence) fun acc (id, entry) =>
       (acc.filter (·.1 != id)).push (id, entry)

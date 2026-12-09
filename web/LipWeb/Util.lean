@@ -1,3 +1,5 @@
+import LipProto.Avatar
+import LipProto.Emoji
 import LipWeb.Model
 
 namespace LipWeb.Util
@@ -202,50 +204,14 @@ def parseHash (rawHash : String) : Option ViewRoute :=
     | _ => none
   | _ => none
 
-def emojiCatalog : Array (String × String × String) := #[
-  ("thumbs_up", "1f44d", "👍"),
-  ("heart", "2764", "❤️"),
-  ("tada", "1f389", "🎉"),
-  ("laughing_tears", "1f602", "😂"),
-  ("eyes", "1f440", "👀"),
-  ("rocket", "1f680", "🚀"),
-  ("check", "2705", "✅"),
-  ("fire", "1f525", "🔥"),
-  ("raised_hands", "1f64c", "🙌"),
-  ("thinking", "1f914", "🤔"),
-  ("100", "1f4af", "💯"),
-  ("pray", "1f64f", "🙏"),
-  ("clap", "1f44f", "👏"),
-  ("wave", "1f44b", "👋"),
-  ("smile", "1f604", "😄"),
-  ("slightly_smiling_face", "1f642", "🙂"),
-  ("wink", "1f609", "😉"),
-  ("heart_eyes", "1f60d", "😍"),
-  ("sunglasses", "1f60e", "😎"),
-  ("blue_heart", "1f499", "💙"),
-  ("thumbs_down", "1f44e", "👎"),
-  ("x", "274c", "❌"),
-  ("warning", "26a0", "⚠️"),
-  ("cry", "1f622", "😢"),
-  ("ok", "1f44c", "👌")
-]
+def emojiCatalog : Array (String × String × String) :=
+  LipProto.Emoji.catalog.map fun e => (e.name, e.code, e.glyph)
 
 def quickReactions : Array (String × String × String) :=
-  #[("tada", "1f389", "🎉"), ("thumbs_up", "1f44d", "👍"), ("slightly_smiling_face", "1f642", "🙂")]
+  LipProto.Emoji.quickReactions
 
 def emojiGlyph (emojiName emojiCode : String) : String :=
-  if let some (_, _, g) := emojiCatalog.find? (fun (n, c, _) => n == emojiName || c == emojiCode) then
-    g
-  else
-    -- Decode single unicode hex codepoint if possible
-    let parts := emojiCode.splitOn "-"
-    let chars := parts.filterMap fun hex =>
-      let val := hex.toList.foldl (init := some 0) fun acc c =>
-        match acc, hexVal c with
-        | some v, some d => some (v * 16 + d)
-        | _, _ => none
-      val.bind fun cp => if cp > 0 && cp < 0x110000 then some (Char.ofNat cp) else none
-    if chars.isEmpty then s!":{emojiName}:" else String.ofList chars
+  LipProto.Emoji.glyphFor emojiName emojiCode
 
 def groupReactions (reactions : Array Reaction) (selfUserId : Nat) : Array ReactionGroup := Id.run do
   let mut groups : Array ReactionGroup := #[]
@@ -268,20 +234,11 @@ def groupReactions (reactions : Array Reaction) (selfUserId : Nat) : Array React
       }
   return groups
 
-def avatarPalette : Array String := #[
-  "#0c5988", "#c74b1a", "#2b7a5b", "#6b4fa3", "#a65f1b", "#2a6f97", "#9b3b5a", "#3f7d20"
-]
+def avatarPalette : Array String := LipProto.Avatar.palette
 
-def avatarColor (userId : Nat) : String :=
-  avatarPalette[userId % avatarPalette.size]!
+def avatarColor (userId : Nat) : String := LipProto.Avatar.colorForUser userId
 
-def userInitials (fullName : String) : String :=
-  let parts := (trimStr fullName |>.splitOn " ").filter (!·.isEmpty)
-  let chars := match parts with
-    | a :: b :: _ => (a.toList.take 1) ++ (b.toList.take 1)
-    | a :: _ => a.toList.take 2
-    | [] => ['?']
-  (String.ofList chars).toUpper
+def userInitials (fullName : String) : String := LipProto.Avatar.initials fullName
 
 private def twoDigits (n : Nat) : String :=
   if n < 10 then s!"0{n}" else toString n
@@ -366,9 +323,7 @@ def formatRelativeDmTime (ts nowTs : Nat) (tzOffsetMinutes : Int := 0) : String 
     s!"{shortMonthName month} {day}"
 
 def isImageFile (filename : String) : Bool :=
-  match (filename.toLower.splitOn ".").getLast? with
-  | some "png" | some "jpg" | some "jpeg" | some "gif" | some "webp" | some "svg" | some "avif" => true
-  | _ => false
+  LipProto.Avatar.isImageUrl filename
 
 def sanitizeFilename (name : String) : String :=
   name.replace "[" "(" |>.replace "]" ")" |>.replace "\n" " " |>.replace "\r" ""

@@ -21,14 +21,21 @@ lean_library(
     name = "Util",
     srcs = ["LipWeb/Util.lean"],
     strip_module_prefix = "web",
-    deps = [":Model"],
+    deps = [
+        ":Model",
+        "//proto:lip_proto",
+    ],
 )
 
 lean_library(
     name = "Json",
     srcs = ["LipWeb/Json.lean"],
     strip_module_prefix = "web",
-    deps = [":Model", ":Util"],
+    deps = [
+        ":Model",
+        ":Util",
+        "//proto:lip_proto",
+    ],
 )
 
 lean_library(
@@ -130,23 +137,6 @@ lean_library(
     ],
 )
 
-ts_project(
-    name = "nyc_host",
-    srcs = ["runtime/nyc_host.mts"],
-    declaration = True,
-    transpiler = "tsc",
-    tsconfig = {
-        "compilerOptions": {
-            "target": "ES2022",
-            "module": "NodeNext",
-            "moduleResolution": "NodeNext",
-            "strict": True,
-            "verbatimModuleSyntax": True,
-            "noEmitOnError": True,
-        },
-    },
-)
-
 wasm_application(
     name = "dist",
     bundle_id = "lip.nyc-lean-chat",
@@ -157,21 +147,10 @@ wasm_application(
         "timer",
         "monotonic-clock",
         "storage",
-        "extension:lip.hashchange",
-        "extension:lip.hash.get",
-        "extension:lip.hash.set",
-        "extension:lip.dom.scrollToBottom",
-        "extension:lip.dom.focus",
-        "extension:lip.dom.click",
-        "extension:lip.dom.hasFocus",
-        "extension:lip.dom.applyColorScheme",
-        "extension:lip.clipboard.writeText",
-        "extension:lip.nav.redirect",
-        "extension:lip.time.tzOffsetMinutes",
+        "extension:web.window",
     ],
     declaration = "LipWeb.settings",
     deps = [":Main"],
-    host_modules = {":nyc_host": "nyc_host.mjs"},
     imports = ["Main"],
     source_maps = True,
     styles = ["styles/nyc.css"],

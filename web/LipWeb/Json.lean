@@ -1,3 +1,4 @@
+import LipProto.Wire
 import LipWeb.Model
 import LipWeb.Util
 import Lean.Data.Json
@@ -60,20 +61,36 @@ def getStrArr (j : Json) (key : String) : Array String :=
     | .error _ => none
 
 def decodeUser (j : Json) : Option UserProfile :=
-  let id := getNat j "user_id" 0
-  if id == 0 then none
-  else some {
-    id
-    email := getStr j "email"
-    fullName := getStr j "full_name"
-    avatarUrl := getStr j "avatar_url"
-    isActive := getBool j "is_active" true
-    isBot := getBool j "is_bot" false
-    isAdmin := getBool j "is_admin" false
-    isOwner := getBool j "is_owner" false
-    role := getNat j "role" 400
-    timezone := getStr j "timezone" "UTC"
-  }
+  match fromJson? (α := LipProto.Wire.UserWire) j with
+  | .ok w =>
+    if w.user_id == 0 then none
+    else some {
+      id := w.user_id
+      email := w.email
+      fullName := w.full_name
+      avatarUrl := w.avatar_url
+      isActive := w.is_active
+      isBot := w.is_bot
+      isAdmin := w.is_admin
+      isOwner := w.is_owner
+      role := w.role
+      timezone := w.timezone
+    }
+  | .error _ =>
+    let id := getNat j "user_id" 0
+    if id == 0 then none
+    else some {
+      id
+      email := getStr j "email"
+      fullName := getStr j "full_name"
+      avatarUrl := getStr j "avatar_url"
+      isActive := getBool j "is_active" true
+      isBot := getBool j "is_bot" false
+      isAdmin := getBool j "is_admin" false
+      isOwner := getBool j "is_owner" false
+      role := getNat j "role" 400
+      timezone := getStr j "timezone" "UTC"
+    }
 
 def decodeChannel (j : Json) (subscribed : Bool) : Option Channel :=
   let id := getNat j "stream_id" 0
@@ -101,16 +118,26 @@ def decodeChannel (j : Json) (subscribed : Bool) : Option Channel :=
     }
 
 def decodeReaction (j : Json) : Option Reaction :=
-  let userId := getNat j "user_id" 0
-  let emojiName := getStr j "emoji_name"
-  let emojiCode := getStr j "emoji_code"
-  if userId == 0 || (emojiName.isEmpty && emojiCode.isEmpty) then none
-  else some {
-    emojiName
-    emojiCode
-    reactionType := getStr j "reaction_type" "unicode_emoji"
-    userId
-  }
+  match fromJson? (α := LipProto.Wire.ReactionWire) j with
+  | .ok w =>
+    if w.user_id == 0 || (w.emoji_name.isEmpty && w.emoji_code.isEmpty) then none
+    else some {
+      emojiName := w.emoji_name
+      emojiCode := w.emoji_code
+      reactionType := w.reaction_type
+      userId := w.user_id
+    }
+  | .error _ =>
+    let userId := getNat j "user_id" 0
+    let emojiName := getStr j "emoji_name"
+    let emojiCode := getStr j "emoji_code"
+    if userId == 0 || (emojiName.isEmpty && emojiCode.isEmpty) then none
+    else some {
+      emojiName
+      emojiCode
+      reactionType := getStr j "reaction_type" "unicode_emoji"
+      userId
+    }
 
 def decodeMessage (j : Json) (extraFlags : Array String := #[]) : Option Message :=
   let id := getNat j "id" 0
@@ -121,12 +148,15 @@ def decodeMessage (j : Json) (extraFlags : Array String := #[]) : Option Message
       match j.getObjVal? "display_recipient" with
       | .ok (.str s) => (s, #[])
       | .ok (.arr xs) =>
-        let ids := xs.filterMap fun item =>
-          let uid := getNat item "id" 0
-          if uid == 0 then none else some uid
-        let names := xs.filterMap fun item =>
-          let n := getStr item "full_name"
-          if n.isEmpty then none else some n
+        let recs := xs.filterMap fun item =>
+          match fromJson? (α := LipProto.Wire.DirectRecipientWire) item with
+          | .ok w => if w.id == 0 then none else some w
+          | .error _ =>
+            let uid := getNat item "id" 0
+            if uid == 0 then none
+            else some { id := uid, email := getStr item "email", full_name := getStr item "full_name" }
+        let ids := recs.map (·.id)
+        let names := recs.filterMap fun r => if r.full_name.isEmpty then none else some r.full_name
         (String.intercalate ", " names.toList, Util.sortDedupNat ids)
       | _ => ("", #[])
     let streamId := if msgType == "stream" then getOptNat j "stream_id" else none
@@ -161,14 +191,25 @@ def decodeMessage (j : Json) (extraFlags : Array String := #[]) : Option Message
     }
 
 def decodeDraft (j : Json) : Option Draft :=
-  some {
-    id := getOptNat j "id"
-    draftType := getStr j "type" "stream"
-    to := getNatArr j "to"
-    topic := getStr j "topic"
-    content := getStr j "content"
-    timestamp := getNat j "timestamp" 0
-  }
+  match fromJson? (α := LipProto.Wire.DraftWire) j with
+  | .ok w =>
+    some {
+      id := some w.id
+      draftType := w.type
+      to := w.to
+      topic := w.topic
+      content := w.content
+      timestamp := w.timestamp
+    }
+  | .error _ =>
+    some {
+      id := getOptNat j "id"
+      draftType := getStr j "type" "stream"
+      to := getNatArr j "to"
+      topic := getStr j "topic"
+      content := getStr j "content"
+      timestamp := getNat j "timestamp" 0
+    }
 
 def decodeScheduled (j : Json) : Option ScheduledMessage :=
   let id := getNat j "scheduled_message_id" 0
@@ -191,14 +232,24 @@ def decodeScheduled (j : Json) : Option ScheduledMessage :=
     }
 
 def decodeReminder (j : Json) : Option Reminder :=
-  let id := getNat j "reminder_id" 0
-  if id == 0 then none
-  else some {
-    id
-    content := getStr j "content"
-    renderedContent := getStr j "rendered_content"
-    scheduledDeliveryTimestamp := getNat j "scheduled_delivery_timestamp" 0
-  }
+  match fromJson? (α := LipProto.Wire.ReminderWire) j with
+  | .ok w =>
+    if w.reminder_id == 0 then none
+    else some {
+      id := w.reminder_id
+      content := w.content
+      renderedContent := w.rendered_content
+      scheduledDeliveryTimestamp := w.scheduled_delivery_timestamp
+    }
+  | .error _ =>
+    let id := getNat j "reminder_id" 0
+    if id == 0 then none
+    else some {
+      id
+      content := getStr j "content"
+      renderedContent := getStr j "rendered_content"
+      scheduledDeliveryTimestamp := getNat j "scheduled_delivery_timestamp" 0
+    }
 
 def decodePresenceMap (j : Json) (users : Array UserProfile) : Array (Nat × UserPresence) := Id.run do
   let mut out : Array (Nat × UserPresence) := #[]
@@ -266,31 +317,59 @@ def decodeUnreadIds (unreadObj : Json) : Array Nat :=
   (decodeUnreadBreakdown 0 unreadObj).1
 
 def decodeLinkedIdentity (j : Json) : Option LinkedIdentity :=
-  let provider := getStr j "provider"
-  let email := getStr j "email"
-  if provider.isEmpty then none
-  else some {
-    provider
-    issuer := getStr j "issuer"
-    email
-    linkedAt := getNat j "linked_at" 0
-  }
+  match fromJson? (α := LipProto.Wire.LinkedIdentityWire) j with
+  | .ok w =>
+    if w.provider.isEmpty then none
+    else some { provider := w.provider, issuer := w.issuer, email := w.email, linkedAt := w.linked_at }
+  | .error _ =>
+    let provider := getStr j "provider"
+    let email := getStr j "email"
+    if provider.isEmpty then none
+    else some {
+      provider
+      issuer := getStr j "issuer"
+      email
+      linkedAt := getNat j "linked_at" 0
+    }
 
 def decodeOAuthGrantSummary (j : Json) : Option OAuthGrantSummary :=
-  let provider := getStr j "provider"
-  if provider.isEmpty then none
-  else some {
-    provider
-    scopes := getStrArr j "scopes"
-    expiresAt := getOptNat j "expires_at"
-    updatedAt := getNat j "updated_at" 0
-  }
+  match fromJson? (α := LipProto.Wire.OAuthGrantSummaryWire) j with
+  | .ok w =>
+    if w.provider.isEmpty then none
+    else some {
+      provider := w.provider
+      scopes := w.scopes
+      expiresAt := w.expires_at
+      updatedAt := w.updated_at
+    }
+  | .error _ =>
+    let provider := getStr j "provider"
+    if provider.isEmpty then none
+    else some {
+      provider
+      scopes := getStrArr j "scopes"
+      expiresAt := getOptNat j "expires_at"
+      updatedAt := getNat j "updated_at" 0
+    }
 
-def decodeOAuthStatus (j : Json) : OAuthStatus := {
-  googleEnabled := getBool j "google_enabled" false
-  identities := (getArr j "identities").filterMap decodeLinkedIdentity
-  grants := (getArr j "grants").filterMap decodeOAuthGrantSummary
-}
+def decodeOAuthStatus (j : Json) : OAuthStatus :=
+  match fromJson? (α := LipProto.Wire.OAuthStatusWire) j with
+  | .ok w =>
+    {
+      googleEnabled := w.google_enabled
+      identities := w.identities.filterMap fun i =>
+        if i.provider.isEmpty then none
+        else some { provider := i.provider, issuer := i.issuer, email := i.email, linkedAt := i.linked_at }
+      grants := w.grants.filterMap fun g =>
+        if g.provider.isEmpty then none
+        else some { provider := g.provider, scopes := g.scopes, expiresAt := g.expires_at, updatedAt := g.updated_at }
+    }
+  | .error _ =>
+    {
+      googleEnabled := getBool j "google_enabled" false
+      identities := (getArr j "identities").filterMap decodeLinkedIdentity
+      grants := (getArr j "grants").filterMap decodeOAuthGrantSummary
+    }
 
 def decodeBootstrap (root : Json) : Except String BootstrapData := do
   let stateData := match root.getObjVal? "state_data" with

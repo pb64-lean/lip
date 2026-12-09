@@ -5,7 +5,9 @@ import LipWeb.Model
 import LipWeb.Util
 import Wasm.Browser
 import Wasm.BrowserEvents
+import Wasm.Dom
 import Wasm.Http
+import Wasm.Window
 
 namespace LipWeb.Api
 
@@ -447,51 +449,53 @@ def uploadFiles (csrf : String) (files : List Forms.File) (seq : Nat) :
       idx := idx + 1
   return .ok (String.intercalate "\n" links.toList)
 
--- Host extension helpers (`web/runtime/nyc_host.mts`)
-
-private def callHostJson (name : String) (input : Json) : Task AppEffects (Except String String) :=
-  liftBrowser <| (Web.Wasm.Browser.perform (.extension name (.text input.compress))).bind fun res =>
-    .pure <| match res with
-      | .ok v => .ok v
-      | .error err => .error err.message
+-- Browser window & DOM helpers (`Web.Wasm.Window` + `Web.Wasm.Dom`)
 
 def hostGetHash : Task AppEffects String :=
-  (callHostJson "lip.hash.get" Json.null).bind fun res =>
-    .pure <| match res with
-      | .ok raw => (Json.parse raw).toOption.bind (fun j => j.getStr?.toOption) |>.getD ""
-      | .error _ => ""
+  liftBrowser <| Web.Wasm.Window.hash.bind fun res =>
+    .pure (res.toOption.getD "")
 
 def hostSetHash (hash : String) (replace : Bool := false) : Task AppEffects Unit :=
-  let payload := Json.mkObj [("hash", toJson hash), ("replace", toJson replace)]
-  (callHostJson "lip.hash.set" payload).bind fun _ => .pure ()
+  liftBrowser <| (Web.Wasm.Window.setHash hash replace).bind fun _ => .pure ()
 
 def hostScrollToBottom (selector : String) : Task AppEffects Unit :=
-  (callHostJson "lip.dom.scrollToBottom" (toJson selector)).bind fun _ => .pure ()
+  liftBrowser <| (Web.Wasm.Window.scrollToBottom selector).bind fun _ => .pure ()
 
 def hostFocus (selector : String) : Task AppEffects Unit :=
-  (callHostJson "lip.dom.focus" (toJson selector)).bind fun _ => .pure ()
+  liftBrowser <| (Web.Wasm.Window.focus selector).bind fun _ => .pure ()
 
 def hostClick (selector : String) : Task AppEffects Unit :=
-  (callHostJson "lip.dom.click" (toJson selector)).bind fun _ => .pure ()
+  liftBrowser do
+    match ← Web.Wasm.Browser.domQuery selector with
+    | .ok (some handle) =>
+      let _ ← Web.Wasm.Dom.invoke handle Web.Wasm.Dom.click ()
+      let _ ← Web.Wasm.Browser.domRelease handle
+      return ()
+    | _ => return ()
 
 def hostApplyColorScheme (scheme : Nat) : Task AppEffects Unit :=
-  (callHostJson "lip.dom.applyColorScheme" (toJson scheme)).bind fun _ => .pure ()
+  let themeClass := match scheme with
+    | 2 => "nyc-theme-dark"
+    | 3 => "nyc-theme-light"
+    | _ => "nyc-theme-auto"
+  liftBrowser do
+    match ← Web.Wasm.Browser.domQuery ":root" with
+    | .ok (some handle) =>
+      let _ ← Web.Wasm.Browser.domCall handle (.setAttribute "class" themeClass)
+      let _ ← Web.Wasm.Browser.domRelease handle
+      return ()
+    | _ => return ()
 
 def hostCopyText (text : String) : Task AppEffects Bool :=
-  (callHostJson "lip.clipboard.writeText" (toJson text)).bind fun res =>
-    .pure <| match res with | .ok "true" => true | _ => false
+  liftBrowser <| (Web.Wasm.Window.writeClipboard text).bind fun res =>
+    .pure (res.toOption.getD false)
 
 def hostRedirect (url : String) : Task AppEffects Unit :=
-  (callHostJson "lip.nav.redirect" (toJson url)).bind fun _ => .pure ()
+  liftBrowser <| (Web.Wasm.Window.assign url).bind fun _ => .pure ()
 
 def hostGetTzOffsetMinutes : Task AppEffects Int :=
-  (callHostJson "lip.time.tzOffsetMinutes" Json.null).bind fun res =>
-    .pure <| match res with
-      | .ok raw =>
-        match Json.parse raw with
-        | .ok j => JsonCodec.getInt (Json.mkObj [("v", j)]) "v" 0
-        | .error _ => 0
-      | .error _ => 0
+  liftBrowser <| Web.Wasm.Window.timezoneOffsetMinutes.bind fun res =>
+    .pure (res.toOption.getD 0)
 
 def sleepMs (ms : UInt64) : Task AppEffects Unit :=
   liftBrowser <| (Web.Wasm.Browser.sleep ms).bind fun _ => .pure ()
