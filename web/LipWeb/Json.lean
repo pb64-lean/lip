@@ -78,21 +78,27 @@ def decodeUser (j : Json) : Option UserProfile :=
 def decodeChannel (j : Json) (subscribed : Bool) : Option Channel :=
   let id := getNat j "stream_id" 0
   if id == 0 then none
-  else some {
-    id
-    name := getStr j "name"
-    description := getStr j "description"
-    renderedDescription := getStr j "rendered_description"
-    isPrivate := getBool j "invite_only" false
-    color := getStr j "color" "#0c5988"
-    isMuted := getBool j "is_muted" false
-    pinToTop := getBool j "pin_to_top" false
-    subscribers := getNatArr j "subscribers"
-    subscribed
-    firstMessageId := getOptNat j "first_message_id"
-    creatorId := getOptNat j "creator_id"
-    dateCreated := getNat j "date_created" 0
-  }
+  else
+    let hasSubs := (j.getObjVal? "subscribers").isOk
+    let subs := if hasSubs then Util.sortDedupNat (getNatArr j "subscribers") else #[]
+    let subCount := if hasSubs then subs.size else getNat j "subscriber_count" 0
+    some {
+      id
+      name := getStr j "name"
+      description := getStr j "description"
+      renderedDescription := getStr j "rendered_description"
+      isPrivate := getBool j "invite_only" false
+      color := getStr j "color" "#0c5988"
+      isMuted := getBool j "is_muted" false
+      pinToTop := getBool j "pin_to_top" false
+      subscribers := subs
+      subscribersLoaded := hasSubs
+      subscriberCount := subCount
+      subscribed
+      firstMessageId := getOptNat j "first_message_id"
+      creatorId := getOptNat j "creator_id"
+      dateCreated := getNat j "date_created" 0
+    }
 
 def decodeReaction (j : Json) : Option Reaction :=
   let userId := getNat j "user_id" 0

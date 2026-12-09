@@ -472,7 +472,8 @@ instance : Std.Http.Server.Handler App where
       match Http.incoming raw with
       | .ok req => dispatch app req
       | .error error => pure (Http.failure error)
-    catch _ =>
+    catch err =>
+      IO.eprintln s!"Lip internal error: {err}"
       pure (Http.failure { status := 500, code := "INTERNAL_ERROR", msg := "Internal server error" })
     Http.respond reply
 

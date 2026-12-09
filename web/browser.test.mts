@@ -274,11 +274,17 @@ test("Lean Chat in Lean lean-wasm frontend: full multi-user E2E workflow", { tim
     await alice.locator('[data-channel-id]').filter({ hasText: "general" }).click();
     await alice.locator("#message_view_header h1").filter({ hasText: "#general" }).waitFor();
 
-    // Bob sees #general in Channels browser, joins, and opens it
+    // Bob sees #general in Channels browser with accurate member count (live stream.create + fresh never_subscribed bootstrap), joins, and opens it
+    await bob.locator(".nyc-card-meta").filter({ hasText: "Main Lean Chat in Lean channel · 1 member" }).waitFor();
+    await bob.reload();
+    await bob.locator("#nyc-app").waitFor({ timeout: 20000 });
+    await bob.locator(".nyc-card-meta").filter({ hasText: "Main Lean Chat in Lean channel · 1 member" }).waitFor();
     await bob.getByRole("button", { name: "Join" }).first().click();
+    await bob.locator(".nyc-card-meta").filter({ hasText: "Main Lean Chat in Lean channel · 2 members" }).waitFor();
     await bob.locator('[data-channel-id]').filter({ hasText: "general" }).waitFor();
     await bob.locator('[data-channel-id]').filter({ hasText: "general" }).click();
     await bob.locator("#message_view_header h1").filter({ hasText: "#general" }).waitFor();
+    await bob.locator("#members-toggle-btn").filter({ hasText: "2" }).waitFor();
 
     // 3. Live channel messaging + Markdown rendering
     await alice.locator("#main-compose-input").fill("Hello **NYC Lean**! :tada:");

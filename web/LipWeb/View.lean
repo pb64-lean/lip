@@ -1030,10 +1030,11 @@ private def viewChannelsPage (model : Model) (tab : String) : Html Msg :=
       div "nyc-card" [.text "No channels found yet. Create the first channel!"]
     else
       .fragment (list.toList.map fun ch =>
+        let memberLabel := if ch.memberCount == 1 then "1 member" else s!"{ch.memberCount} members"
         div "nyc-card" [
           div "" [
             div "nyc-card-title" [.text ((if ch.isPrivate then "🔒 " else "# ") ++ ch.name)],
-            div "nyc-card-meta" [.text (if ch.description.isEmpty then s!"{ch.subscribers.size} members" else s!"{ch.description} · {ch.subscribers.size} members")]
+            div "nyc-card-meta" [.text (if ch.description.isEmpty then memberLabel else s!"{ch.description} · {memberLabel}")]
           ],
           div "" [
             if ch.subscribed then
@@ -1444,7 +1445,7 @@ private def viewMainPane (model : Model) : Html Msg :=
       | some ch =>
         div "slack-header-actions" [
           btn ("slack-header-btn" ++ if model.rightSidebarOpen then " is-active" else "")
-            .toggleRightSidebar [iconUsers, .text (toString ch.subscribers.size)]
+            .toggleRightSidebar [iconUsers, .text (toString ch.memberCount)]
             [idAttr "members-toggle-btn", attr "title" "Toggle member list"],
           btn "slack-header-btn" (.openChannelSettings ch.id) [iconBell]
             [idAttr "channel-settings-btn", attr "title" "Channel settings & notifications", attr "aria-label" "Channel settings"]

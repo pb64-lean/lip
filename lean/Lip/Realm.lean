@@ -95,7 +95,7 @@ private def initialState (state : ChatState) (user : User) (baseUrl queueId : St
     ("channel_folders", Channels.channelFoldersJson state),
     ("subscriptions", toJson (subscribed.map (Channels.subscriptionJson state user))),
     ("unsubscribed", toJson (unsubscribed.map (Channels.subscriptionJson state user))),
-    ("never_subscribed", toJson (neverSubscribed.map (Channels.channelJson state))),
+    ("never_subscribed", toJson (neverSubscribed.map (Channels.neverSubscribedJson state user))),
     ("streams", toJson channelList), ("user_settings", settings),
     ("realm_user_settings_defaults", WebDefaults.realmUserSettings),
     ("drafts", toJson ((state.drafts.filter (·.userId == user.id)).map Users.draftJson)),

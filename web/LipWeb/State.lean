@@ -592,7 +592,11 @@ def applyEvent (model : Model) (ev : Json) : Model :=
     else if op == "remove" then
       let removed := (JsonCodec.getArr ev "subscriptions").filterMap fun s => JsonCodec.getOptNat s "stream_id"
       let channels := model.channels.map fun c =>
-        if removed.contains c.id then { c with subscribed := false } else c
+        if !removed.contains c.id then c
+        else
+          let subs := c.subscribers.filter (· != model.selfUserId)
+          let cnt := if c.subscribersLoaded then subs.size else c.subscriberCount - 1
+          { c with subscribed := false, subscribers := subs, subscriberCount := cnt }
       { model with channels }
     else if op == "update" then
       let sid := JsonCodec.getNat ev "stream_id" 0
@@ -610,14 +614,22 @@ def applyEvent (model : Model) (ev : Json) : Model :=
       let uids := JsonCodec.getNatArr ev "user_ids"
       let channels := model.channels.map fun c =>
         if !sids.contains c.id then c
-        else { c with subscribers := Util.sortDedupNat (c.subscribers ++ uids) }
+        else if c.subscribersLoaded then
+          let subs := Util.sortDedupNat (c.subscribers ++ uids)
+          { c with subscribers := subs, subscriberCount := subs.size }
+        else
+          { c with subscriberCount := c.subscriberCount + uids.size }
       { model with channels }
     else if op == "peer_remove" then
       let sids := JsonCodec.getNatArr ev "stream_ids"
       let uids := JsonCodec.getNatArr ev "user_ids"
       let channels := model.channels.map fun c =>
         if !sids.contains c.id then c
-        else { c with subscribers := c.subscribers.filter (fun u => !uids.contains u) }
+        else if c.subscribersLoaded then
+          let subs := c.subscribers.filter (fun u => !uids.contains u)
+          { c with subscribers := subs, subscriberCount := subs.size }
+        else
+          { c with subscriberCount := c.subscriberCount - uids.size }
       { model with channels }
     else model
   | "realm_user" =>

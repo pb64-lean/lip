@@ -87,6 +87,13 @@ private def subscriptionProperties : List (String × Json) :=
     ("audible_notifications", .null), ("desktop_notifications", .null),
     ("email_notifications", .null), ("wildcard_mentions_notify", .null)]
 
+def neverSubscribedJson (state : ChatState) (user : User) (channel : Channel) : Json :=
+  let data := channelJson state channel
+  if state.canReadChannel user.id channel then
+    data.mergeObj <| Json.mkObj [("subscribers", toJson (subscribers state channel))]
+  else
+    data
+
 def subscriptionJson (state : ChatState) (user : User) (channel : Channel) : Json :=
   let settings := (state.subscription? user.id channel.id).map Subscription.settings |>.getD (Json.mkObj [])
   let settings := subscriptionProperties.map fun (key, fallback) => (key, field settings key fallback)
@@ -247,7 +254,10 @@ private def channelEvent (channel : Channel) (op : String) (values : List (Strin
       ("name", toJson channel.name)] ++ values }
 
 private def creationEvent (state : ChatState) (channel : Channel) (ids : Array Nat) : PendingEvent :=
-  channelEvent channel "create" [("streams", .arr #[channelJson state channel])] ids
+  let streamJson :=
+    if channel.isPrivate then channelJson state channel
+    else channelJson state channel |>.mergeObj <| Json.mkObj [("subscribers", toJson (subscribers state channel))]
+  channelEvent channel "create" [("streams", .arr #[streamJson])] ids
 
 private def removalEvent (channel : Channel) (ids : Array Nat) : PendingEvent :=
   channelEvent channel "delete" [("stream_ids", toJson #[channel.id]),
@@ -345,9 +355,11 @@ private def subscribe (req : Request) (store : Store) (user : User)
           events := events.push (subscriptionEvent "add"
             [("subscriptions", .arr #[subscriptionJson state member updated])] #[id])
       if !added.isEmpty then
-        events := events.push (subscriptionEvent "peer_add"
-          [("stream_ids", toJson #[updated.id]), ("user_ids", toJson added)]
-          (visible.filter (fun id => !added.contains id)))
+        let peerAudience := visible.filter fun id => !added.contains id && state.canReadChannel id updated
+        if !peerAudience.isEmpty then
+          events := events.push (subscriptionEvent "peer_add"
+            [("stream_ids", toJson #[updated.id]), ("user_ids", toJson added)]
+            peerAudience)
     if state.defaultChannelIds != initial.defaultChannelIds then events := events.push (defaultEvent state)
     let response := if createOnly then ok [("id", toJson createdId)]
       else ok <| [("subscribed", subscribed), ("already_subscribed", already),
@@ -381,9 +393,11 @@ private def unsubscribe (req : Request) (store : Store) (user : User) : IO ApiRe
         let detail := Json.mkObj [("stream_id", toJson channel.id), ("name", toJson channel.name)]
         events := events.push (subscriptionEvent "remove" [("subscriptions", .arr #[detail])] affected)
         let visible := visibleUsers state updated
-        events := events.push (subscriptionEvent "peer_remove"
-          [("stream_ids", toJson #[channel.id]), ("user_ids", toJson affected)]
-          (visible.filter (fun id => !affected.contains id)))
+        let peerAudience := visible.filter fun id => !affected.contains id && state.canReadChannel id updated
+        if !peerAudience.isEmpty then
+          events := events.push (subscriptionEvent "peer_remove"
+            [("stream_ids", toJson #[channel.id]), ("user_ids", toJson affected)]
+            peerAudience)
         let lost := affected.filter (fun id => !visible.contains id)
         if !lost.isEmpty then events := events.push (removalEvent updated lost)
     return (ok [("removed", toJson removed), ("not_removed", toJson missing),

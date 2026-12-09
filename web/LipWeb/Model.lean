@@ -54,11 +54,16 @@ structure Channel where
   isMuted : Bool := false
   pinToTop : Bool := false
   subscribers : Array Nat := #[]
+  subscribersLoaded : Bool := false
+  subscriberCount : Nat := 0
   subscribed : Bool := false
   firstMessageId : Option Nat := none
   creatorId : Option Nat := none
   dateCreated : Nat := 0
   deriving BEq, Repr, Inhabited
+
+def Channel.memberCount (c : Channel) : Nat :=
+  if c.subscribersLoaded then c.subscribers.size else c.subscriberCount
 
 structure Reaction where
   emojiName : String

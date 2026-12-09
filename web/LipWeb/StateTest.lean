@@ -274,6 +274,77 @@ def testOAuthBootstrapAndAvatar : IO Unit := do
     assertEq "live avatar update" (State.userAvatarUrl m2 1) "/avatar/1?v=cafebabe"
     assertEq "live name update" m2.selfFullName "Bill Peterson"
 
+def testChannelSubscriberCounts : IO Unit := do
+  -- 1. never_subscribed with only subscriber_count (e.g., private channel metadata) vs with subscribers array
+  let bootJson := Json.mkObj [
+    ("csrf_token", toJson "tok"),
+    ("realm_name", toJson "Lean Chat in Lean"),
+    ("state_data", Json.mkObj [
+      ("user_id", toJson (3 : Nat)),
+      ("email", toJson "alice@lean.softshell.ai"),
+      ("full_name", toJson "Alice"),
+      ("subscriptions", Json.arr #[]),
+      ("never_subscribed", Json.arr #[
+        Json.mkObj [
+          ("stream_id", toJson (1 : Nat)),
+          ("name", toJson "general"),
+          ("description", toJson "General"),
+          ("subscriber_count", toJson (2 : Nat)),
+          ("subscribers", toJson #[1, 2])
+        ],
+        Json.mkObj [
+          ("stream_id", toJson (2 : Nat)),
+          ("name", toJson "secret"),
+          ("invite_only", toJson true),
+          ("subscriber_count", toJson (4 : Nat))
+        ]
+      ])
+    ])
+  ]
+  match JsonCodec.decodeBootstrap bootJson with
+  | .error e => throw (IO.userError s!"decodeBootstrap channel counts failed: {e}")
+  | .ok b =>
+    let m := State.applyBootstrap {} b ""
+    let ch1 := (State.findChannel m 1).get!
+    let ch2 := (State.findChannel m 2).get!
+    assertEq "public never_subscribed memberCount" ch1.memberCount 2
+    assertEq "public never_subscribed subscribersLoaded" ch1.subscribersLoaded true
+    assertEq "count-only never_subscribed memberCount" ch2.memberCount 4
+    assertEq "count-only never_subscribed subscribersLoaded" ch2.subscribersLoaded false
+    -- Duplicate peer_add does not double count when subscribersLoaded
+    let dupPeer := Json.mkObj [
+      ("type", toJson "subscription"), ("op", toJson "peer_add"),
+      ("stream_ids", toJson #[1]), ("user_ids", toJson #[1])
+    ]
+    let m1 := State.applyEvent m dupPeer
+    assertEq "idempotent peer_add" ((State.findChannel m1 1).get!.memberCount) 2
+    -- New peer_add increments
+    let addPeer := Json.mkObj [
+      ("type", toJson "subscription"), ("op", toJson "peer_add"),
+      ("stream_ids", toJson #[1]), ("user_ids", toJson #[4])
+    ]
+    let m2 := State.applyEvent m1 addPeer
+    assertEq "new peer_add increments" ((State.findChannel m2 1).get!.memberCount) 3
+    -- Self subscription add then remove updates self membership & count accurately
+    let selfAdd := Json.mkObj [
+      ("type", toJson "subscription"), ("op", toJson "add"),
+      ("subscriptions", Json.arr #[Json.mkObj [
+        ("stream_id", toJson (1 : Nat)), ("name", toJson "general"),
+        ("subscribers", toJson #[1, 2, 3, 4]), ("subscriber_count", toJson (4 : Nat))
+      ]])
+    ]
+    let m3 := State.applyEvent m2 selfAdd
+    assertEq "after self join" ((State.findChannel m3 1).get!.memberCount) 4
+    let selfRem := Json.mkObj [
+      ("type", toJson "subscription"), ("op", toJson "remove"),
+      ("subscriptions", Json.arr #[Json.mkObj [("stream_id", toJson (1 : Nat)), ("name", toJson "general")]])
+    ]
+    let m4 := State.applyEvent m3 selfRem
+    let ch1After := (State.findChannel m4 1).get!
+    assertEq "after self leave subscribed false" ch1After.subscribed false
+    assertEq "after self leave count decremented" ch1After.memberCount 3
+    assertEq "after self leave self removed" (ch1After.subscribers.contains 3) false
+
 def main : IO Unit := do
   testHashRouting
   testThreadTopicGeneration
@@ -282,4 +353,5 @@ def main : IO Unit := do
   testEventReduction
   testBootstrapUnreadsAndTimezone
   testOAuthBootstrapAndAvatar
+  testChannelSubscriberCounts
   IO.println "LipWeb.StateTest passed!"
