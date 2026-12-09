@@ -102,14 +102,29 @@ lean_library(
     name = "http",
     srcs = ["Http.lean"],
     strip_module_prefix = "lean",
-    deps = [":api"],
+    deps = [
+        ":api",
+        "@http_lean//:http_lean",
+        "@lean_auth//:web_auth",
+    ],
+)
+
+lean_library(
+    name = "blob_store",
+    srcs = ["BlobStore.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        ":model",
+        "@http_lean//:http_lean",
+        "@tls13_lean//HaclStar:haclstar",
+    ],
 )
 
 lean_library(
     name = "files",
     srcs = ["Files.lean"],
     strip_module_prefix = "lean",
-    deps = [":http", ":store"],
+    deps = [":blob_store", ":http", ":store"],
 )
 
 lean_library(
@@ -137,6 +152,7 @@ lean_library(
     srcs = ["App.lean"],
     strip_module_prefix = "lean",
     deps = [
+        ":blob_store",
         ":files",
         ":markdown",
         ":oauth",
@@ -145,6 +161,8 @@ lean_library(
         "//proto:lip_proto",
         "@http_lean//:transport",
         "@lean_auth//:web_auth",
+        "@lean_web//lean/Web/Html",
+        "@lean_web//lean/Web/Render",
     ],
 )
 

@@ -1,3 +1,4 @@
+import Lip.BlobStore
 import Lip.Http
 import Lip.Store
 
@@ -5,11 +6,32 @@ namespace Lip.Files
 
 open Lean System Std.Async
 
-private def findBytes (source needle : ByteArray) (start : Nat) : Option Nat := Id.run do
-  if needle.isEmpty || source.size < needle.size then return none
-  for index in [start:source.size - needle.size + 1] do
-    if source[index]! == needle[0]! && source.extract index (index + needle.size) == needle then
-      return some index
+/-- Zero-allocation Boyer-Moore-Horspool byte-subarray search. -/
+def findBytes (source needle : ByteArray) (start : Nat) : Option Nat := Id.run do
+  let m := needle.size
+  let n := source.size
+  if m == 0 || n < m || start + m > n then return none
+  if m == 1 then
+    let target := needle.get! 0
+    for i in [start:n] do
+      if source.get! i == target then return some i
+    return none
+  let mut shift : Array Nat := Array.replicate 256 m
+  for i in [:m - 1] do
+    shift := shift.set! (needle.get! i).toNat (m - 1 - i)
+  let last := m - 1
+  let lastByte := needle.get! last
+  let mut idx := start
+  while idx + m <= n do
+    let tail := source.get! (idx + last)
+    if tail == lastByte then
+      let mut matched := true
+      for j in [:last] do
+        if source.get! (idx + j) != needle.get! j then
+          matched := false
+          break
+      if matched then return some idx
+    idx := idx + shift.getD tail.toNat m
   return none
 
 private def partParameter (value name : String) : Option String := do
@@ -21,13 +43,13 @@ private def partParameter (value name : String) : Option String := do
     return (entry.drop 1 |>.take (entry.length - 2)).toString
   return entry
 
-private structure FormFile where
+structure FormFile where
   name : String
   bytes : ByteArray
 
-private def findFile (bytes : ByteArray) (boundary : String) : Option FormFile := do
+def findFile (bytes : ByteArray) (boundary : String) : Option FormFile := do
   let opening := ("--" ++ boundary ++ "\r\n").toUTF8
-  guard (bytes.extract 0 opening.size == opening)
+  guard (bytes.size >= opening.size && findBytes bytes opening 0 == some 0)
   let divider := ("\r\n--" ++ boundary).toUTF8
   let mut start := opening.size
   for _ in [:64] do
@@ -41,7 +63,7 @@ private def findFile (bytes : ByteArray) (boundary : String) : Option FormFile :
       let name ← partParameter disposition "filename"
       return ⟨name, bytes.extract payload endPayload⟩
     start := endPayload + divider.size
-    guard (bytes.extract start (start + 2) == "\r\n".toUTF8)
+    guard (start + 2 <= bytes.size && bytes.get! start == 13 && bytes.get! (start + 1) == 10)
     start := start + 2
   none
 
@@ -71,20 +93,46 @@ def mimeType (filename : String) : String :=
   | some "pdf" => "application/pdf"
   | _ => "application/octet-stream"
 
+private def matchesIfNoneMatch (ifNoneMatch? : Option String) (etag : String) : Bool :=
+  match ifNoneMatch? with
+  | none => false
+  | some header =>
+    let stripWeak (s : String) :=
+      let t := s.trimAscii.toString
+      if t.startsWith "W/" then (t.drop 2).toString else t
+    let target := stripWeak etag
+    (header.splitOn ",").any fun entry =>
+      let token := entry.trimAscii.toString
+      token == "*" || stripWeak token == target
+
+/-- Serve a static asset under `root`, enforcing `realPath` prefix containment against
+symlink escape and supporting `ETag` / `If-None-Match` (`304 Not Modified`). -/
 def staticFile (root : FilePath) (segments : List String)
-    (cacheControl : String := "public, max-age=3600") : IO Http.Reply := do
+    (cacheControl : String := "public, max-age=3600")
+    (ifNoneMatch : Option String := none) : IO Http.Reply := do
   let missing := Http.failure (ApiError.notFound "Asset not found")
   if segments.isEmpty || segments.any (fun s => s.isEmpty || s == "." || s == ".." ||
       s.contains '/' || s.contains '\\' || s.contains '\x00') then
     return missing
-  let path := segments.foldl (· / ·) root
+  if !(← root.pathExists) then return missing
+  let realRoot ← IO.FS.realPath root
+  let path := segments.foldl (· / ·) realRoot
   if !(← path.pathExists) then return missing
   let real ← IO.FS.realPath path
-  unless (← real.metadata).type == .file do return missing
+  unless BlobStore.isWithinRoot realRoot real do return missing
+  let fileMeta ← real.metadata
+  unless fileMeta.type == .file do return missing
+  let etag := s!"W/\"{fileMeta.byteSize}-{fileMeta.modified.sec}-{fileMeta.modified.nsec}\""
+  if matchesIfNoneMatch ifNoneMatch etag then
+    return {
+      status := 304
+      body := ByteArray.empty
+      headers := #[("etag", etag), ("cache-control", cacheControl)]
+    }
   return {
     contentType := mimeType real.toString
     body := ← IO.FS.readBinFile real
-    headers := #[("cache-control", cacheControl)]
+    headers := #[("etag", etag), ("cache-control", cacheControl)]
   }
 
 private def pathId (file : Upload) : String :=
@@ -111,7 +159,7 @@ private def attachmentEvent (file : Upload) (messageIds : Array Nat) (usedBytes 
       ("attachment", data), ("upload_space_used", toJson usedBytes)]
   }
 
-private def save (store : Store) (root : FilePath) (user : User) (file : FormFile) :
+private def save (store : Store) (blobs : BlobStore) (user : User) (file : FormFile) :
     IO ApiResult := do
   let filename := file.name.replace "\\" "/"
   let filename := (filename.splitOn "/").getLast!
@@ -122,10 +170,8 @@ private def save (store : Store) (root : FilePath) (user : User) (file : FormFil
   let extension := if suffix.length <= 12 && suffix.toList.all Char.isAlphanum then "." ++ suffix else ""
   let key := token ++ extension
   let path := "/user_uploads/1/" ++ key
-  IO.FS.createDirAll root
-  IO.setAccessRights root { user := { read := true, write := true, execution := true } }
-  let localPath := root / key
-  IO.FS.writeBinFile localPath file.bytes
+  let contentType := mimeType filename
+  blobs.put key contentType file.bytes
   let timestamp ← unixSeconds
   let result ← try
     store.withEventTx fun db => do
@@ -133,20 +179,20 @@ private def save (store : Store) (root : FilePath) (user : User) (file : FormFil
       let id ← Db.allocUploadId db
       let upload : Upload := {
         id, ownerId := user.id, path, fileName := filename
-        contentType := mimeType filename, size := file.bytes.size, timestamp
+        contentType, size := file.bytes.size, timestamp
       }
       Db.upsertUpload db upload
       let used ← Db.totalUploadBytes db
       return .ok (ok [("uri", toJson path), ("url", toJson path), ("filename", toJson filename)],
         #[attachmentEvent upload #[] used "add"])
   catch error =>
-    let _ ← (IO.FS.removeFile localPath).toBaseIO
+    let _ ← (blobs.delete key).toBaseIO
     throw error
   if let .error _ := result then
-    let _ ← (IO.FS.removeFile localPath).toBaseIO
+    let _ ← (blobs.delete key).toBaseIO
   return result
 
-def upload (request : Http.Incoming) (store : Store) (root : FilePath) (user : User) :
+def upload (request : Http.Incoming) (store : Store) (blobs : BlobStore) (user : User) :
     ContextAsync Http.Reply := do
   let some boundary := (request.header "content-type").bind (partParameter · "boundary")
     | return Http.failure (ApiError.badRequest "Expected a multipart file")
@@ -157,9 +203,9 @@ def upload (request : Http.Incoming) (store : Store) (root : FilePath) (user : U
   | .error error => return Http.failure error
   | .ok bytes =>
     let some file := findFile bytes boundary | return Http.failure (ApiError.badRequest "Missing file")
-    return Http.api (← save store root user file)
+    return Http.api (← save store blobs user file)
 
-def download (store : Store) (root : FilePath) (user : User) (key : String) : IO Http.Reply := do
+def download (store : Store) (blobs : BlobStore) (user : User) (key : String) : IO Http.Reply := do
   let path := "/user_uploads/1/" ++ key
   let missing := Http.failure (ApiError.notFound "Attachment not found")
   let allowedUpload? ← store.withReadIO fun db => do
@@ -168,13 +214,12 @@ def download (store : Store) (root : FilePath) (user : User) (key : String) : IO
     let refs ← referencesInDb db user.id path
     return if refs.isEmpty then none else some upload
   let some upload := allowedUpload? | return missing
-  let file := root / key
-  if !(← file.pathExists) then return missing
+  let some bytes ← blobs.get key | return missing
   let inline := ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
     "audio/mpeg", "audio/ogg", "audio/wav", "video/mp4", "video/webm"].contains upload.contentType
   return {
     contentType := if inline then upload.contentType else "application/octet-stream"
-    body := ← IO.FS.readBinFile file
+    body := bytes
     headers := if inline then #[] else #[("content-disposition", "attachment")]
   }
 
@@ -187,7 +232,7 @@ def attachmentList (store : Store) (user : User) : IO Json :=
       return metadata file refs
     return ok [("attachments", toJson items), ("upload_space_used", toJson used)]
 
-def removeAttachment (store : Store) (root : FilePath) (user : User) (id : Nat) :
+def removeAttachment (store : Store) (blobs : BlobStore) (user : User) (id : Nat) :
     IO ApiResult := do
   let result ← store.withEventTx fun db => do
     unless (← Db.getUserById db user.id).any (·.active) do return .error ApiError.unauthorized
@@ -200,7 +245,7 @@ def removeAttachment (store : Store) (root : FilePath) (user : User) (id : Nat) 
   | .error error => return .error error
   | .ok file =>
     let key := (file.path.splitOn "/").getLast!
-    let _ ← (IO.FS.removeFile (root / key)).toBaseIO
+    let _ ← (blobs.delete key).toBaseIO
     return .ok (ok [])
 
 end Lip.Files

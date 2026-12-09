@@ -1,4 +1,8 @@
 import Lip.Api
+import HttpLean.Body
+import HttpLean.Encoding
+import HttpLean.Server
+import LeanAuth.WebAuth
 import Std.Http
 
 namespace Lip.Http
@@ -27,15 +31,28 @@ def html (source : String) (status : Nat := 200) : Reply :=
 def redirect (path : String) (status : Nat := 302) : Reply :=
   { status, headers := #[("location", path)] }
 
+def toHttpResponse (reply : Reply) : HttpLean.Response := Id.run do
+  let hasContentType := reply.headers.any (fun (k, _) => k.toLower == "content-type")
+  let hasNoSniff := reply.headers.any (fun (k, _) => k.toLower == "x-content-type-options")
+  let hasCacheControl := reply.headers.any (fun (k, _) => k.toLower == "cache-control")
+  let mut headers : HttpLean.Headers := #[]
+  if reply.status != 204 && reply.status != 304 && !hasContentType then
+    headers := headers.push ("content-type", reply.contentType)
+  if !hasNoSniff then
+    headers := headers.push ("x-content-type-options", "nosniff")
+  if !hasCacheControl then
+    headers := headers.push ("cache-control", "no-store")
+  headers := headers ++ reply.headers
+  let body := if reply.status == 204 || reply.status == 304 then ByteArray.empty else reply.body
+  { status := reply.status, headers, body }
+
 def respond (reply : Reply) : Async (Std.Http.Response Std.Http.Body.Full) := do
-  let status := (Std.Http.Status.ofCode none reply.status.toUInt16).getD .internalServerError
-  let builder := Std.Http.Response.new.status status
-    |>.header! "content-type" reply.contentType
-    |>.header! "x-content-type-options" "nosniff"
-  let builder := if reply.headers.any (·.1 == "cache-control") then builder
-    else builder.header! "cache-control" "no-store"
-  let builder := reply.headers.foldl (fun builder (key, value) => builder.header! key value) builder
-  builder.fromBytes reply.body
+  let response := toHttpResponse reply
+  let .ok head := HttpLean.responseHead response.status response.headers.toList
+    | throw (IO.userError "invalid application response head")
+  let .ok () := HttpLean.Validation.validateResponseBody response.status response.body.size
+    | throw (IO.userError "invalid application response body")
+  head.fromBytes response.body
 
 structure Incoming where
   method : String
@@ -48,38 +65,14 @@ def Incoming.header (request : Incoming) (key : String) : Option String :=
   (request.headers.toArray.find? (fun item => (toString item.1).toLower == key)).map (toString ·.2)
 
 def Incoming.cookie (request : Incoming) (key : String) : Option String := do
-  let cookie ← request.header "cookie"
-  let pattern := key ++ "="
-  let matchValue ← (cookie.splitOn ";").findSome? fun entry =>
-    let entry := entry.trimAscii.toString
-    if entry.startsWith pattern then some (entry.drop pattern.length).toString else none
-  return matchValue
+  let raw ← request.header "cookie"
+  LeanAuth.Cookie.parseHeader raw key
 
-private def hexDigit (byte : UInt8) : Option Nat :=
-  let n := byte.toNat
-  if 48 <= n && n <= 57 then some (n - 48)
-  else if 65 <= n && n <= 70 then some (n - 55)
-  else if 97 <= n && n <= 102 then some (n - 87)
-  else none
-
-/-- Decode percent-encoded UTF-8, using form encoding (space as +) when requested. -/
-def decode (value : String) (form : Bool) : Option String := do
-  let source := value.toUTF8
-  let mut bytes := ByteArray.empty
-  let mut index := 0
-  for _ in [:source.size] do
-    if let some byte := source[index]? then
-      if byte == 37 then
-        let a ← source[index + 1]?
-        let b ← source[index + 2]?
-        let a ← hexDigit a
-        let b ← hexDigit b
-        bytes := bytes.push (UInt8.ofNat (16 * a + b))
-        index := index + 3
-      else
-        bytes := bytes.push (if form && byte == 43 then 32 else byte)
-        index := index + 1
-  String.fromUTF8? bytes
+/-- Decode percent-encoded UTF-8 using `HttpLean.Encoding`, with `+` as space when `form := true`. -/
+def decode (value : String) (form : Bool) : Option String :=
+  let res := if form then HttpLean.Encoding.decodeQueryComponent value
+    else HttpLean.Encoding.decodeComponent value
+  res.toOption
 
 def parseForm (body : String) : Except ApiError (Array (String × String)) := do
   if body.isEmpty then return #[]
@@ -118,21 +111,20 @@ def incoming (request : Std.Http.Request Std.Http.Body.Stream) : Except ApiError
 
 def maximumBodyBytes : Nat := 20 * 1024 * 1024
 
-private def read (body : Std.Http.Body.Stream) (limit : Nat) :
-    Nat → Array ByteArray → Nat → ContextAsync (Except ApiError ByteArray)
-  | 0, _, _ => pure (.error { status := 413, code := "REQUEST_TOO_LARGE", msg := "Too many request body chunks" })
-  | fuel + 1, chunks, size => do
-    match ← Std.Http.Body.Stream.NextChunk.nextChunk body with
-    | none => return .ok (chunks.foldl (· ++ ·) (ByteArray.emptyWithCapacity size))
-    | some chunk =>
-      let size := size + chunk.data.size
-      if size > limit then
-        return .error { status := 413, code := "REQUEST_TOO_LARGE", msg := "Request body too large" }
-      read body limit fuel (chunks.push chunk.data) size
-
+/-- Read request body bounded to `limit` bytes using `HttpLean.Body.readBounded`
+with cancellation detection so truncated streams never pass as valid payloads. -/
 def readBody (request : Incoming) (limit : Nat := maximumBodyBytes) :
-    ContextAsync (Except ApiError ByteArray) :=
-  read request.body limit 65536 #[] 0
+    ContextAsync (Except ApiError ByteArray) := do
+  let receive : ContextAsync (Except Unit (Option ByteArray)) := do
+    let chunk? ← Std.Http.Body.Stream.NextChunk.nextChunk request.body
+    if ← ContextAsync.isCancelled then return .error ()
+    return .ok (chunk?.map (·.data))
+  match ← HttpLean.Body.readBounded receive limit with
+  | .ok bytes => return .ok bytes
+  | .error .limit =>
+    return .error { status := 413, code := "REQUEST_TOO_LARGE", msg := "Request body too large" }
+  | .error (.receive _) =>
+    return .error { status := 408, code := "REQUEST_CANCELLED", msg := "Request cancelled" }
 
 def mediaType (request : Incoming) : String :=
   ((request.header "content-type" |>.getD "" |>.splitOn ";").headD "").trimAscii.toString.toLower

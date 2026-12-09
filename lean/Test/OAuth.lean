@@ -237,21 +237,34 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     ensure (!(← restrictedSvc.complete store tx7 { code? := some "c7", state? := some st7 }).isOk)
       "disallowed domain rejected"
 
-    -- 6. Real HTTP route test via Lip.App + Std.Http.Server (including same-origin avatar proxy & bootstrap)
-    let avatarCache ← Std.Mutex.new ({} : Std.HashMap String (Nat × String × ByteArray))
+    -- 6. Real HTTP route test via Lip.App + Std.Http.Server (including same-origin avatar proxy,
+    --    strict /login/ CSP without inline onerror, singleflight LRU avatar cache, and static ETag/304)
+    let avatarCache ← AvatarCache.create
     let avatarFetches ← Std.Mutex.new (0 : Nat)
     let samplePng : ByteArray := ByteArray.mk #[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
     let mockAvatarFetch : AvatarFetcher := fun url => do
       avatarFetches.atomically (modify (· + 1))
       if url.contains "dave-v1" then return .ok ("image/png", samplePng)
       else return .error "upstream error"
+    -- Set up a temp static directory with a real file and an escaping symlink
+    let tmpBase := System.FilePath.mk s!"/tmp/lip-step5-test-{← randomToken 6}"
+    let staticRoot := tmpBase / "static"
+    let outsideFile := tmpBase / "secret.txt"
+    IO.FS.createDirAll staticRoot
+    IO.FS.writeFile (staticRoot / "hello.txt") "hello-etag"
+    IO.FS.writeFile outsideFile "top-secret"
+    let _ ← IO.Process.output { cmd := "ln", args := #["-s", outsideFile.toString, (staticRoot / "escape.txt").toString] }
     let app : App := {
       store
       presence := ← Std.Mutex.new (0, {})
       passwordWorkers := ← Std.Semaphore.new 4
+      oauthWorkers := ← Std.Semaphore.new 8
+      avatarWorkers := ← Std.Semaphore.new 8
       oauth := some svc
       avatarCache := some avatarCache
       avatarFetcher := some mockAvatarFetch
+      staticDir := some staticRoot
+      uploads := BlobStore.localFs (tmpBase / "uploads")
       origin := some "https://lean.softshell.ai"
     }
     let server ← (Std.Http.Server.serve (.v4 { addr := .ofParts 127 0 0 1, port := 0 }) app Http.config).block
@@ -262,8 +275,29 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       let .ok loginResp ← http.send { url := s!"http://127.0.0.1:{port}/login/" }
         | throw (IO.userError "GET /login/")
       let loginHtml := (String.fromUTF8? loginResp.body).getD ""
-      ensure (loginResp.status == 200 && loginHtml.contains "/auth/google/start" && loginHtml.contains "Continue with Google")
-        "/login/ shows Google sign-in button"
+      let loginCsp := (loginResp.headers.get? "content-security-policy").getD ""
+      let ctHeaders := loginResp.headers.filter (fun (k, _) => k.toLower == "content-type")
+      ensure (loginResp.status == 200 && ctHeaders.size == 1 &&
+          ctHeaders[0]!.2 == "text/html; charset=utf-8" &&
+          loginHtml.contains "/auth/google/start" &&
+          loginHtml.contains "Continue with Google" && !loginHtml.contains "onerror" &&
+          loginCsp.contains "default-src 'none'")
+        "/login/ rendered cleanly via lean-web with strict CSP and zero inline onerror"
+
+      -- Static file ETag + 304 Not Modified + symlink escape rejection
+      let .ok st1 ← http.send { url := s!"http://127.0.0.1:{port}/static/hello.txt" }
+        | throw (IO.userError "GET /static/hello.txt")
+      let some etag := st1.headers.get? "etag" | throw (IO.userError "missing ETag header")
+      ensure (st1.status == 200 && (String.fromUTF8? st1.body) == some "hello-etag")
+        "static file served with ETag"
+      let .ok st304 ← http.send {
+        url := s!"http://127.0.0.1:{port}/static/hello.txt"
+        headers := #[("if-none-match", etag)]
+      } | throw (IO.userError "GET /static/hello.txt If-None-Match")
+      ensure (st304.status == 304 && st304.body.isEmpty) "matching If-None-Match returns 304"
+      let .ok stEsc ← http.send { url := s!"http://127.0.0.1:{port}/static/escape.txt" }
+        | throw (IO.userError "GET /static/escape.txt")
+      ensure (stEsc.status == 404) "escaping symlink rejected with 404"
 
       let .ok startResp ← http.send { url := s!"http://127.0.0.1:{port}/auth/google/start" }
         | throw (IO.userError "GET /auth/google/start")
@@ -330,16 +364,71 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       ensure (av2.status == 200 && av2.body == samplePng && (← avatarFetches.atomically get) == 1)
         "/avatar/4 served from cache on second request"
 
-      -- Upstream fetch error gracefully falls back to initials SVG (no broken image)
+      -- Upstream fetch error gracefully falls back to lean-web SVG (no broken image)
       let .ok avFallback ← http.send {
         url := s!"http://127.0.0.1:{port}/avatar/1"
         headers := #[("cookie", sessPair)]
       } | throw (IO.userError "GET /avatar/1 fallback")
-      ensure (avFallback.status == 200 && (avFallback.headers.get? "content-type" |>.getD "").startsWith "image/svg+xml")
-        "/avatar/1 falls back to SVG when upstream fetch fails"
+      let svgText := (String.fromUTF8? avFallback.body).getD ""
+      ensure (avFallback.status == 200 && (avFallback.headers.get? "content-type" |>.getD "").startsWith "image/svg+xml" &&
+          svgText.contains "http://www.w3.org/2000/svg" && svgText.contains ">AL</text>")
+        "/avatar/1 falls back to lean-web rendered SVG when upstream fetch fails"
+
+      -- Unit-verify bounded LRU eviction, singleflight coalescing, Horspool multipart parser, BlobStore, and SigV4
+      let smallLru ← AvatarCache.create 2 3600
+      let sfCount ← Std.Mutex.new (0 : Nat)
+      let gate ← IO.Promise.new
+      let slowFetch : Std.Async.Async (Except String (String × ByteArray)) := do
+        sfCount.atomically (modify (· + 1))
+        let _ ← Std.Async.await gate.result?
+        return .ok ("image/png", samplePng)
+      let t1 ← IO.asTask (smallLru.getOrFetch "u1" 100 slowFetch).block .dedicated
+      let t2 ← IO.asTask (smallLru.getOrFetch "u1" 100 slowFetch).block .dedicated
+      IO.sleep 30
+      gate.resolve ()
+      let r1 ← IO.ofExcept t1.get
+      let r2 ← IO.ofExcept t2.get
+      ensure (r1.isOk && r2.isOk && (← sfCount.atomically get) == 1)
+        "singleflight coalesced concurrent avatar fetches to 1 upstream call"
+      let _ ← (smallLru.getOrFetch "u2" 100 (pure (.ok ("image/png", samplePng)))).block
+      -- Touch u1 so u2 becomes LRU
+      let _ ← (smallLru.getOrFetch "u1" 101 (pure (.error "should hit cache"))).block
+      let _ ← (smallLru.getOrFetch "u3" 102 (pure (.ok ("image/png", samplePng)))).block
+      ensure ((← smallLru.size) == 2) "bounded LRU kept size at maxEntries"
+      let u1Hit ← (smallLru.getOrFetch "u1" 103 (pure (.error "evicted"))).block
+      ensure u1Hit.isOk "LRU kept recently accessed entry u1 and evicted u2"
+
+      -- Horspool multipart boundary extraction
+      let mpBody := ("--bndry\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\n\r\nhello-mp\r\n--bndry--\r\n").toUTF8
+      let some parsedFile := Files.findFile mpBody "bndry" | throw (IO.userError "multipart parse failed")
+      ensure (parsedFile.name == "note.txt" && parsedFile.bytes == "hello-mp".toUTF8)
+        "Horspool multipart parser extracted file cleanly"
+
+      -- BlobStore localFs atomic write + traversal rejection + S3 SigV4 signing
+      let localBlobs := BlobStore.localFs (tmpBase / "blobs")
+      localBlobs.put "item1.txt" "text/plain" "blob-data".toUTF8
+      ensure ((← localBlobs.get "item1.txt") == some "blob-data".toUTF8) "BlobStore.localFs roundtrip"
+      ensure ((← localBlobs.get "../secret.txt").isNone) "BlobStore.localFs rejects traversal key"
+      localBlobs.delete "item1.txt"
+      ensure ((← localBlobs.get "item1.txt").isNone) "BlobStore.localFs delete"
+
+      let s3Cfg : BlobStore.S3Config := {
+        endpoint := "https://s3.us-east-1.amazonaws.com"
+        bucket := "lip-test"
+        region := "us-east-1"
+        accessKeyId := "AKIAIOSFODNN7EXAMPLE"
+        secretAccessKey := "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+      }
+      let sigHeaders := BlobStore.signV4 s3Cfg "GET" "s3.us-east-1.amazonaws.com" "/lip-test/test.txt"
+        ByteArray.empty "20261209" "20261209T000000Z"
+      let authHdr := (sigHeaders.get? "authorization").getD ""
+      ensure (authHdr.startsWith "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261209/us-east-1/s3/aws4_request" &&
+          authHdr.contains "Signature=")
+        "S3 SigV4 authorization header formatted cleanly"
     finally
       http.close
       server.shutdownAndWait.block
+      let _ ← (IO.FS.removeDirAll tmpBase).toBaseIO
   finally
     store.close
     jwksProv.close
