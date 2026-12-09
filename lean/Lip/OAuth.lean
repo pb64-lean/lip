@@ -136,8 +136,7 @@ per user) and re-encrypting the stored grant if it is expiring within 60 seconds
 def getFreshAccessToken (svc : OAuthService) (store : Store) (userId : Nat) :
     IO (Except ApiError String) := do
   let some key := svc.tokenKey? | return .error (ApiError.badRequest "OAuth token vault is not configured")
-  let state ← store.read
-  let some grant := state.oauthGrant? svc.providerName userId
+  let some grant ← store.withReadIO (Db.getOAuthGrant · svc.providerName userId)
     | return .error (ApiError.notFound "No connected OAuth grant for user")
   let aad := grantAad grant.provider grant.issuer grant.subject userId
   let raw ← match TokenCipher.decrypt key aad grant.encryptedToken with
@@ -169,8 +168,8 @@ def getFreshAccessToken (svc : OAuthService) (store : Store) (userId : Nat) :
 /-- Revoke and remove any stored OAuth grant for `userId`. -/
 def revokeUserGrant (svc : OAuthService) (store : Store) (userId : Nat) :
     IO (Except ApiError Unit) := do
-  let state ← store.read
-  if let (some key, some grant) := (svc.tokenKey?, state.oauthGrant? svc.providerName userId) then
+  let grant? ← store.withReadIO (Db.getOAuthGrant · svc.providerName userId)
+  if let (some key, some grant) := (svc.tokenKey?, grant?) then
     let aad := grantAad grant.provider grant.issuer grant.subject userId
     if let .ok raw := TokenCipher.decrypt key aad grant.encryptedToken then
       if let .ok (payload : StoredTokenPayload) := Json.parse raw >>= fromJson? then
@@ -181,15 +180,25 @@ def revokeUserGrant (svc : OAuthService) (store : Store) (userId : Nat) :
   Auth.deleteOAuthGrant store svc.providerName userId
 
 /-- Safe non-secret JSON summary of a user's linked external identities and granted OAuth scopes. -/
-def statusJson (state : ChatState) (userId : Nat) (oauthEnabled : Bool) : Json :=
+def statusJsonFrom (identities : Array ExternalIdentity) (grants : Array OAuthGrant)
+    (oauthEnabled : Bool) : Json :=
   let wire : LipProto.Wire.OAuthStatusWire := {
     google_enabled := oauthEnabled
-    identities := (state.externalIdentitiesForUser userId).map fun ext =>
+    identities := identities.map fun ext =>
       { provider := ext.provider, issuer := ext.issuer, email := ext.email, linked_at := ext.linkedAt }
-    grants := (state.oauthGrantsForUser userId).map fun g =>
+    grants := grants.map fun g =>
       { provider := g.provider, scopes := g.scopes, expires_at := g.expiresAt, updated_at := g.updatedAt }
   }
   toJson wire
+
+def statusJson (state : ChatState) (userId : Nat) (oauthEnabled : Bool) : Json :=
+  statusJsonFrom (state.externalIdentitiesForUser userId) (state.oauthGrantsForUser userId) oauthEnabled
+
+def statusJsonForUser (store : Store) (userId : Nat) (oauthEnabled : Bool) : IO Json :=
+  store.withReadIO fun db => do
+    let identities ← Db.listUserExternalIdentities db userId
+    let grants ← Db.listUserOAuthGrants db userId
+    return statusJsonFrom identities grants oauthEnabled
 
 structure GoogleStartupOptions where
   clientId? : Option String := none

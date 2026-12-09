@@ -6,6 +6,7 @@ import Lip.Preferences
 import Lip.Users
 import Lip.WebDefaults
 import Std.Async
+import Std.Data.HashMap
 
 namespace Lip.Realm
 open Lean Std.Async
@@ -13,7 +14,7 @@ open Lean Std.Async
 private def objectFields (value : Json) : List (String × Json) :=
   value.getObj?.toOption.map (·.toList) |>.getD []
 
-private def roleGroups (state : ChatState) : Array Json :=
+private def roleGroups (users : Array User) : Array Json :=
   let specifications : Array (Nat × String × (User → Bool) × Array Nat) := #[
     (1, "internet", fun _ => false, #[3]),
     (2, "nobody", fun _ => false, #[]),
@@ -29,7 +30,7 @@ private def roleGroups (state : ChatState) : Array Json :=
       ("id", toJson id), ("name", toJson s!"role:{name}"), ("description", toJson ""),
       ("is_system_group", toJson true), ("deactivated", toJson false),
       ("creator_id", Json.null), ("date_created", Json.null),
-      ("members", toJson ((state.users.filter (fun user => user.active && member user)).map (·.id))),
+      ("members", toJson ((users.filter (fun user => user.active && member user)).map (·.id))),
       ("direct_subgroup_ids", toJson subgroups),
       ("can_manage_group", toJson (2 : Nat)), ("can_add_members_group", toJson (2 : Nat)),
       ("can_remove_members_group", toJson (2 : Nat)), ("can_join_group", toJson (2 : Nat)),
@@ -48,12 +49,12 @@ private def directConversations (state : ChatState) (user : User) : Array Json :
   return (conversations.toArray.qsort (fun a b => a.2 > b.2)).map fun (ids, messageId) =>
     Json.mkObj [("max_message_id", toJson messageId), ("user_ids", toJson ids)]
 
-def serverSettings (state : ChatState) (baseUrl : String) : Json := ok [
+def serverSettings (realm : RealmMeta) (baseUrl : String) : Json := ok [
   ("zulip_version", toJson "13.3"), ("zulip_feature_level", toJson (517 : Nat)),
-  ("zulip_merge_base", toJson "13.3"), ("realm_name", toJson state.realmName),
+  ("zulip_merge_base", toJson "13.3"), ("realm_name", toJson realm.realmName),
   ("realm_uri", toJson baseUrl), ("realm_url", toJson baseUrl),
   ("realm_icon", toJson "/static/favicon.svg"),
-  ("realm_description", toJson ((jget state.realmSettings "description" : Option String).getD "")),
+  ("realm_description", toJson ((jget realm.realmSettings "description" : Option String).getD "")),
   ("authentication_methods", Json.mkObj [("password", toJson true), ("email", toJson true)]),
   ("external_authentication_methods", Json.arr #[]),
   ("email_auth_enabled", toJson true), ("require_email_format_usernames", toJson true),
@@ -61,7 +62,8 @@ def serverSettings (state : ChatState) (baseUrl : String) : Json := ok [
   ("push_notifications_enabled", toJson false), ("server_generation", toJson (1 : Nat))
 ]
 
-private def initialState (state : ChatState) (user : User) (baseUrl queueId : String) (cursor : Int)
+private def initialState (state : ChatState) (firstMessages : Std.HashMap Nat Nat)
+    (user : User) (baseUrl queueId : String) (cursor : Int)
     (presence : List (String × Json)) : Json :=
   let canCreate := !user.isGuest
   let channels := state.channels.filter (Channels.canSeeChannel state user)
@@ -71,7 +73,7 @@ private def initialState (state : ChatState) (user : User) (baseUrl queueId : St
   let neverSubscribed := remaining.filter (fun c => !unsubscribed.any (·.id == c.id))
   let messages := state.messages.filter (state.canReadMessage user.id)
   let settings := Json.mkObj (objectFields WebDefaults.userSettings ++ objectFields user.settings)
-  let channelList := channels.map (Channels.channelJson state)
+  let channelList := channels.map (Channels.channelJson state · firstMessages)
   let avatar := user.publicAvatarUrl.getD ""
   ok (presence ++ Scheduled.initialJson state user.id ++ Preferences.initialJson user ++ [
     ("queue_id", toJson queueId), ("last_event_id", toJson cursor),
@@ -89,12 +91,12 @@ private def initialState (state : ChatState) (user : User) (baseUrl queueId : St
     ("realm_description", toJson ((jget state.realmSettings "description" : Option String).getD "")),
     ("realm_users", toJson ((state.users.filter (·.active)).map Auth.person)),
     ("realm_non_active_users", toJson ((state.users.filter (!·.active)).map Auth.person)),
-    ("realm_user_groups", toJson (roleGroups state)),
+    ("realm_user_groups", toJson (roleGroups state.users)),
     ("realm_default_streams", toJson (if user.isGuest then #[] else Channels.defaultChannelIds state)),
     ("channel_folders", Channels.channelFoldersJson state),
-    ("subscriptions", toJson (subscribed.map (Channels.subscriptionJson state user))),
-    ("unsubscribed", toJson (unsubscribed.map (Channels.subscriptionJson state user))),
-    ("never_subscribed", toJson (neverSubscribed.map (Channels.neverSubscribedJson state user))),
+    ("subscriptions", toJson (subscribed.map (Channels.subscriptionJson state user · firstMessages))),
+    ("unsubscribed", toJson (unsubscribed.map (Channels.subscriptionJson state user · firstMessages))),
+    ("never_subscribed", toJson (neverSubscribed.map (Channels.neverSubscribedJson state user · firstMessages))),
     ("streams", toJson channelList), ("user_settings", settings),
     ("drafts", toJson ((state.drafts.filter (·.userId == user.id)).map Users.draftJson)),
     ("user_topics", toJson ((state.topicPrefs.filter (·.userId == user.id)).map Channels.topicPreferenceJson)),
@@ -110,18 +112,56 @@ def register (store : Store) (presence : Users.Presence) (baseUrl : String) (req
   if (req.param "event_types").isSome && eventTypes.isNone then
     return .error (ApiError.badRequest "Invalid event_types")
   let queueId ← randomToken 16
-  let (state, cursor) ← store.register user.id queueId { eventTypes }
-  if !((state.user? user.id).any (·.active)) then return .error (ApiError.unauthorized)
-  let presence ← Users.presenceSnapshot presence
-  return .ok (initialState state user baseUrl queueId cursor presence)
+  let snapshotResult ← store.registerWith user.id queueId { eventTypes } fun db => do
+    let realm ← Db.getRealm db
+    let users ← Db.listUsers db
+    let some liveUser := (users.find? (·.id == user.id)).filter (·.active)
+      | return .error ApiError.unauthorized
+    let channels ← Db.listChannels db
+    let firstMessages ← Db.listChannelFirstMessages db
+    let channelFolders ← Db.listChannelFolders db
+    let subscriptions ← Db.listUserSubscriptions db user.id
+    let topicPrefs ← Db.listUserTopicPrefs db user.id
+    let userStatuses ← Db.listUserStatuses db
+    let drafts ← Db.listUserDrafts db user.id
+    let scheduledMessages ← Db.listUserScheduledMessages db user.id
+    let reminders ← Db.listUserReminders db user.id
+    let mut messages ← Db.listMessagesForUser db user.id
+    let missingReminderIds := (reminders.map (·.messageId)).filter fun mid =>
+      !messages.any (·.id == mid)
+    if !missingReminderIds.isEmpty then
+      let extra ← Db.listMessagesByIds db (missingReminderIds.toList.eraseDups.toArray)
+      messages := messages ++ extra
+    let state : ChatState := {
+      realmName := realm.realmName
+      realmSettings := realm.realmSettings
+      defaultChannelIds := realm.defaultChannelIds
+      users
+      channels
+      channelFolders
+      subscriptions
+      messages
+      topicPrefs
+      userStatuses
+      drafts
+      scheduledMessages
+      reminders
+      nextUserId := realm.nextUserId
+      nextChannelId := realm.nextChannelId
+      nextMessageId := realm.nextMessageId
+    }
+    return .ok (state, firstMessages, liveUser)
+  match snapshotResult with
+  | .error err => return .error err
+  | .ok ((state, firstMessages, liveUser), cursor) =>
+    let presence ← Users.presenceSnapshot presence
+    return .ok (initialState state firstMessages liveUser baseUrl queueId cursor presence)
 
 private def poll (store : Store) (userId : Nat) (queueId : String) (lastId : Int) (immediate : Bool) :
     ContextAsync ApiResult := do
   let pending ← store.pollReady userId queueId lastId
   let .ok pending := pending | return pending.map (fun _ => Json.null)
   if immediate || !pending.events.isEmpty then return .ok (ok [("events", toJson pending.events)])
-  -- Polling the shared task status keeps cancellation local to this HTTP request.
-  -- Only the queue owns and resolves its promise.
   for _ in [:300] do
     if (← IO.getTaskState pending.changed) == .finished || (← ContextAsync.isCancelled) then break
     Std.Async.sleep (Std.Time.Millisecond.Offset.ofInt 100)
@@ -138,7 +178,8 @@ def dispatch (req : Request) (store : Store) (presence : Users.Presence)
     let some queueId := req.param "queue_id" | return some (.error (ApiError.badRequest "Missing queue_id"))
     return some ((← store.deleteQueue user.id queueId).map fun _ => ok [])
   | "GET", ["user_groups"] =>
-    return some (.ok (ok [("user_groups", toJson (roleGroups (← store.read)))]))
+    let users ← store.withReadIO Db.listUsers
+    return some (.ok (ok [("user_groups", toJson (roleGroups users))]))
   | "GET", ["realm", "emoji"] => return some (.ok (ok [("emoji", Json.mkObj [])]))
   | "GET", ["realm", "linkifiers"] => return some (.ok (ok [("linkifiers", Json.arr #[])]))
   | "GET", ["realm", "profile_fields"] => return some (.ok (ok [("custom_fields", Json.arr #[])]))

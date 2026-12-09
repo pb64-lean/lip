@@ -35,16 +35,20 @@ private def baseUrl (app : App) (req : Http.Incoming) : String :=
     !host.isEmpty && host.toList.all (fun c => c.toNat < 128 && (c.isAlphanum || ".:-[]".contains c)))
   app.origin.getD ("http://" ++ host.getD "localhost")
 
-private def browserSession (state : ChatState) (req : Http.Incoming) : IO (Option Session) := do
+private def browserSession (store : Store) (req : Http.Incoming) : IO (Option (User × Session)) := do
+  let some token := req.cookie "sessionid" | return none
   let now ← unixSeconds
-  return (req.cookie "sessionid").bind (state.session? · now)
+  store.withReadIO fun db => do
+    let some session ← Db.getSessionByToken db token now | return none
+    let some user := (← Db.getUserById db session.userId).filter (·.active) | return none
+    return some (user, session)
 
-private def credentials (state : ChatState) (req : Http.Incoming) :
+private def credentials (store : Store) (req : Http.Incoming) :
     IO (Option (User × Option Session)) := do
   if let some authorization := req.header "authorization" then
-    return (Auth.basic state authorization).map (·, none)
-  let some session ← browserSession state req | return none
-  return (state.user? session.userId).map (·, some session)
+    return (← Auth.basic store authorization).map (·, none)
+  let some (user, session) ← browserSession store req | return none
+  return some (user, some session)
 
 private def cookie (secure : Bool) (key value : String) (age : Nat) (httpOnly : Bool)
     (path : String := "/") : String :=
@@ -62,9 +66,9 @@ private def googleButtonHtml : String :=
   "</svg><span>Continue with Google</span></a>" ++
   "<div class=divider><span>or sign in with email</span></div>"
 
-private def signInPage (state : ChatState) (csrf : String) (message : String := "")
+private def signInPage (realmName : String) (csrf : String) (message : String := "")
     (status : Nat := 200) (googleEnabled : Bool := false) : Http.Reply :=
-  let realm := Markdown.escapeHtml state.realmName
+  let realm := Markdown.escapeHtml realmName
   let error := if message.isEmpty then "" else "<p role=alert class=err>" ++ Markdown.escapeHtml message ++ "</p>"
   let googleSection := if googleEnabled then googleButtonHtml else ""
   Http.html (String.join [
@@ -115,21 +119,21 @@ private def withPasswordWorker (app : App) (action : IO (Except ApiError α)) :
   finally
     app.passwordWorkers.release
 
-private def passwordLogin (app : App) (state : ChatState) (req : Request) :
-    Async (Except ApiError User) := do
+private def passwordLogin (app : App) (req : Request) : Async (Except ApiError User) := do
   let email := (req.param "username").or (req.param "email") |>.getD ""
+  let candidate ← app.store.withReadIO (Db.getUserByEmail · email)
   withPasswordWorker app do
-    let some user ← Auth.verify (state.userByEmail? email) (req.string "password")
+    let some user ← Auth.verify candidate (req.string "password")
       | return .error (ApiError.unauthorized "Invalid email or password")
     return .ok user
 
 private def login (app : App) (incoming : Http.Incoming) : ContextAsync Http.Reply := do
-  let state ← app.store.read
+  let realm ← app.store.withReadIO Db.getRealm
   let secure := (app.baseUrl incoming).startsWith "https://"
   let googleEnabled := app.oauth.isSome
   if incoming.method == "GET" then
     let csrf ← randomToken 16
-    let reply := signInPage state csrf "" 200 googleEnabled
+    let reply := signInPage realm.realmName csrf "" 200 googleEnabled
     return { reply with headers := #[("set-cookie", cookie secure "lip_login" csrf 600 true)] }
   unless incoming.method == "POST" do return Http.failure { status := 405, msg := "Method not allowed" }
   let params ← Http.formParams incoming
@@ -140,10 +144,10 @@ private def login (app : App) (incoming : Http.Incoming) : ContextAsync Http.Rep
   let csrf := (incoming.cookie "lip_login").getD ""
   unless LeanAuth.Csrf.validateHexToken csrf (req.string "csrfmiddlewaretoken") 32 do
     return Http.failure { status := 403, code := "CSRF_FAILED", msg := "Invalid login form" }
-  let auth ← passwordLogin app state req
+  let auth ← passwordLogin app req
   let .ok user := auth | return match auth with
-    | .error error => signInPage state csrf error.msg error.status googleEnabled
-    | .ok _ => signInPage state csrf "Invalid email or password" 401 googleEnabled
+    | .error error => signInPage realm.realmName csrf error.msg error.status googleEnabled
+    | .ok _ => signInPage realm.realmName csrf "Invalid email or password" 401 googleEnabled
   match ← Auth.createSession app.store user with
   | .error error => return Http.failure error
   | .ok session =>
@@ -166,9 +170,9 @@ private def oauthStart (app : App) (incoming : Http.Incoming) : ContextAsync Htt
   let loginHint? := queryParam incoming "login_hint"
   match ← svc.start returnTo? extraScopes loginHint? with
   | .error error =>
-    let state ← app.store.read
+    let realm ← app.store.withReadIO Db.getRealm
     let csrf ← randomToken 16
-    let reply := signInPage state csrf error.msg error.status true
+    let reply := signInPage realm.realmName csrf error.msg error.status true
     return { reply with headers := #[("set-cookie", cookie secure "lip_login" csrf 600 true)] }
   | .ok (txId, url) =>
     let reply := Http.redirect url 302
@@ -190,9 +194,9 @@ private def oauthCallback (app : App) (incoming : Http.Incoming) : ContextAsync 
   let result ← Async.ofAsyncTask task
   match result with
   | .error error =>
-    let state ← app.store.read
+    let realm ← app.store.withReadIO Db.getRealm
     let csrf ← randomToken 16
-    let reply := signInPage state csrf error.msg error.status true
+    let reply := signInPage realm.realmName csrf error.msg error.status true
     return { reply with headers := #[
       clearOAuth,
       ("set-cookie", cookie secure "lip_login" csrf 600 true)
@@ -200,9 +204,9 @@ private def oauthCallback (app : App) (incoming : Http.Incoming) : ContextAsync 
   | .ok (user, returnTo) =>
     match ← Auth.createSession app.store user with
     | .error error =>
-      let state ← app.store.read
+      let realm ← app.store.withReadIO Db.getRealm
       let csrf ← randomToken 16
-      let reply := signInPage state csrf error.msg error.status true
+      let reply := signInPage realm.realmName csrf error.msg error.status true
       return { reply with headers := #[
         clearOAuth,
         ("set-cookie", cookie secure "lip_login" csrf 600 true)
@@ -217,15 +221,15 @@ private def oauthCallback (app : App) (incoming : Http.Incoming) : ContextAsync 
 
 private def logout (app : App) (request : Http.Incoming) : ContextAsync Http.Reply := do
   unless request.method == "POST" do return Http.failure { status := 405, msg := "Method not allowed" }
-  let state ← app.store.read
-  let some session ← browserSession state request | return Http.redirect "/login/" 303
+  let some (_, session) ← browserSession app.store request | return Http.redirect "/login/" 303
   let params ← Http.formParams request
   let .ok params := params | return Http.failure (ApiError.badRequest "Invalid form")
   let supplied := (request.header "x-csrftoken").or ((params.find? (·.1 == "csrfmiddlewaretoken")).map Prod.snd)
   unless LeanAuth.Csrf.validateToken session.csrf supplied do
     return Http.failure { status := 403, code := "CSRF_FAILED", msg := "Invalid CSRF token" }
-  let result ← app.store.modify fun state =>
-    .ok ((), { state with sessions := state.sessions.filter (·.token != session.token) }, #[])
+  let result ← app.store.withTx fun db => do
+    Db.deleteSession db session.token
+    return .ok ()
   if let .error error := result then return Http.failure error
   let reply := Http.redirect "/login/" 303
   let cleared := cookie ((app.baseUrl request).startsWith "https://") "sessionid" "" 0 true
@@ -237,9 +241,7 @@ private def wasmCsp : String :=
   "font-src 'self'; connect-src 'self' blob:; base-uri 'self'; frame-ancestors 'none'"
 
 private def home (app : App) (incoming : Http.Incoming) : ContextAsync Http.Reply := do
-  let state ← app.store.read
-  let some session ← browserSession state incoming | return Http.redirect "/login/"
-  let some _ := state.user? session.userId | return Http.redirect "/login/"
+  let some _ ← browserSession app.store incoming | return Http.redirect "/login/"
   let some indexHtml := app.wasmIndexHtml
     | return Http.html "<!doctype html><meta charset=utf-8><title>Lip</title><p>Lip is running. The web client has not been configured.</p>" 503
   let reply := Http.html indexHtml
@@ -247,16 +249,16 @@ private def home (app : App) (incoming : Http.Incoming) : ContextAsync Http.Repl
 
 private def apiRoutes (app : App) (incoming : Http.Incoming) (path : List String) (browser : Bool) :
     ContextAsync Http.Reply := do
-  let state ← app.store.read
   if incoming.method == "GET" && path == ["server_settings"] then
-    return Http.json (Realm.serverSettings state (app.baseUrl incoming))
+    let realm ← app.store.withReadIO Db.getRealm
+    return Http.json (Realm.serverSettings realm (app.baseUrl incoming))
   if !browser && incoming.method == "POST" && path == ["fetch_api_key"] then
     let params ← Http.formParams incoming
     let .ok params := params | return Http.failure (ApiError.badRequest "Invalid credentials form")
-    let auth ← passwordLogin app state { method := "POST", path, params }
+    let auth ← passwordLogin app { method := "POST", path, params }
     return Http.api (auth.map fun user =>
       ok [("api_key", toJson user.apiKey), ("email", toJson user.email), ("user_id", toJson user.id)])
-  let some (user, session) ← credentials state incoming |
+  let some (user, session) ← credentials app.store incoming |
     return Http.failure (ApiError.unauthorized "Authentication required")
   unless browser || session.isNone do return Http.failure (ApiError.unauthorized "HTTP Basic API credentials required")
   let safe := ["GET", "HEAD", "OPTIONS"].contains incoming.method
@@ -264,7 +266,7 @@ private def apiRoutes (app : App) (incoming : Http.Incoming) (path : List String
     unless safe || LeanAuth.Csrf.validateToken session.csrf (incoming.header "x-csrftoken") do
       return Http.failure { status := 403, code := "CSRF_FAILED", msg := "Invalid CSRF token" }
   if browser && incoming.method == "GET" && path == ["oauth", "status"] then
-    return Http.json (OAuthService.statusJson state user.id app.oauth.isSome)
+    return Http.json (← OAuthService.statusJsonForUser app.store user.id app.oauth.isSome)
   if browser && incoming.method == "POST" && path == ["oauth", "google", "revoke"] then
     let some svc := app.oauth | return Http.failure (ApiError.notFound "Google OAuth is not configured")
     let task ← IO.asTask (svc.revokeUserGrant app.store user.id) .dedicated
@@ -272,18 +274,21 @@ private def apiRoutes (app : App) (incoming : Http.Incoming) (path : List String
   if browser && incoming.method == "GET" && path == ["bootstrap"] then
     let regReq : Request := { path := ["register"], method := "POST", client := "website", browser := true }
     let data ← Realm.register app.store app.presence (app.baseUrl incoming) regReq user
+    let oauthStatus ← OAuthService.statusJsonForUser app.store user.id app.oauth.isSome
     let csrf := (session.map (·.csrf)).getD ""
-    return Http.api (data.map fun stateData => ok [
-      ("csrf_token", toJson csrf),
-      ("realm_name", toJson state.realmName),
-      ("state_data", stateData),
-      ("oauth_status", OAuthService.statusJson state user.id app.oauth.isSome),
-      ("has_password", toJson (!user.passwordHash.isEmpty))
-    ])
+    return Http.api (data.map fun stateData =>
+      let realmName := (jget stateData "realm_name" : Option String).getD "Lip"
+      ok [
+        ("csrf_token", toJson csrf),
+        ("realm_name", toJson realmName),
+        ("state_data", stateData),
+        ("oauth_status", oauthStatus),
+        ("has_password", toJson (!user.passwordHash.isEmpty))
+      ])
   if incoming.method == "POST" && (path == ["user_uploads"] || path == ["upload_file"]) then
     return ← Files.upload incoming app.store app.uploads user
   if incoming.method == "GET" && path == ["attachments"] then
-    return Http.json (Files.attachmentList state user)
+    return Http.json (← Files.attachmentList app.store user)
   if incoming.method == "DELETE" then
     if let ["attachments", rawId] := path then
       let some id := rawId.toNat? | return Http.failure (ApiError.notFound "Attachment not found")
@@ -433,13 +438,13 @@ private def dispatch (app : App) (req : Http.Incoming) : ContextAsync Http.Reply
     let reply ← Files.staticFile dir pieces
     return if req.method == "HEAD" then { reply with body := ByteArray.empty } else reply
   | "GET", ["avatar", id] =>
-    let state ← app.store.read
-    let some (_, _) ← credentials state req | return Http.failure (ApiError.unauthorized)
-    let some user := id.toNat?.bind state.user? | return Http.failure (ApiError.notFound "User not found")
+    let some (_, _) ← credentials app.store req | return Http.failure ApiError.unauthorized
+    let some uid := id.toNat? | return Http.failure (ApiError.notFound "User not found")
+    let some user ← app.store.withReadIO (Db.getUserById · uid)
+      | return Http.failure (ApiError.notFound "User not found")
     return ← serveAvatar app user
   | "GET", ["user_uploads", "1", key] =>
-    let state ← app.store.read
-    let some (user, _) ← credentials state req | return Http.failure (ApiError.unauthorized)
+    let some (user, _) ← credentials app.store req | return Http.failure ApiError.unauthorized
     return ← Files.download app.store app.uploads user key
   | _, "api" :: "v1" :: path => apiRoutes app req path false
   | _, "json" :: path => apiRoutes app req path true

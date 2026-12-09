@@ -198,4 +198,7 @@ def render (value : String) (resolve : MentionResolver := fun _ => none) : Strin
   let value := (value.replace "\r\n" "\n").replace "\r" "\n"
   String.intercalate "\n" (renderBlocks resolve (value.splitOn "\n"))
 
+def renderMessage (content : String) (resolve : MentionResolver := fun _ => none) : String :=
+  render (if content.startsWith "/me " then (content.drop 4).toString else content) resolve
+
 end Lip.Markdown

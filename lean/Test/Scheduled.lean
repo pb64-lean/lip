@@ -49,8 +49,10 @@ def main (args : List String) : IO Unit := do
     Scheduled.runDue store
     check ((← store.read).messages.isEmpty) "early send"
     let dueTime ← unixSeconds
-    let .ok () ← store.modify (fun state => .ok ((), { state with
-      scheduledMessages := state.scheduledMessages.map (fun item => { item with deliveryAt := dueTime }) }, #[]))
+    let .ok () ← store.withTx (fun db => do
+      for item in ← Db.listScheduledMessages db do
+        Db.upsertScheduledMessage db { item with deliveryAt := dueTime }
+      return .ok ())
       | throw (IO.userError "could not advance scheduled fixture")
     Scheduled.runDue store
     Scheduled.runDue store
@@ -67,8 +69,10 @@ def main (args : List String) : IO Unit := do
     let stateBefore ← store.read
     check ((stateBefore.reminders.map (·.userId)) == #[bob.id]) "owner persistence"
     let dueTime ← unixSeconds
-    let .ok () ← store.modify (fun state => .ok ((), { state with
-      reminders := state.reminders.map (fun item => { item with scheduledAt := dueTime }) }, #[]))
+    let .ok () ← store.withTx (fun db => do
+      for item in ← Db.listReminders db do
+        Db.upsertReminder db { item with scheduledAt := dueTime }
+      return .ok ())
       | throw (IO.userError "could not advance reminder fixture")
     Scheduled.runDue store
     let state ← store.read

@@ -10,6 +10,7 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "migrations/0001_initial.sql",
+    "migrations/0002_direct_queries.sql",
 ])
 
 pg_query_set(
@@ -21,7 +22,10 @@ pg_query_set(
 lean_pg_library(
     name = "lip_db",
     module_prefix = "LipDb",
-    migrations = ["migrations/0001_initial.sql"],
+    migrations = [
+        "migrations/0001_initial.sql",
+        "migrations/0002_direct_queries.sql",
+    ],
     queries = ":queries",
     schemas = ["lip"],
 )
@@ -33,14 +37,23 @@ pg_compat_test(
 
 genrule(
     name = "lip_migrations_src",
-    srcs = ["migrations/0001_initial.sql"],
+    srcs = [
+        "migrations/0001_initial.sql",
+        "migrations/0002_direct_queries.sql",
+    ],
     outs = ["LipDb/Migrations.lean"],
     cmd = """python3 -c '
 import json, sys
-sql = open(sys.argv[1], "r", encoding="utf-8").read()
-out = "module\\n\\npublic section\\n\\nnamespace LipDb.Migrations\\n\\ndef initialSql : String := " + json.dumps(sql) + "\\n\\nend LipDb.Migrations\\n"
-open(sys.argv[2], "w", encoding="utf-8").write(out)
-' $(location migrations/0001_initial.sql) $@""",
+out_path = sys.argv[1]
+sqls = [open(p, "r", encoding="utf-8").read() for p in sys.argv[2:]]
+parts = [
+    "module\\n\\npublic section\\n\\nnamespace LipDb.Migrations\\n",
+    "def initialSql : String := " + json.dumps(sqls[0]) + "\\n",
+    "def allSql : Array String := #[\\n" + ",\\n".join("  " + json.dumps(s) for s in sqls) + "\\n]\\n",
+    "end LipDb.Migrations\\n",
+]
+open(out_path, "w", encoding="utf-8").write("\\n".join(parts))
+' $@ $(location migrations/0001_initial.sql) $(location migrations/0002_direct_queries.sql)""",
 )
 
 lean_library(

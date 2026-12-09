@@ -488,41 +488,46 @@
       },
       {
         "position": 8,
-        "name": "timestamp",
+        "name": "renderedContent",
         "nullable": false
       },
       {
         "position": 9,
-        "name": "client",
+        "name": "timestamp",
         "nullable": false
       },
       {
         "position": 10,
-        "name": "deliveredTo",
+        "name": "client",
         "nullable": false
       },
       {
         "position": 11,
+        "name": "deliveredTo",
+        "nullable": false
+      },
+      {
+        "position": 12,
         "name": "lastEditTimestamp",
         "nullable": true
       },
       {
-        "position": 12,
+        "position": 13,
         "name": "lastMovedTimestamp",
         "nullable": true
       },
       {
-        "position": 13,
+        "position": 14,
         "name": "editHistory",
         "nullable": false
       },
       {
-        "position": 14,
+        "position": 15,
         "name": "reactions",
         "nullable": false
       },
       {
-        "position": 15,
+        "position": 16,
         "name": "flags",
         "nullable": false
       }
@@ -952,5 +957,727 @@
         "nullable": false
       }
     ]
+  },
+  "alloc_user_id.sql": {
+    "leanName": "AllocUserId",
+    "cardinality": "exactlyOne",
+    "parameters": []
+  },
+  "alloc_channel_id.sql": {
+    "leanName": "AllocChannelId",
+    "cardinality": "exactlyOne",
+    "parameters": []
+  },
+  "alloc_message_id.sql": {
+    "leanName": "AllocMessageId",
+    "cardinality": "exactlyOne",
+    "parameters": []
+  },
+  "alloc_draft_ids.sql": {
+    "leanName": "AllocDraftIds",
+    "cardinality": "exactlyOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "count",
+        "nullable": false
+      }
+    ]
+  },
+  "alloc_scheduled_message_id.sql": {
+    "leanName": "AllocScheduledMessageId",
+    "cardinality": "exactlyOne",
+    "parameters": []
+  },
+  "alloc_reminder_id.sql": {
+    "leanName": "AllocReminderId",
+    "cardinality": "exactlyOne",
+    "parameters": []
+  },
+  "alloc_upload_id.sql": {
+    "leanName": "AllocUploadId",
+    "cardinality": "exactlyOne",
+    "parameters": []
+  },
+  "update_realm_defaults.sql": {
+    "leanName": "UpdateRealmDefaults",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "defaultChannelIds",
+        "nullable": false
+      }
+    ]
+  },
+  "get_user_by_id.sql": {
+    "leanName": "GetUserById",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "get_user_for_update.sql": {
+    "leanName": "GetUserForUpdate",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "get_user_by_email.sql": {
+    "leanName": "GetUserByEmail",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "email",
+        "nullable": false
+      }
+    ]
+  },
+  "count_users.sql": {
+    "leanName": "CountUsers",
+    "cardinality": "exactlyOne",
+    "parameters": []
+  },
+  "get_session_by_token.sql": {
+    "leanName": "GetSessionByToken",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "token",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "now",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_expired_sessions.sql": {
+    "leanName": "DeleteExpiredSessions",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "now",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_user_sessions.sql": {
+    "leanName": "DeleteUserSessions",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_user_sessions_except.sql": {
+    "leanName": "DeleteUserSessionsExcept",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "keepToken",
+        "nullable": false
+      }
+    ]
+  },
+  "get_external_identity.sql": {
+    "leanName": "GetExternalIdentity",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "issuer",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "subject",
+        "nullable": false
+      }
+    ]
+  },
+  "list_user_external_identities.sql": {
+    "leanName": "ListUserExternalIdentities",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "get_oauth_grant.sql": {
+    "leanName": "GetOauthGrant",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "provider",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "list_user_oauth_grants.sql": {
+    "leanName": "ListUserOauthGrants",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "get_user_status.sql": {
+    "leanName": "GetUserStatus",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "get_channel_by_id.sql": {
+    "leanName": "GetChannelById",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "get_channel_for_update.sql": {
+    "leanName": "GetChannelForUpdate",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "get_channel_by_name.sql": {
+    "leanName": "GetChannelByName",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "name",
+        "nullable": false
+      }
+    ]
+  },
+  "get_channel_folder.sql": {
+    "leanName": "GetChannelFolder",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "get_subscription.sql": {
+    "leanName": "GetSubscription",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "channelId",
+        "nullable": false
+      }
+    ]
+  },
+  "list_user_subscriptions.sql": {
+    "leanName": "ListUserSubscriptions",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "list_user_topic_prefs.sql": {
+    "leanName": "ListUserTopicPrefs",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "list_channel_topic_prefs.sql": {
+    "leanName": "ListChannelTopicPrefs",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "channelId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "topic",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_topic_pref_ci.sql": {
+    "leanName": "DeleteTopicPrefCi",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "channelId",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "topic",
+        "nullable": false
+      }
+    ]
+  },
+  "list_channel_first_messages.sql": {
+    "leanName": "ListChannelFirstMessages",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "get_channel_first_message.sql": {
+    "leanName": "GetChannelFirstMessage",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "channelId",
+        "nullable": false
+      }
+    ]
+  },
+  "list_channel_topics.sql": {
+    "leanName": "ListChannelTopics",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "channelId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "fullHistory",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "historyStartId",
+        "nullable": false
+      }
+    ]
+  },
+  "check_topic_exists.sql": {
+    "leanName": "CheckTopicExists",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "channelId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "topic",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "fullHistory",
+        "nullable": false
+      },
+      {
+        "position": 4,
+        "name": "userId",
+        "nullable": false
+      },
+      {
+        "position": 5,
+        "name": "historyStartId",
+        "nullable": false
+      }
+    ]
+  },
+  "get_message_by_id.sql": {
+    "leanName": "GetMessageById",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "get_message_for_update.sql": {
+    "leanName": "GetMessageForUpdate",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "list_messages_by_ids.sql": {
+    "leanName": "ListMessagesByIds",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "ids",
+        "nullable": false
+      }
+    ]
+  },
+  "list_messages_by_channel.sql": {
+    "leanName": "ListMessagesByChannel",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "channelId",
+        "nullable": false
+      }
+    ]
+  },
+  "list_messages_by_channel_topic.sql": {
+    "leanName": "ListMessagesByChannelTopic",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "channelId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "topic",
+        "nullable": false
+      }
+    ]
+  },
+  "list_messages_by_channel_ids.sql": {
+    "leanName": "ListMessagesByChannelIds",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "channelIds",
+        "nullable": false
+      }
+    ]
+  },
+  "list_messages_direct_for_user.sql": {
+    "leanName": "ListMessagesDirectForUser",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "list_messages_for_user.sql": {
+    "leanName": "ListMessagesForUser",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "list_messages_search.sql": {
+    "leanName": "ListMessagesSearch",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "query",
+        "nullable": false
+      }
+    ]
+  },
+  "list_messages_search_channel.sql": {
+    "leanName": "ListMessagesSearchChannel",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "channelId",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "query",
+        "nullable": false
+      }
+    ]
+  },
+  "list_messages_by_sender.sql": {
+    "leanName": "ListMessagesBySender",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "senderId",
+        "nullable": false
+      }
+    ]
+  },
+  "list_messages_by_time_range.sql": {
+    "leanName": "ListMessagesByTimeRange",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "startTs",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "endTs",
+        "nullable": false
+      }
+    ]
+  },
+  "list_messages_with_reactions.sql": {
+    "leanName": "ListMessagesWithReactions",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "list_messages_for_attachment.sql": {
+    "leanName": "ListMessagesForAttachment",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "path",
+        "nullable": false
+      }
+    ]
+  },
+  "list_unrendered_messages.sql": {
+    "leanName": "ListUnrenderedMessages",
+    "cardinality": "many",
+    "parameters": []
+  },
+  "update_message_rendered_content.sql": {
+    "leanName": "UpdateMessageRenderedContent",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "renderedContent",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_messages_by_ids.sql": {
+    "leanName": "DeleteMessagesByIds",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "ids",
+        "nullable": false
+      }
+    ]
+  },
+  "list_user_drafts.sql": {
+    "leanName": "ListUserDrafts",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "get_draft_by_id.sql": {
+    "leanName": "GetDraftById",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "list_user_scheduled_messages.sql": {
+    "leanName": "ListUserScheduledMessages",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "list_due_scheduled_messages.sql": {
+    "leanName": "ListDueScheduledMessages",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "now",
+        "nullable": false
+      }
+    ]
+  },
+  "get_scheduled_message_by_id.sql": {
+    "leanName": "GetScheduledMessageById",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "list_user_reminders.sql": {
+    "leanName": "ListUserReminders",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "userId",
+        "nullable": false
+      }
+    ]
+  },
+  "list_due_reminders.sql": {
+    "leanName": "ListDueReminders",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "now",
+        "nullable": false
+      }
+    ]
+  },
+  "get_reminder_by_id.sql": {
+    "leanName": "GetReminderById",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "get_upload_by_id.sql": {
+    "leanName": "GetUploadById",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "get_upload_by_path.sql": {
+    "leanName": "GetUploadByPath",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "path",
+        "nullable": false
+      }
+    ]
+  },
+  "list_user_uploads.sql": {
+    "leanName": "ListUserUploads",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "ownerId",
+        "nullable": false
+      }
+    ]
+  },
+  "total_upload_bytes.sql": {
+    "leanName": "TotalUploadBytes",
+    "cardinality": "exactlyOne",
+    "parameters": []
   }
 }

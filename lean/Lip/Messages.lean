@@ -8,7 +8,7 @@ import Std.Time
 
 namespace Lip.Messages
 
-open Lean
+open Lean Std.Async
 
 private def _root_.Option.orApiError (value : Option α) (error : ApiError) :
     Except ApiError α :=
@@ -53,9 +53,6 @@ private def resolveMention (state : ChatState) (value : String) : Option (Nat ×
     | none => state.users.find? (fun user => user.fullName == value)
   return (user.id, user.fullName)
 
-private def render (state : ChatState) (content : String) : String :=
-  Markdown.render content (resolveMention state)
-
 private def reactionJson (reaction : Reaction) : Json :=
   toJson ({
     emoji_name := reaction.emojiName
@@ -81,7 +78,11 @@ private def sharedFlags (message : Message) (userId : Nat) : Array String :=
 private def isMe (content : String) : Bool := content.startsWith "/me "
 
 def renderedContent (state : ChatState) (content : String) : String :=
-  render state (if isMe content then (content.drop 4).toString else content)
+  Markdown.renderMessage content (resolveMention state)
+
+private def messageHtml (state : ChatState) (message : Message) : String :=
+  if !message.renderedContent.isEmpty then message.renderedContent
+  else renderedContent state message.content
 
 private def topicHistoryNames (state : ChatState) (allowEmpty : Bool) (entry : Json) : Json := Id.run do
   let mut entry := entry
@@ -91,7 +92,6 @@ private def topicHistoryNames (state : ChatState) (allowEmpty : Bool) (entry : J
   return entry
 
 private def visibleHistory (state : ChatState) (userId : Nat) (message : Message) : Array Json :=
-  -- Earlier versions from a channel outside this user's access are private.
   (message.editHistory.toList.takeWhile fun entry =>
     (jget entry "prev_stream" : Option Nat).all fun streamId =>
       (state.channel? streamId).any fun channel =>
@@ -104,7 +104,7 @@ def responseMessage (state : ChatState) (userId : Nat) (message : Message)
   let sender := (state.user? message.senderId).getD default
   let mut fields :=
     [("id", toJson message.id), ("type", toJson (messageType message)),
-     ("content", toJson (if applyMarkdown then renderedContent state message.content else message.content)),
+     ("content", toJson (if applyMarkdown then messageHtml state message else message.content)),
      ("content_type", toJson (if applyMarkdown then "text/html" else "text/x-markdown")),
      ("sender_id", toJson sender.id), ("sender_email", toJson sender.email),
      ("sender_full_name", toJson sender.fullName), ("sender_realm_str", toJson ""),
@@ -132,8 +132,9 @@ def responseMessage (state : ChatState) (userId : Nat) (message : Message)
     fields := fields ++ [("edit_history", toJson (history.map (topicHistoryNames state allowEmptyTopic)))]
   return Json.mkObj fields
 
-private def readMessage (state : ChatState) (userId id : Nat) : Except ApiError Message := do
-  let some message := state.message? id | throw (ApiError.badRequest "Invalid message(s)")
+private def checkReadableMessage (state : ChatState) (userId : Nat) (message? : Option Message) :
+    Except ApiError Message := do
+  let some message := message? | throw (ApiError.badRequest "Invalid message(s)")
   unless state.canReadMessage userId message do
     throw (ApiError.badRequest "Invalid message(s)")
   return message
@@ -173,32 +174,34 @@ private def canPost (state : ChatState) (user : User) (channel : Channel) (now :
   unless allowed && groupPermission user channel.settings "can_send_message_group" true do
     throw (ApiError.forbidden "You do not have permission to send messages to this channel")
 
-private def canCreateTopic (state : ChatState) (user : User) (channel : Channel)
-    (topic : String) : Except ApiError Unit := do
-  unless groupPermission user channel.settings "can_create_topic_group" true do
-    let topicExists := state.messages.any fun message =>
-      message.channelId? == some channel.id && message.topic.toLower == topic.toLower &&
-        state.canReadMessage user.id message
-    unless topicExists do
-      throw (ApiError.forbidden "You do not have permission to create a topic in this channel")
+private def canCreateTopicInDb (db : DbConn) (state : ChatState) (user : User)
+    (channel : Channel) (topic : String) : Async (Except ApiError Unit) := do
+  if groupPermission user channel.settings "can_create_topic_group" true then
+    return .ok ()
+  let fullHistory := !channel.isPrivate || channel.historyPublicToSubscribers
+  let startId := (state.subscription? user.id channel.id).map (·.historyStartId)
+  let existsTopic ← Db.checkTopicExists db channel.id topic fullHistory user.id startId
+  if existsTopic then return .ok ()
+  return .error (ApiError.forbidden "You do not have permission to create a topic in this channel")
 
-private def requestRecipient (state : ChatState) (req : Request) (user : User) (now : Nat) :
-    Except ApiError (Recipient × String) := do
+private def requestRecipientInDb (db : DbConn) (state : ChatState) (req : Request)
+    (user : User) (now : Nat) : Async (Except ApiError (Recipient × String)) := do
   match req.string "type" with
   | "stream" | "channel" =>
     let raw ← match req.param "stream_id", req.json "to" with
       | some channelId, _ => pure channelId
-      | none, some (.arr values) => do
-        let #[value] := values | throw (ApiError.badRequest "Expected one channel recipient")
-        pure (value.getStr?.toOption.getD (value.getNat?.toOption.map toString |>.getD ""))
+      | none, some (.arr values) =>
+        match values with
+        | #[value] => pure (value.getStr?.toOption.getD (value.getNat?.toOption.map toString |>.getD ""))
+        | _ => return .error (ApiError.badRequest "Expected one channel recipient")
       | none, some (.str name) => pure name
       | none, _ => pure (req.string "to")
-    let some channel := channelForIdentifier state raw | throw (ApiError.badRequest "Invalid channel")
-    canPost state user channel now
+    let some channel := channelForIdentifier state raw | return .error (ApiError.badRequest "Invalid channel")
+    if let .error err := canPost state user channel now then return .error err
     let topic := normalizeTopic state ((req.param "topic" <|> req.param "subject").getD "")
-    topicValid state channel topic
-    canCreateTopic state user channel topic
-    return (.channel channel.id, topic)
+    if let .error err := topicValid state channel topic then return .error err
+    if let .error err := ← canCreateTopicInDb db state user channel topic then return .error err
+    return .ok (.channel channel.id, topic)
   | "private" | "direct" =>
     let raw := req.string "to"
     let names : Array String := match req.json "to" with
@@ -206,15 +209,19 @@ private def requestRecipient (state : ChatState) (req : Request) (user : User) (
         value.getStr?.toOption.getD ((value.getNat?.toOption.map toString).getD "")
       | some (.str value) => (value.splitOn ",").toArray
       | _ => (raw.splitOn ",").toArray
-    require (!names.isEmpty && !names.any (·.trimAscii.isEmpty)) "Message must have recipients"
-    require (names.size <= 100) "Too many direct message recipients"
-    let ids ← names.mapM fun name => do
-      let some recipient := userForIdentifier state name.trimAscii.toString |
-        throw (ApiError.badRequest s!"Invalid recipient: {name}")
-      require recipient.active s!"Invalid recipient: {name}"
-      return recipient.id
-    return (.direct (sortedUnique (ids.push user.id)), "")
-  | _ => throw (ApiError.badRequest "Invalid message type")
+    if names.isEmpty || names.any (·.trimAscii.isEmpty) then
+      return .error (ApiError.badRequest "Message must have recipients")
+    if names.size > 100 then
+      return .error (ApiError.badRequest "Too many direct message recipients")
+    let mut ids : Array Nat := #[]
+    for name in names do
+      let some recipient := userForIdentifier state name.trimAscii.toString
+        | return .error (ApiError.badRequest s!"Invalid recipient: {name}")
+      unless recipient.active do
+        return .error (ApiError.badRequest s!"Invalid recipient: {name}")
+      ids := ids.push recipient.id
+    return .ok (.direct (sortedUnique (ids.push user.id)), "")
+  | _ => return .error (ApiError.badRequest "Invalid message type")
 
 private def mentionFlags (message : Message) (userId : Nat) (html : String) : Array String := Id.run do
   let mut flags := #[]
@@ -246,48 +253,56 @@ private def deliveryEvent (state : ChatState) (message : Message) (userId : Nat)
   { data := Json.mkObj fields, audience := some #[userId], localQueueId := queueId }
 
 /-- Validate immediate and scheduled submissions with the same access and topic rules. -/
-def validateSubmission (state : ChatState) (req : Request) (userId now : Nat) :
-    Except ApiError (User × Recipient × String × String) := do
+def validateSubmissionInDb (db : DbConn) (state : ChatState) (req : Request) (userId now : Nat) :
+    Async (Except ApiError (User × Recipient × String × String)) := do
   let content := req.string "content"
-  contentValid content
-  let user ← (state.user? userId).filter (·.active) |>.orApiError ApiError.unauthorized
-  let (recipient, topic) ← requestRecipient state req user now
-  return (user, recipient, topic, content)
+  if let .error err := contentValid content then return .error err
+  let some user := (state.user? userId).filter (·.active) | return .error ApiError.unauthorized
+  match ← requestRecipientInDb db state req user now with
+  | .error err => return .error err
+  | .ok (recipient, topic) => return .ok (user, recipient, topic, content)
 
-/-- Append a message and its live events to a state being committed by the caller. -/
-def submit (state : ChatState) (req : Request) (userId timestamp : Nat) (readBySender : Bool := true) :
-    Except ApiError (Nat × ChatState × Array PendingEvent) := do
-  let (user, recipient, topic, content) ← validateSubmission state req userId timestamp
-  let message : Message := {
-    id := state.nextMessageId
+/-- Persist a new message with pre-rendered HTML and return its ID and live events. -/
+def submitInDb (db : DbConn) (req : Request) (userId timestamp : Nat) (readBySender : Bool := true) :
+    Async (Except ApiError (Nat × Array PendingEvent)) := do
+  let mut ctx ← Db.loadCoreContext db userId
+  let (user, recipient, topic, content) ← match ← validateSubmissionInDb db ctx req userId timestamp with
+    | .ok v => pure v
+    | .error err => return .error err
+  if let .channel cid := recipient then
+    if (ctx.channel? cid).any (fun c => c.isPrivate && !c.historyPublicToSubscribers) then
+      ctx := { ctx with subscriptions := ← Db.listSubscriptions db }
+  let msgId ← Db.allocMessageId db
+  let html := renderedContent ctx content
+  let baseMsg : Message := {
+    id := msgId
     senderId := user.id
     recipient
     topic
     content
+    renderedContent := html
     timestamp
     client := req.client
   }
-  let audience := state.messageAudience message
-  let html := renderedContent state content
+  let audience := ctx.messageAudience baseMsg
   let flags := audience.map fun id =>
-    let flags := notificationFlags state message id html
-    let senderMuted := (state.user? id).any (Preferences.mutes · user.id)
+    let flags := notificationFlags ctx baseMsg id html
+    let senderMuted := (ctx.user? id).any (Preferences.mutes · user.id)
     { userId := id, flags := if (id == user.id && readBySender) || senderMuted then flags.push "read"
         else flags : UserMessageFlags }
-  let message := { message with deliveredTo := audience, flags := flags.filter (!·.flags.isEmpty) }
+  let message := { baseMsg with deliveredTo := audience, flags := flags.filter (!·.flags.isEmpty) }
+  Db.upsertMessage db message
   let events := audience.map fun id =>
-    if id == user.id then deliveryEvent state message id (req.param "local_id") (req.param "queue_id")
-    else deliveryEvent state message id
-  let state := { state with
-    messages := state.messages.push message
-    nextMessageId := state.nextMessageId + 1 }
-  return (message.id, state, events)
+    if id == user.id then deliveryEvent ctx message id (req.param "local_id") (req.param "queue_id")
+    else deliveryEvent ctx message id
+  return .ok (message.id, events)
 
 private def send (req : Request) (store : Store) (user : User) : IO ApiResult := do
   let timestamp ← unixSeconds
-  store.modify fun state => do
-    let (messageId, state, events) ← submit state req user.id timestamp
-    return (ok [("id", toJson messageId)], state, events)
+  store.withEventTx fun db => do
+    match ← submitInDb db req user.id timestamp with
+    | .error err => return .error err
+    | .ok (messageId, events) => return .ok (ok [("id", toJson messageId)], events)
 
 private structure Term where
   operator : String
@@ -357,6 +372,13 @@ private def searchWords (value : String) : List String :=
   if value.startsWith "\"" && value.endsWith "\"" then
     [(value.drop 1 |>.dropEnd 1).toString]
   else (value.splitOn " ").filter (!·.isEmpty)
+
+private def ftsQueryText (raw : String) : Option String :=
+  let stripped := if raw.startsWith "\"" && raw.endsWith "\"" then
+      (raw.drop 1 |>.dropEnd 1).toString
+    else raw
+  let trimmed := stripped.trimAscii.toString
+  if !trimmed.isEmpty && trimmed.toList.any Char.isAlphanum then some trimmed else none
 
 private def termMatches (state : ChatState) (userId : Nat) (message : Message) (term : Term) : Bool :=
   let text := operandText term.operand
@@ -433,15 +455,87 @@ private def isSharedHistory (terms : Array Term) : Bool :=
   terms.any fun term =>
     !term.negated && ["channel", "channels", "stream", "streams", "with"].contains term.operator
 
-private def matching (state : ChatState) (user : User) (terms : Array Term) : Array Message :=
+private def findPositiveTerm (terms : Array Term) (ops : List String) : Option Term :=
+  terms.find? fun t => !t.negated && ops.contains t.operator
+
+/-- Push narrow selectivity into PostgreSQL indexes and GIN FTS before applying exact
+Zulip visibility and narrow semantics in Lean. -/
+private def queryMatchingInDb (db : DbConn) (ctx : ChatState) (user : User) (terms : Array Term) :
+    Async (ChatState × Array Message) := do
+  -- Resolve any `with` reference message IDs so `termMatches` can inspect them.
+  let withIds := terms.filterMap fun t =>
+    if t.operator == "with" then (operandText t.operand).toNat? else none
+  let withTargets ← if withIds.isEmpty then pure #[] else Db.listMessagesByIds db (sortedUnique withIds)
+  let ctx := { ctx with messages := withTargets }
+
+  let candidates ←
+    if let some idTerm := findPositiveTerm terms ["id"] then
+      match (operandText idTerm.operand).toNat? with
+      | some id =>
+        match ← Db.getMessageById db id with
+        | some m => pure #[m]
+        | none => pure #[]
+      | none => pure #[]
+    else if let some chTerm := findPositiveTerm terms ["channel", "stream"] then
+      match channelForIdentifier ctx (operandText chTerm.operand) with
+      | none => pure #[]
+      | some ch =>
+        if let some topicTerm := findPositiveTerm terms ["topic", "subject"] then
+          Db.listMessagesByChannelTopic db ch.id (normalizeTopic ctx (operandText topicTerm.operand))
+        else if let some searchTerm := findPositiveTerm terms ["search", ""] then
+          match ftsQueryText (operandText searchTerm.operand) with
+          | some q => Db.listMessagesSearchChannel db ch.id q
+          | none => Db.listMessagesByChannel db ch.id
+        else
+          Db.listMessagesByChannel db ch.id
+    else if let some withTerm := findPositiveTerm terms ["with"] then
+      match (operandText withTerm.operand).toNat?.bind (fun id => withTargets.find? (·.id == id)) with
+      | none => pure #[]
+      | some target =>
+        match target.recipient with
+        | .channel cid => Db.listMessagesByChannelTopic db cid target.topic
+        | .direct _ => Db.listMessagesDirectForUser db user.id
+    else if let some searchTerm := findPositiveTerm terms ["search", ""] then
+      match ftsQueryText (operandText searchTerm.operand) with
+      | some q => Db.listMessagesSearch db q
+      | none => Db.listMessagesForUser db user.id
+    else if (findPositiveTerm terms ["dm", "pm-with", "dm-including", "group-pm-with"]).isSome ||
+        terms.any (fun t => !t.negated && t.operator == "is" &&
+          ["dm", "private", "group-dm"].contains (operandText t.operand)) then
+      Db.listMessagesDirectForUser db user.id
+    else if let some channelsTerm := findPositiveTerm terms ["channels", "streams"] then
+      let kind := operandText channelsTerm.operand
+      let matchingIds := (ctx.channels.filter fun ch =>
+        match kind with
+        | "public" => !ch.isPrivate
+        | "web-public" => ch.isWebPublic
+        | "subscribed" => ch.subscribers.contains user.id
+        | _ => false).map (·.id)
+      Db.listMessagesByChannelIds db matchingIds
+    else if let some senderTerm := findPositiveTerm terms ["sender", "from"] then
+      let text := operandText senderTerm.operand
+      let sid? := if text == "me" then some user.id else (userForIdentifier ctx text).map (·.id)
+      match sid? with
+      | some sid => Db.listMessagesBySender db sid
+      | none => pure #[]
+    else if let some dateTerm := findPositiveTerm terms ["date"] then
+      match parseDate (operandText dateTerm.operand) with
+      | some startTs => Db.listMessagesByTimeRange db startTs (startTs + 86400)
+      | none => pure #[]
+    else if terms.any (fun t => !t.negated && t.operator == "has" && operandText t.operand == "reaction") then
+      Db.listMessagesWithReactions db
+    else
+      Db.listMessagesForUser db user.id
+
   let shared := isSharedHistory terms
-  state.messages.filter (fun message =>
-    state.canReadMessage user.id message &&
+  let filtered := candidates.filter (fun message =>
+    ctx.canReadMessage user.id message &&
       (shared || isDelivered message user.id || !(message.flagsFor user.id).isEmpty) &&
-      (!message.channelId?.any (fun id => (state.channel? id).any (·.isArchived)) ||
+      (!message.channelId?.any (fun id => (ctx.channel? id).any (·.isArchived)) ||
         terms.any (fun term => ["channel", "stream", "with", "id"].contains term.operator)) &&
-      terms.all (termMatches state user.id message))
+      terms.all (termMatches ctx user.id message))
     |>.qsort (·.id < ·.id)
+  return (ctx, filtered)
 
 private structure Window where
   messages : Array Message
@@ -509,62 +603,91 @@ private def searchHighlights (state : ChatState) (terms : Array Term) (message :
   let words := terms.toList.flatMap fun term =>
     if !term.negated && (term.operator == "search" || term.operator.isEmpty) then
       searchWords (operandText term.operand) else []
-  [("match_content", toJson (highlightText (renderedContent state message.content) words)),
+  [("match_content", toJson (highlightText (messageHtml state message) words)),
    ("match_subject", toJson (highlightText (Markdown.escapeHtml (displayTopic state allowEmpty message.topic)) words))]
 
 private def includeMarkdown (req : Request) : Bool :=
   (req.param "apply_markdown").isNone || req.bool "apply_markdown"
 
-private def get (req : Request) (state : ChatState) (user : User) (id : Nat) : ApiResult := do
-  let message ← readMessage state user.id id
-  return ok [("message", responseMessage state user.id message (includeMarkdown req) (req.bool "allow_empty_topic_name"))]
+private def get (req : Request) (store : Store) (user : User) (id : Nat) : IO ApiResult :=
+  store.withRead fun db => do
+    let ctx ← Db.loadCoreContext db user.id
+    let msg? ← Db.getMessageById db id
+    match checkReadableMessage ctx user.id msg? with
+    | .error err => return .error err
+    | .ok message =>
+      return .ok (ok [("message", responseMessage ctx user.id message (includeMarkdown req) (req.bool "allow_empty_topic_name"))])
 
-private def list (req : Request) (state : ChatState) (user : User) : ApiResult := do
-  let terms ← narrowTerms req
+private def list (req : Request) (store : Store) (user : User) : IO ApiResult := do
+  let terms ← match narrowTerms req with
+    | .ok t => pure t | .error err => return .error err
   let allowEmpty := req.bool "allow_empty_topic_name"
-  let matched := matching state user terms
   let forIds := (req.param "message_ids").isSome
-  let window ← if forIds then do
-    let ids ← (req.get "message_ids" : Option (Array Nat)).orApiError (ApiError.badRequest "Invalid message_ids")
-    require (ids.size <= 5000) "Too many message IDs"
-    let matched := if terms.isEmpty then
-        state.messages.filter (state.canReadMessage user.id) |>.qsort (·.id < ·.id)
-      else matched
-    pure {
-      messages := matched.filter (fun message => ids.contains message.id)
-      anchor := 0
-      foundAnchor := false
-      foundOldest := false
-      foundNewest := false
-    }
-  else getWindow state req user matched
-  let messages := window.messages.map fun message =>
-    let wire := responseMessage state user.id message (includeMarkdown req) allowEmpty
-    if terms.any (fun term => term.operator == "search" && !term.negated) then
-      (searchHighlights state terms message allowEmpty).foldl (fun wire (key, value) =>
-        setField wire key value) wire
-    else wire
-  let fields := [("messages", toJson messages), ("found_anchor", toJson window.foundAnchor),
-    ("found_newest", toJson window.foundNewest), ("found_oldest", toJson window.foundOldest),
-    ("history_limited", toJson false)]
-  return ok (if forIds then fields else fields ++ [("anchor", toJson window.anchor)])
+  store.withRead fun db => do
+    let ctx ← Db.loadCoreContext db user.id
+    let (ctx, window) ← if forIds then
+        let some ids := (req.get "message_ids" : Option (Array Nat))
+          | return .error (ApiError.badRequest "Invalid message_ids")
+        if ids.size > 5000 then return .error (ApiError.badRequest "Too many message IDs")
+        let withIds := terms.filterMap fun t =>
+          if t.operator == "with" then (operandText t.operand).toNat? else none
+        let withTargets ← if withIds.isEmpty then pure #[] else Db.listMessagesByIds db (sortedUnique withIds)
+        let ctx := { ctx with messages := withTargets }
+        let byIds ← Db.listMessagesByIds db (sortedUnique ids)
+        let matched := if terms.isEmpty then
+            byIds.filter (ctx.canReadMessage user.id)
+          else
+            let shared := isSharedHistory terms
+            byIds.filter fun message =>
+              ctx.canReadMessage user.id message &&
+                (shared || isDelivered message user.id || !(message.flagsFor user.id).isEmpty) &&
+                (!message.channelId?.any (fun id => (ctx.channel? id).any (·.isArchived)) ||
+                  terms.any (fun term => ["channel", "stream", "with", "id"].contains term.operator)) &&
+                terms.all (termMatches ctx user.id message)
+        pure (ctx, {
+          messages := matched.qsort (·.id < ·.id)
+          anchor := 0
+          foundAnchor := false
+          foundOldest := false
+          foundNewest := false
+        })
+      else
+        let (ctx, matched) ← queryMatchingInDb db ctx user terms
+        match getWindow ctx req user matched with
+        | .error err => return .error err
+        | .ok w => pure (ctx, w)
+    let messages := window.messages.map fun message =>
+      let wire := responseMessage ctx user.id message (includeMarkdown req) allowEmpty
+      if terms.any (fun term => term.operator == "search" && !term.negated) then
+        (searchHighlights ctx terms message allowEmpty).foldl (fun wire (key, value) =>
+          setField wire key value) wire
+      else wire
+    let fields := [("messages", toJson messages), ("found_anchor", toJson window.foundAnchor),
+      ("found_newest", toJson window.foundNewest), ("found_oldest", toJson window.foundOldest),
+      ("history_limited", toJson false)]
+    return .ok (ok (if forIds then fields else fields ++ [("anchor", toJson window.anchor)]))
 
-private def matchesNarrow (req : Request) (state : ChatState) (user : User) : ApiResult := do
-  let terms ← narrowTerms req
-  let ids ← ((req.get "msg_ids" <|> req.get "message_ids") : Option (Array Nat)).orApiError
-    (ApiError.badRequest "Invalid msg_ids")
-  let messages := ids.filterMap fun id => do
-    let message ← (readMessage state user.id id).toOption
-    if terms.all (termMatches state user.id message) then
-      some (toString id, Json.mkObj (searchHighlights state terms message true))
-    else none
-  return ok [("messages", Json.mkObj messages.toList)]
+private def matchesNarrow (req : Request) (store : Store) (user : User) : IO ApiResult := do
+  let terms ← match narrowTerms req with
+    | .ok t => pure t | .error err => return .error err
+  let some ids := ((req.get "msg_ids" <|> req.get "message_ids") : Option (Array Nat))
+    | return .error (ApiError.badRequest "Invalid msg_ids")
+  store.withRead fun db => do
+    let ctx ← Db.loadCoreContext db user.id
+    let withIds := terms.filterMap fun t =>
+      if t.operator == "with" then (operandText t.operand).toNat? else none
+    let allIds := sortedUnique (ids ++ withIds)
+    let fetched ← Db.listMessagesByIds db allIds
+    let ctx := { ctx with messages := fetched }
+    let messages := ids.filterMap fun id => do
+      let message ← (checkReadableMessage ctx user.id (fetched.find? (·.id == id))).toOption
+      if terms.all (termMatches ctx user.id message) then
+        some (toString id, Json.mkObj (searchHighlights ctx terms message true))
+      else none
+    return .ok (ok [("messages", Json.mkObj messages.toList)])
 
 private def activeUser (state : ChatState) (id : Nat) : Except ApiError User :=
   (state.user? id).filter (·.active) |>.orApiError ApiError.unauthorized
-
-private def replaceMessage (state : ChatState) (message : Message) : ChatState :=
-  { state with messages := state.messages.map (fun old => if old.id == message.id then message else old) }
 
 private def deletionEvent (message : Message) (audience : Array Nat) : PendingEvent :=
   let channelFields := match message.recipient with
@@ -576,7 +699,7 @@ private def deletionEvent (message : Message) (audience : Array Nat) : PendingEv
 
 private def updateHistory (state : ChatState) (before after : Message) (userId timestamp : Nat) : Json :=
   let contentFields := if before.content == after.content then [] else
-    [("prev_content", toJson before.content), ("prev_rendered_content", toJson (renderedContent state before.content))]
+    [("prev_content", toJson before.content), ("prev_rendered_content", toJson (messageHtml state before))]
   let topicFields := if before.topic == after.topic then [] else
     [("prev_topic", toJson before.topic), ("topic", toJson after.topic)]
   let streamFields := if before.channelId? == after.channelId? then [] else
@@ -600,7 +723,7 @@ private def withEditedMessage (state : ChatState) (before : Message) (recipient 
   if before.content != content then
     let rendered := renderedContent state content
     let audience := (state.messageAudience after).filter (isDelivered after)
-    after := { after with lastEditTimestamp := some timestamp }
+    after := { after with renderedContent := rendered, lastEditTimestamp := some timestamp }
     for userId in audience do
       let keep := after.flagsFor userId |>.filter (fun flag =>
         !["mentioned", "wildcard_mentioned", "stream_wildcard_mentioned", "topic_wildcard_mentioned",
@@ -616,8 +739,8 @@ private def editEvent (state : ChatState) (before after : Message) (userId edito
     [("stream_id", toJson id), ("stream_name", toJson ((state.channel? id).map (·.name) |>.getD "")),
       ("orig_subject", toJson before.topic)]
   let contentFields := if before.content == after.content then [] else
-    [("orig_content", toJson before.content), ("orig_rendered_content", toJson (renderedContent state before.content)),
-      ("content", toJson after.content), ("rendered_content", toJson (renderedContent state after.content)),
+    [("orig_content", toJson before.content), ("orig_rendered_content", toJson (messageHtml state before)),
+      ("content", toJson after.content), ("rendered_content", toJson (messageHtml state after)),
       ("is_me_message", toJson (isMe after.content))]
   let topicFields := if before.topic == after.topic then [] else
     [("subject", toJson after.topic), ("topic", toJson after.topic), ("topic_links", Json.arr #[])]
@@ -632,52 +755,72 @@ private def editEvent (state : ChatState) (before after : Message) (userId edito
 
 private def edit (req : Request) (store : Store) (authenticated : User) (id : Nat) : IO ApiResult := do
   let timestamp ← unixSeconds
-  store.modify fun state => do
-    let user ← activeUser state authenticated.id
-    let old ← readMessage state user.id id
+  store.withEventTx fun db => do
+    let mut state ← Db.loadCoreContext db authenticated.id
+    let user ← match activeUser state authenticated.id with
+      | .ok u => pure u | .error err => return .error err
+    let old? ← Db.getMessageForUpdate db id
+    let old ← match checkReadableMessage state user.id old? with
+      | .ok m => pure m | .error err => return .error err
     let content := (req.param "content").getD old.content
     let topic := ((req.param "topic" <|> req.param "subject").map (normalizeTopic state)).getD old.topic
     let mode := (req.param "propagate_mode").getD "change_one"
-    require (["change_one", "change_later", "change_all"].contains mode) "Invalid propagate_mode"
+    unless ["change_one", "change_later", "change_all"].contains mode do
+      return .error (ApiError.badRequest "Invalid propagate_mode")
     let mut recipient := old.recipient
     if (req.param "content").isSome then
       unless old.senderId == user.id do
-        throw (ApiError.forbidden "You do not have permission to edit this message")
-      contentValid content
+        return .error (ApiError.forbidden "You do not have permission to edit this message")
+      if let .error err := contentValid content then return .error err
     if let some channelId := old.channelId? then
-      let channel ← (state.channel? channelId).orApiError (ApiError.badRequest "Invalid channel")
+      let some channel := state.channel? channelId | return .error (ApiError.badRequest "Invalid channel")
       if let some target := req.param "stream_id" then
-        let channelId ← target.toNat?.orApiError (ApiError.badRequest "Invalid channel")
-        let destination ← (state.channel? channelId).orApiError (ApiError.badRequest "Invalid channel")
-        canPost state user destination timestamp
-        topicValid state destination topic
-        canCreateTopic state user destination topic
-        if channelId != channel.id then
+        let some destId := target.toNat? | return .error (ApiError.badRequest "Invalid channel")
+        let some destination := state.channel? destId | return .error (ApiError.badRequest "Invalid channel")
+        if let .error err := canPost state user destination timestamp then return .error err
+        if let .error err := topicValid state destination topic then return .error err
+        if let .error err := ← canCreateTopicInDb db state user destination topic then return .error err
+        if destId != channel.id then
           unless groupPermission user channel.settings "can_move_messages_out_of_channel_group"
               (user.isModerator || old.senderId == user.id) &&
             groupPermission user destination.settings "can_move_messages_within_channel_group" (!user.isGuest) do
-            throw (ApiError.forbidden "You do not have permission to move messages between channels")
-        recipient := .channel channelId
+            return .error (ApiError.forbidden "You do not have permission to move messages between channels")
+        recipient := .channel destId
       if topic != old.topic then
         if recipient == old.recipient then
-          topicValid state channel topic
-          canCreateTopic state user channel topic
+          if let .error err := topicValid state channel topic then return .error err
+          if let .error err := ← canCreateTopicInDb db state user channel topic then return .error err
         unless groupPermission user channel.settings "can_move_messages_within_channel_group" (!user.isGuest) do
-          throw (ApiError.forbidden "You do not have permission to move messages in this channel")
+          return .error (ApiError.forbidden "You do not have permission to move messages in this channel")
     else
-      require ((req.param "stream_id").isNone && topic.isEmpty) "Cannot move a direct message"
+      unless (req.param "stream_id").isNone && topic.isEmpty do
+        return .error (ApiError.badRequest "Cannot move a direct message")
     let moving := topic != old.topic || recipient != old.recipient
     let editing := content != old.content
-    let moveFromHere (message : Message) :=
-      moving && state.canReadMessage user.id message && conversation old message &&
-        (mode == "change_all" || (mode == "change_later" && message.id >= id))
-    let affected := state.messages.filter fun message =>
-      (message.id == id && (moving || editing)) || moveFromHere message
-    if affected.isEmpty then return (ok [], state, #[])
+    if !moving && !editing then return .ok (ok [], #[])
+    -- Load all subscriptions if either old or new channel is private with restricted history.
+    let needsAllSubs := [old.channelId?, match recipient with | .channel cid => some cid | .direct _ => none].any fun cid? =>
+      cid?.bind state.channel? |>.any (fun c => c.isPrivate && !c.historyPublicToSubscribers)
+    if needsAllSubs then
+      state := { state with subscriptions := ← Db.listSubscriptions db }
+    let affected ←
+      if moving && mode != "change_one" then
+        match old.channelId? with
+        | some cid =>
+          let topicMsgs ← Db.listMessagesByChannelTopic db cid old.topic
+          pure (topicMsgs.filter fun message =>
+            message.id == id ||
+              (state.canReadMessage user.id message && conversation old message &&
+                (mode == "change_all" || (mode == "change_later" && message.id >= id))))
+        | none => pure #[old]
+      else pure #[old]
+    if affected.isEmpty then return .ok (ok [], #[])
     let affectedIds := affected.map (·.id)
     let updated := affected.map fun message =>
       let content := if message.id == id then content else message.content
       withEditedMessage state message recipient topic content timestamp user.id
+    for m in updated do
+      Db.upsertMessage db m
     let anchor := (updated.find? (·.id == id)).getD old
     let oldAudience := state.messageAudience old
     let newAudience := state.messageAudience anchor
@@ -689,60 +832,69 @@ private def edit (req : Request) (store : Store) (authenticated : User) (id : Na
       events := events ++ affected.map (deletionEvent · removed)
     for userId in added do
       events := events ++ updated.map (deliveryEvent state · userId)
-    let state := updated.foldl replaceMessage state
-    return (ok [], state, events)
+    return .ok (ok [], events)
 
 private def delete (store : Store) (authenticated : User) (id : Nat) : IO ApiResult :=
-  store.modify fun state => do
-    let user ← activeUser state authenticated.id
-    let message ← readMessage state user.id id
+  store.withEventTx fun db => do
+    let mut state ← Db.loadCoreContext db authenticated.id
+    let user ← match activeUser state authenticated.id with
+      | .ok u => pure u | .error err => return .error err
+    let msg? ← Db.getMessageForUpdate db id
+    let message ← match checkReadableMessage state user.id msg? with
+      | .ok m => pure m | .error err => return .error err
     let own := user.id == message.senderId
     let settings := (message.channelId?.bind state.channel?).map (·.settings) |>.getD state.realmSettings
     let allowed := if own then groupPermission user settings "can_delete_own_message_group" true
       else groupPermission user settings "can_delete_any_message_group" user.isModerator
     unless allowed do
-      throw (ApiError.forbidden "You do not have permission to delete this message")
+      return .error (ApiError.forbidden "You do not have permission to delete this message")
+    if message.channelId?.bind state.channel? |>.any (fun c => c.isPrivate && !c.historyPublicToSubscribers) then
+      state := { state with subscriptions := ← Db.listSubscriptions db }
     let audience := state.messageAudience message
-    let state := { state with messages := state.messages.filter (·.id != id) }
-    return (ok [], state, #[deletionEvent message audience])
+    Db.deleteMessage db id
+    return .ok (ok [], #[deletionEvent message audience])
 
 private def historySnapshot (state : ChatState) (allowEmpty : Bool) (content topic : String)
     (userId timestamp : Nat) : Json :=
   Json.mkObj [("content", toJson content), ("rendered_content", toJson (renderedContent state content)),
     ("topic", toJson (displayTopic state allowEmpty topic)), ("user_id", toJson userId), ("timestamp", toJson timestamp)]
 
-private def history (req : Request) (state : ChatState) (user : User) (id : Nat) : ApiResult := do
-  let message ← readMessage state user.id id
-  let allowEmpty := req.bool "allow_empty_topic_name"
-  let mut content := message.content
-  let mut topic := message.topic
-  let mut records := []
-  let rawHistory := visibleHistory state user.id message
-  for entry in rawHistory do
-    let userId := (jget entry "user_id").getD message.senderId
-    let timestamp := (jget entry "timestamp").getD message.timestamp
-    let mut record := historySnapshot state allowEmpty content topic userId timestamp
-    if let some (previous : String) := jget entry "prev_content" then
-      let previousRendered := renderedContent state previous
-      let diff := "<div class=\"previous-message\">" ++ previousRendered ++ "</div>" ++
-        "<div class=\"edited-message\">" ++ renderedContent state content ++ "</div>"
-      record := setField (setField (setField record "prev_content" (toJson previous))
-        "prev_rendered_content" (toJson previousRendered)) "content_html_diff" (toJson diff)
-      content := previous
-    if let some (previous : String) := jget entry "prev_topic" then
-      record := setField record "prev_topic" (toJson (displayTopic state allowEmpty previous))
-      topic := previous
-    for key in ["stream", "prev_stream"] do
-      if let .ok value := entry.getObjVal? key then
-        record := setField record key value
-    records := record :: records
-  if rawHistory.size == message.editHistory.size then
-    let original := historySnapshot state allowEmpty content topic message.senderId message.timestamp
-    records := original :: records
-  else if records.isEmpty then
-    records := [historySnapshot state allowEmpty content topic message.senderId
-      (message.lastMovedTimestamp.getD message.timestamp)]
-  return ok [("message_history", toJson records)]
+private def history (req : Request) (store : Store) (user : User) (id : Nat) : IO ApiResult :=
+  store.withRead fun db => do
+    let state ← Db.loadCoreContext db user.id
+    let msg? ← Db.getMessageById db id
+    let message ← match checkReadableMessage state user.id msg? with
+      | .ok m => pure m | .error err => return .error err
+    let allowEmpty := req.bool "allow_empty_topic_name"
+    let mut content := message.content
+    let mut topic := message.topic
+    let mut records := []
+    let rawHistory := visibleHistory state user.id message
+    for entry in rawHistory do
+      let userId := (jget entry "user_id").getD message.senderId
+      let timestamp := (jget entry "timestamp").getD message.timestamp
+      let mut record := historySnapshot state allowEmpty content topic userId timestamp
+      if let some (previous : String) := jget entry "prev_content" then
+        let previousRendered := renderedContent state previous
+        let diff := "<div class=\"previous-message\">" ++ previousRendered ++ "</div>" ++
+          "<div class=\"edited-message\">" ++ renderedContent state content ++ "</div>"
+        record := setField (setField (setField record "prev_content" (toJson previous))
+          "prev_rendered_content" (toJson previousRendered)) "content_html_diff" (toJson diff)
+        content := previous
+      if let some (previous : String) := jget entry "prev_topic" then
+        record := setField record "prev_topic" (toJson (displayTopic state allowEmpty previous))
+        topic := previous
+      for key in ["stream", "prev_stream"] do
+        if let .ok value := entry.getObjVal? key then
+          record := setField record key value
+      records := record :: records
+    if rawHistory.size == message.editHistory.size then
+      let original := historySnapshot state allowEmpty content topic message.senderId message.timestamp
+      records := original :: records
+    else if records.isEmpty then
+      records := [historySnapshot state allowEmpty content topic message.senderId
+        (message.lastMovedTimestamp.getD message.timestamp)]
+    return .ok (ok [("message_history", toJson records)])
 
 private def validUnicodeCode (code : String) : Bool :=
   !code.isEmpty && code.length <= 96 && (code.splitOn "-").all fun part =>
@@ -750,35 +902,48 @@ private def validUnicodeCode (code : String) : Bool :=
 
 private def reaction (req : Request) (store : Store) (authenticated : User) (id : Nat)
     (add : Bool) : IO ApiResult :=
-  store.modify fun state => do
-    let user ← activeUser state authenticated.id
-    let message ← readMessage state user.id id
+  store.withEventTx fun db => do
+    let mut state ← Db.loadCoreContext db authenticated.id
+    let user ← match activeUser state authenticated.id with
+      | .ok u => pure u | .error err => return .error err
+    let msg? ← Db.getMessageForUpdate db id
+    let message ← match checkReadableMessage state user.id msg? with
+      | .ok m => pure m | .error err => return .error err
     let name := req.string "emoji_name"
-    require (!name.isEmpty && name.length <= 100) "Invalid emoji name"
+    unless !name.isEmpty && name.length <= 100 do return .error (ApiError.badRequest "Invalid emoji name")
     let kind := (req.param "reaction_type").getD "unicode_emoji"
-    require (["unicode_emoji", "zulip_extra_emoji", "realm_emoji"].contains kind) "Invalid reaction type"
+    unless ["unicode_emoji", "zulip_extra_emoji", "realm_emoji"].contains kind do
+      return .error (ApiError.badRequest "Invalid reaction type")
     let knownCode := (Markdown.emoji name).map Prod.fst
     let matchesReaction (entry : Reaction) :=
       entry.userId == user.id && entry.reactionType == kind &&
         (if let some code := req.param "emoji_code" <|> knownCode then entry.emojiCode == code
          else entry.emojiName == name)
     let existing := message.reactions.find? matchesReaction
-    let entry ← if add then do
-      if existing.isSome then
-        throw { code := "REACTION_ALREADY_EXISTS", msg := "Reaction already exists." }
-      let code ← (req.param "emoji_code" <|> knownCode).orApiError (ApiError.badRequest "Invalid emoji name")
-      let valid := match kind with
-        | "unicode_emoji" => validUnicodeCode code
-        | "zulip_extra_emoji" => code == "zulip"
-        | _ => code.toNat?.isSome
-      require valid "Invalid emoji code"
-      pure { userId := user.id, emojiName := name, emojiCode := code, reactionType := kind }
-    else existing.orApiError (ApiError.badRequest "Reaction does not exist")
+    let entry ← if add then
+        if existing.isSome then
+          return .error { code := "REACTION_ALREADY_EXISTS", msg := "Reaction already exists." }
+        let some code := req.param "emoji_code" <|> knownCode
+          | return .error (ApiError.badRequest "Invalid emoji name")
+        let valid := match kind with
+          | "unicode_emoji" => validUnicodeCode code
+          | "zulip_extra_emoji" => code == "zulip"
+          | _ => code.toNat?.isSome
+        unless valid do return .error (ApiError.badRequest "Invalid emoji code")
+        pure { userId := user.id, emojiName := name, emojiCode := code, reactionType := kind }
+      else
+        match existing with
+        | some e => pure e
+        | none => return .error (ApiError.badRequest "Reaction does not exist")
     let updated := if add then message.reactions.push entry else message.reactions.filter (!matchesReaction ·)
+    let nextMsg := { message with reactions := updated }
+    Db.upsertMessage db nextMsg
+    if message.channelId?.bind state.channel? |>.any (fun c => c.isPrivate && !c.historyPublicToSubscribers) then
+      state := { state with subscriptions := ← Db.listSubscriptions db }
     let data := (Json.mkObj [("type", toJson "reaction"), ("op", toJson (if add then "add" else "remove")),
       ("message_id", toJson id)]).mergeObj (reactionJson entry)
-    let event := { data, audience := some (state.messageAudience message) : PendingEvent }
-    return (ok [], replaceMessage state { message with reactions := updated }, #[event])
+    let event := { data, audience := some (state.messageAudience nextMsg) : PendingEvent }
+    return .ok (ok [], #[event])
 
 private def messageDetails (state : ChatState) (userId : Nat) (message : Message) : Json :=
   let flags := sharedFlags message userId
@@ -810,14 +975,12 @@ private def flagName (req : Request) : Except ApiError (String × String) := do
   return (flag, operation)
 
 private structure FlagChange where
-  state : ChatState
   changed : Array Message
   ignoredChannels : Array Nat
 
-private def changeFlags (state : ChatState) (userId : Nat) (messages : Array Message)
+private def computeFlagChanges (state : ChatState) (userId : Nat) (messages : Array Message)
     (flag operation : String) : FlagChange := Id.run do
   let add := operation == "add"
-  let mut changes : Std.HashMap Nat Message := {}
   let mut changed := #[]
   let mut ignored := #[]
   for message in messages do
@@ -833,78 +996,116 @@ private def changeFlags (state : ChatState) (userId : Nat) (messages : Array Mes
       let message := if flag == "read" && !add && !isDelivered message userId then
         { message with deliveredTo := message.deliveredTo.push userId } else message
       let message := message.withFlags userId new
-      changes := changes.insert message.id message
       changed := changed.push message
-  let state := { state with messages := state.messages.map (fun message => changes[message.id]?.getD message) }
-  return { state, changed, ignoredChannels := sortedUnique ignored }
+  return { changed, ignoredChannels := sortedUnique ignored }
 
-private def flags (req : Request) (store : Store) (authenticated : User) : IO ApiResult :=
-  store.modify fun state => do
-    let user ← activeUser state authenticated.id
-    let (flag, operation) ← flagName req
-    let ids ← (req.get "messages" : Option (Array Nat)).orApiError (ApiError.badRequest "Invalid messages")
-    require (ids.size <= 5000) "Too many message IDs"
-    let messages := (sortedUnique ids).filterMap fun id => (readMessage state user.id id).toOption
-    let change := changeFlags state user.id messages flag operation
-    return (ok [("messages", toJson ids), ("ignored_because_not_subscribed_channels", toJson change.ignoredChannels)],
-      change.state, flagEvent change.state user.id change.changed flag operation)
+private def flags (req : Request) (store : Store) (authenticated : User) : IO ApiResult := do
+  let (flag, operation) ← match flagName req with
+    | .ok pair => pure pair | .error err => return .error err
+  let some ids := (req.get "messages" : Option (Array Nat))
+    | return .error (ApiError.badRequest "Invalid messages")
+  if ids.size > 5000 then return .error (ApiError.badRequest "Too many message IDs")
+  store.withEventTx fun db => do
+    let state ← Db.loadCoreContext db authenticated.id
+    let user ← match activeUser state authenticated.id with
+      | .ok u => pure u | .error err => return .error err
+    let fetched ← Db.listMessagesByIds db (sortedUnique ids)
+    let messages := fetched.filter (state.canReadMessage user.id)
+    let change := computeFlagChanges state user.id messages flag operation
+    for m in change.changed do
+      Db.upsertMessage db m
+    return .ok (ok [("messages", toJson ids), ("ignored_because_not_subscribed_channels", toJson change.ignoredChannels)],
+      flagEvent state user.id change.changed flag operation)
 
-private def flagsNarrow (req : Request) (store : Store) (authenticated : User) : IO ApiResult :=
-  store.modify fun state => do
-    let user ← activeUser state authenticated.id
-    let (flag, operation) ← flagName req
-    let terms ← narrowTerms req
-    let window ← getWindow state req user (matching state user terms)
-    let change := changeFlags state user.id window.messages flag operation
+private def flagsNarrow (req : Request) (store : Store) (authenticated : User) : IO ApiResult := do
+  let (flag, operation) ← match flagName req with
+    | .ok pair => pure pair | .error err => return .error err
+  let terms ← match narrowTerms req with
+    | .ok t => pure t | .error err => return .error err
+  store.withEventTx fun db => do
+    let ctx ← Db.loadCoreContext db authenticated.id
+    let user ← match activeUser ctx authenticated.id with
+      | .ok u => pure u | .error err => return .error err
+    let (ctx, matched) ← queryMatchingInDb db ctx user terms
+    let window ← match getWindow ctx req user matched with
+      | .ok w => pure w | .error err => return .error err
+    let change := computeFlagChanges ctx user.id window.messages flag operation
+    for m in change.changed do
+      Db.upsertMessage db m
     let firstId := (window.messages[0]?).map (·.id)
     let lastId := window.messages.back?.map (·.id)
     let data := ok [("processed_count", toJson window.messages.size), ("updated_count", toJson change.changed.size),
       ("first_processed_id", toJson firstId), ("last_processed_id", toJson lastId),
       ("found_oldest", toJson window.foundOldest), ("found_newest", toJson window.foundNewest),
       ("ignored_because_not_subscribed_channels", toJson change.ignoredChannels)]
-    return (data, change.state, flagEvent change.state user.id change.changed flag operation)
+    return .ok (data, flagEvent ctx user.id change.changed flag operation)
 
 private def markRead (req : Request) (store : Store) (authenticated : User) (route : String) :
     IO ApiResult :=
-  store.modify fun state => do
-    let user ← activeUser state authenticated.id
+  store.withEventTx fun db => do
+    let state ← Db.loadCoreContext db authenticated.id
+    let user ← match activeUser state authenticated.id with
+      | .ok u => pure u | .error err => return .error err
     let channelId := req.nat "stream_id"
     let topic := normalizeTopic state ((req.param "topic" <|> req.param "subject").getD "")
-    if route != "mark_all_as_read" then
-      require ((channelId.bind state.channel?).any (state.canReadChannel user.id)) "Invalid channel"
-    let messages := state.messages.filter fun message =>
+    let candidates ←
+      if route == "mark_all_as_read" then
+        Db.listMessagesForUser db user.id
+      else
+        let some cid := channelId | return .error (ApiError.badRequest "Invalid channel")
+        unless (state.channel? cid).any (state.canReadChannel user.id) do
+          return .error (ApiError.badRequest "Invalid channel")
+        if route == "mark_topic_as_read" then
+          Db.listMessagesByChannelTopic db cid topic
+        else
+          Db.listMessagesByChannel db cid
+    let messages := candidates.filter fun message =>
       state.canReadMessage user.id message && isDelivered message user.id &&
-        !((message.flagsFor user.id).contains "read") &&
-        (route == "mark_all_as_read" || message.channelId? == channelId) &&
-        (route != "mark_topic_as_read" || message.topic.toLower == topic.toLower)
-    let change := changeFlags state user.id messages "read" "add"
-    return (ok [("complete", toJson true), ("marked_read", toJson change.changed.size)],
-      change.state, flagEvent change.state user.id change.changed "read" "add")
+        !((message.flagsFor user.id).contains "read")
+    let change := computeFlagChanges state user.id messages "read" "add"
+    for m in change.changed do
+      Db.upsertMessage db m
+    return .ok (ok [("complete", toJson true), ("marked_read", toJson change.changed.size)],
+      flagEvent state user.id change.changed "read" "add")
 
-private def readReceipts (state : ChatState) (user : User) (id : Nat) : ApiResult := do
-  let message ← readMessage state user.id id
-  let users := (sortedUnique message.deliveredTo).filter fun userId =>
-    userId != message.senderId && state.canReadMessage userId message &&
-      (state.user? userId).any (fun receiver => (jget receiver.settings "send_read_receipts").getD true) &&
-      (message.flagsFor userId).contains "read"
-  return ok [("user_ids", toJson users)]
+private def readReceipts (store : Store) (user : User) (id : Nat) : IO ApiResult :=
+  store.withRead fun db => do
+    let mut state ← Db.loadCoreContext db user.id
+    let msg? ← Db.getMessageById db id
+    let message ← match checkReadableMessage state user.id msg? with
+      | .ok m => pure m | .error err => return .error err
+    if message.channelId?.bind state.channel? |>.any (fun c => c.isPrivate && !c.historyPublicToSubscribers) then
+      state := { state with subscriptions := ← Db.listSubscriptions db }
+    let users := (sortedUnique message.deliveredTo).filter fun userId =>
+      userId != message.senderId && state.canReadMessage userId message &&
+        (state.user? userId).any (fun receiver => (jget receiver.settings "send_read_receipts").getD true) &&
+        (message.flagsFor userId).contains "read"
+    return .ok (ok [("user_ids", toJson users)])
 
-private def renderPreview (req : Request) (state : ChatState) : ApiResult := do
+private def renderPreview (req : Request) (store : Store) : IO ApiResult := do
   let content := req.string "content"
-  require (content.length <= 10000) "Message is too long"
-  return ok [("rendered", toJson (renderedContent state content))]
+  if content.length > 10000 then return .error (ApiError.badRequest "Message is too long")
+  let users ← store.withReadIO Db.listUsers
+  return .ok (ok [("rendered", toJson (renderedContent { users } content))])
 
 private def typingEdit (req : Request) (store : Store) (authenticated : User) (id : Nat) : IO ApiResult := do
-  let state ← store.read
-  let result : Except ApiError PendingEvent := do
-    let user ← activeUser state authenticated.id
-    let message ← readMessage state user.id id
-    require (message.senderId == user.id) "You do not have permission to edit this message"
+  let result ← store.withRead fun db => do
+    let mut state ← Db.loadCoreContext db authenticated.id
+    let user ← match activeUser state authenticated.id with
+      | .ok u => pure u | .error err => return .error err
+    let msg? ← Db.getMessageById db id
+    let message ← match checkReadableMessage state user.id msg? with
+      | .ok m => pure m | .error err => return .error err
+    unless message.senderId == user.id do
+      return .error (ApiError.badRequest "You do not have permission to edit this message")
     let operation := req.string "op"
-    require (["start", "stop"].contains operation) "Invalid typing operation"
+    unless ["start", "stop"].contains operation do
+      return .error (ApiError.badRequest "Invalid typing operation")
+    if message.channelId?.bind state.channel? |>.any (fun c => c.isPrivate && !c.historyPublicToSubscribers) then
+      state := { state with subscriptions := ← Db.listSubscriptions db }
     let event := Json.mkObj [("type", toJson "typing_edit_message"), ("op", toJson operation),
       ("message_id", toJson id), ("sender_id", toJson user.id)]
-    return { data := event, audience := some ((state.messageAudience message).filter (· != user.id)) }
+    return .ok { data := event, audience := some ((state.messageAudience message).filter (· != user.id)) }
   match result with
   | .error err => return .error err
   | .ok event =>
@@ -956,20 +1157,20 @@ private def routeId (part : String) (action : Nat → IO ApiResult) : IO (Option
 
 def dispatch (req : Request) (store : Store) (user : User) : IO (Option ApiResult) := do
   match req.method, req.path with
-  | "GET", ["messages"] => return some (list req (← store.read) user)
+  | "GET", ["messages"] => return some (← list req store user)
   | "POST", ["messages"] => return some (← send req store user)
-  | "POST", ["messages", "render"] => return some (renderPreview req (← store.read))
-  | "GET", ["messages", "matches_narrow"] => return some (matchesNarrow req (← store.read) user)
+  | "POST", ["messages", "render"] => return some (← renderPreview req store)
+  | "GET", ["messages", "matches_narrow"] => return some (← matchesNarrow req store user)
   | "POST", ["messages", "flags"] => return some (← flags req store user)
   | "POST", ["messages", "flags", "narrow"] => return some (← flagsNarrow req store user)
-  | "GET", ["messages", part, "history"] => routeId part fun id => do return history req (← store.read) user id
-  | "GET", ["messages", part, "read_receipts"] => routeId part fun id => do return readReceipts (← store.read) user id
+  | "GET", ["messages", part, "history"] => routeId part (history req store user)
+  | "GET", ["messages", part, "read_receipts"] => routeId part (readReceipts store user)
   | "POST", ["messages", part, "reactions"] => routeId part fun id => reaction req store user id true
   | "DELETE", ["messages", part, "reactions"] => routeId part fun id => reaction req store user id false
-  | "POST", ["messages", part, "typing"] => routeId part fun id => typingEdit req store user id
-  | "GET", ["messages", part] => routeId part fun id => do return get req (← store.read) user id
-  | "PATCH", ["messages", part] => routeId part fun id => edit req store user id
-  | "DELETE", ["messages", part] => routeId part fun id => delete store user id
+  | "POST", ["messages", part, "typing"] => routeId part (typingEdit req store user)
+  | "GET", ["messages", part] => routeId part (get req store user)
+  | "PATCH", ["messages", part] => routeId part (edit req store user)
+  | "DELETE", ["messages", part] => routeId part (delete store user)
   | "POST", [route] =>
     if ["mark_all_as_read", "mark_stream_as_read", "mark_topic_as_read"].contains route then
       return some (← markRead req store user route)

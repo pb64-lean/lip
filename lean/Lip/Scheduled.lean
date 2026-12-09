@@ -3,7 +3,7 @@ import Lip.Messages
 
 namespace Lip.Scheduled
 
-open Lean
+open Lean Std.Async
 
 private def scheduledType := "scheduled_messages"
 private def reminderType := "reminders"
@@ -63,47 +63,28 @@ private def updateScheduledEvent (state : ChatState) (message : ScheduledMessage
 private def removeReminderEvent (reminder : Reminder) : PendingEvent :=
   event reminderType "remove" reminder.userId [("reminder_id", toJson reminder.id)]
 
-private def checkAccount (state : ChatState) (userId : Nat) : Except ApiError Unit := do
-  unless (state.user? userId).any (·.active) do
-    throw ApiError.unauthorized
-
 private def future (req : Request) (now : Nat) : Except ApiError Nat := do
   let error := { code := "DELIVERY_TIME_NOT_IN_FUTURE", msg := "Delivery time must be in the future" : ApiError }
   let some dueTime := req.nat "scheduled_delivery_timestamp" | throw error
   unless now < dueTime do throw error
   return dueTime
 
-private def findScheduled (state : ChatState) (userId id : Nat) : Except ApiError ScheduledMessage := do
-  let some message := state.scheduledMessages.find? (fun item => item.id == id && item.userId == userId) |
-    throw (ApiError.notFound "Scheduled message does not exist")
-  return message
-
-private def setScheduled (state : ChatState) (item : ScheduledMessage) : ChatState :=
-  { state with scheduledMessages := state.scheduledMessages.map (fun old => if old.id == item.id then item else old) }
-
-private def removeScheduled (state : ChatState) (id : Nat) : ChatState :=
-  { state with scheduledMessages := state.scheduledMessages.filter (·.id != id) }
-
 private def create (req : Request) (store : Store) (user : User) : IO ApiResult := do
   let now ← unixSeconds
-  store.modify fun state => do
-    let dueTime ← future req now
-    let (_, recipient, topic, content) ← Messages.validateSubmission state req user.id now
+  let dueTime ← match future req now with
+    | .ok t => pure t | .error err => return .error err
+  store.withEventTx fun db => do
+    let ctx ← Db.loadCoreContext db user.id
+    let (_, recipient, topic, content) ← match ← Messages.validateSubmissionInDb db ctx req user.id now with
+      | .ok v => pure v | .error err => return .error err
+    let id ← Db.allocScheduledMessageId db
     let item : ScheduledMessage := {
-      id := state.nextScheduledMessageId
-      userId := user.id
-      recipient
-      topic
-      content
-      deliveryAt := dueTime
-      client := req.client
-      readBySender := req.bool "read_by_sender"
+      id, userId := user.id, recipient, topic, content, deliveryAt := dueTime
+      client := req.client, readBySender := req.bool "read_by_sender"
     }
-    let next := { state with
-      scheduledMessages := state.scheduledMessages.push item
-      nextScheduledMessageId := item.id + 1 }
-    let notice := event scheduledType "add" user.id [(scheduledType, Json.arr #[scheduledJson next item])]
-    return (ok [("scheduled_message_id", toJson item.id)], next, #[notice])
+    Db.upsertScheduledMessage db item
+    let notice := event scheduledType "add" user.id [(scheduledType, Json.arr #[scheduledJson ctx item])]
+    return .ok (ok [("scheduled_message_id", toJson item.id)], #[notice])
 
 private def requestFor (item : ScheduledMessage) : Request :=
   let params := recipientFields item.recipient item.topic item.userId |>.map fun (key, value) =>
@@ -113,133 +94,144 @@ private def requestFor (item : ScheduledMessage) : Request :=
 
 private def update (req : Request) (store : Store) (user : User) (id : Nat) : IO ApiResult := do
   let now ← unixSeconds
-  store.modify fun state => do
-    checkAccount state user.id
-    let item ← findScheduled state user.id id
+  store.withEventTx fun db => do
+    let ctx ← Db.loadCoreContext db user.id
+    unless (ctx.user? user.id).any (·.active) do return .error ApiError.unauthorized
+    let some item ← Db.getScheduledMessageById db id
+      | return .error (ApiError.notFound "Scheduled message does not exist")
+    unless item.userId == user.id do
+      return .error (ApiError.notFound "Scheduled message does not exist")
     let changed := ["type", "to", "topic", "content", "scheduled_delivery_timestamp"].filter
       (fun key => (req.param key).isSome)
-    if changed.isEmpty then throw (ApiError.badRequest "Nothing to change")
+    if changed.isEmpty then return .error (ApiError.badRequest "Nothing to change")
     if changed.contains "type" && !changed.contains "to" then
-      throw (ApiError.badRequest "Recipient required when updating type of scheduled message")
+      return .error (ApiError.badRequest "Recipient required when updating type of scheduled message")
     if changed.contains "type" && ["channel", "stream"].contains (req.string "type") && !changed.contains "topic" then
-      throw (ApiError.badRequest "Topic required for a scheduled channel message")
-    let deliveryAt ← if changed.contains "scheduled_delivery_timestamp" || item.failed then future req now
+      return .error (ApiError.badRequest "Topic required for a scheduled channel message")
+    let deliveryAt ← if changed.contains "scheduled_delivery_timestamp" || item.failed then
+        match future req now with
+        | .ok t => pure t | .error err => return .error err
       else pure item.deliveryAt
     let merged := { requestFor item with params := (requestFor item).params ++ req.params }
-    let (_, recipient, topic, content) ← Messages.validateSubmission state merged user.id now
-    let item := { item with recipient, topic, content, deliveryAt, failed := false }
-    let next := setScheduled state item
-    return (ok [], next, #[updateScheduledEvent next item])
+    let (_, recipient, topic, content) ← match ← Messages.validateSubmissionInDb db ctx merged user.id now with
+      | .ok v => pure v | .error err => return .error err
+    let updated := { item with recipient, topic, content, deliveryAt, failed := false }
+    Db.upsertScheduledMessage db updated
+    return .ok (ok [], #[updateScheduledEvent ctx updated])
 
 private def deleteScheduled (store : Store) (user : User) (id : Nat) : IO ApiResult :=
-  store.modify fun state => do
-    checkAccount state user.id
-    let item ← findScheduled state user.id id
-    return (ok [], removeScheduled state item.id, #[removeScheduledEvent item])
+  store.withEventTx fun db => do
+    unless (← Db.getUserById db user.id).any (·.active) do return .error ApiError.unauthorized
+    let some item ← Db.getScheduledMessageById db id
+      | return .error (ApiError.notFound "Scheduled message does not exist")
+    unless item.userId == user.id do
+      return .error (ApiError.notFound "Scheduled message does not exist")
+    Db.deleteScheduledMessage db item.id
+    return .ok (ok [], #[removeScheduledEvent item])
 
 private def createReminder (req : Request) (store : Store) (user : User) : IO ApiResult := do
   let now ← unixSeconds
-  store.modify fun state => do
-    checkAccount state user.id
-    let dueTime ← future req now
-    let some message := (req.nat "message_id").bind state.message? | throw (ApiError.badRequest "Invalid message(s)")
-    unless state.canReadMessage user.id message do throw (ApiError.badRequest "Invalid message(s)")
+  let dueTime ← match future req now with
+    | .ok t => pure t | .error err => return .error err
+  store.withEventTx fun db => do
+    let ctx ← Db.loadCoreContext db user.id
+    unless (ctx.user? user.id).any (·.active) do return .error ApiError.unauthorized
+    let some mid := req.nat "message_id" | return .error (ApiError.badRequest "Invalid message(s)")
+    let some message ← Db.getMessageById db mid | return .error (ApiError.badRequest "Invalid message(s)")
+    unless ctx.canReadMessage user.id message do return .error (ApiError.badRequest "Invalid message(s)")
     let note := (req.string "note").trimAscii.toString
-    let maxLength : Nat := (jget state.realmSettings "max_reminder_note_length").getD 1000
-    unless note.length <= maxLength do throw (ApiError.badRequest "Reminder note is too long")
-    let reminder : Reminder := {
-      id := state.nextReminderId
-      userId := user.id
-      messageId := message.id
-      scheduledAt := dueTime
-      note
-    }
-    let next := { state with
-      reminders := state.reminders.push reminder
-      nextReminderId := reminder.id + 1 }
-    let notice := event reminderType "add" user.id [(reminderType, Json.arr #[reminderJson state reminder])]
-    return (ok [("reminder_id", toJson reminder.id)], next, #[notice])
-
-private def removeReminder (state : ChatState) (id : Nat) : ChatState :=
-  { state with reminders := state.reminders.filter (·.id != id) }
+    let maxLength : Nat := (jget ctx.realmSettings "max_reminder_note_length").getD 1000
+    unless note.length <= maxLength do return .error (ApiError.badRequest "Reminder note is too long")
+    let id ← Db.allocReminderId db
+    let reminder : Reminder := { id, userId := user.id, messageId := message.id, scheduledAt := dueTime, note }
+    Db.upsertReminder db reminder
+    let ctxWithMsg := { ctx with messages := #[message] }
+    let notice := event reminderType "add" user.id [(reminderType, Json.arr #[reminderJson ctxWithMsg reminder])]
+    return .ok (ok [("reminder_id", toJson reminder.id)], #[notice])
 
 private def deleteReminder (store : Store) (user : User) (id : Nat) : IO ApiResult :=
-  store.modify fun state => do
-    checkAccount state user.id
-    let some reminder := state.reminders.find? (fun item => item.id == id && item.userId == user.id) |
-      throw (ApiError.notFound "Reminder does not exist")
-    return (ok [], removeReminder state id, #[removeReminderEvent reminder])
+  store.withEventTx fun db => do
+    unless (← Db.getUserById db user.id).any (·.active) do return .error ApiError.unauthorized
+    let some reminder ← Db.getReminderById db id | return .error (ApiError.notFound "Reminder does not exist")
+    unless reminder.userId == user.id do return .error (ApiError.notFound "Reminder does not exist")
+    Db.deleteReminder db id
+    return .ok (ok [], #[removeReminderEvent reminder])
 
-private def notificationBot (state : ChatState) (now : Nat) : User × ChatState × Array PendingEvent :=
-  match state.users.find? (fun user => user.isBot &&
+private def ensureNotificationBotInDb (db : DbConn) (now : Nat) :
+    Async (User × Array PendingEvent) := do
+  let users ← Db.listUsers db
+  match users.find? (fun user => user.isBot &&
       (jget user.settings "is_system_bot" : Option Bool).getD false) with
-  | some bot => (bot, state, #[])
+  | some bot => return (bot, #[])
   | none =>
+    let botId ← Db.allocUserId db
     let bot : User := {
-      id := state.nextUserId
-      email := s!"lip-notifications-{state.nextUserId}@lip.invalid"
+      id := botId
+      email := s!"lip-notifications-{botId}@lip.invalid"
       fullName := "Notification Bot"
       isBot := true
       joinedAt := now
       settings := Json.mkObj [("is_system_bot", toJson true), ("send_read_receipts", toJson false)]
     }
-    let state := { state with users := state.users.push bot, nextUserId := state.nextUserId + 1 }
+    Db.upsertUser db bot
     let announcement : PendingEvent := {
       data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "add"), ("person", Auth.person bot)]
     }
-    (bot, state, #[announcement])
+    return (bot, #[announcement])
 
-private def deliverReminder (state : ChatState) (reminder : Reminder) (now : Nat) :
-    Except ApiError (ChatState × Array PendingEvent) := do
-  checkAccount state reminder.userId
-  let (bot, state, announcements) := notificationBot state now
-  let content := reminderBody state reminder.userId reminder.messageId reminder.note
+private def deliverReminderInDb (db : DbConn) (reminder : Reminder) (now : Nat) :
+    Async (Except ApiError (Array PendingEvent)) := do
+  let ctx ← Db.loadCoreContext db reminder.userId
+  unless (ctx.user? reminder.userId).any (·.active) do return .error ApiError.unauthorized
+  let (bot, announcements) ← ensureNotificationBotInDb db now
+  let targetMsg? ← Db.getMessageById db reminder.messageId
+  let ctxWithMsg := { ctx with messages := match targetMsg? with | some m => #[m] | none => #[] }
+  let content := reminderBody ctxWithMsg reminder.userId reminder.messageId reminder.note
   let req : Request := {
     method := "POST"
     path := ["messages"]
     client := "Lip"
     params := #[("type", "private"), ("to", (toJson #[reminder.userId]).compress), ("content", content)]
   }
-  let (_, state, sent) ← Messages.submit state req bot.id now
-  return (removeReminder state reminder.id, announcements ++ sent ++ #[removeReminderEvent reminder])
+  match ← Messages.submitInDb db req bot.id now with
+  | .error err => return .error err
+  | .ok (_, sent) =>
+    Db.deleteReminder db reminder.id
+    return .ok (announcements ++ sent ++ #[removeReminderEvent reminder])
 
-private def scheduledDue (item : ScheduledMessage) (now : Nat) : Bool :=
-  !item.failed && item.deliveryAt <= now
-
-private def reminderDue (item : Reminder) (now : Nat) : Bool := !item.failed && item.scheduledAt <= now
-
-/-- Deliver queued messages and remove completed entries in the same persisted store update. -/
+/-- Deliver due scheduled messages and reminders using indexed PostgreSQL queries. -/
 def runDue (store : Store) : IO Unit := do
   let now ← unixSeconds
-  let snapshot ← store.read
-  if !(snapshot.scheduledMessages.any (scheduledDue · now)) &&
-      !(snapshot.reminders.any (reminderDue · now)) then return
-  discard <| store.modify fun state => do
-    let mut current := state
-    let mut events := #[]
-    let scheduled := state.scheduledMessages.filter (scheduledDue · now) |>.qsort (·.deliveryAt < ·.deliveryAt)
-    for item in scheduled.extract 0 100 do
-      let sent := if now <= item.deliveryAt + 600 then
-        Messages.submit current (requestFor item) item.userId now item.readBySender
-      else .error (ApiError.badRequest "Message could not be sent at the scheduled time")
+  let hasDue ← store.withReadIO fun db => do
+    let dueSched ← Db.listDueScheduledMessages db now
+    if !dueSched.isEmpty then return true
+    let dueRem ← Db.listDueReminders db now
+    return !dueRem.isEmpty
+  unless hasDue do return
+  discard <| store.withEventTx fun db => do
+    let mut events : Array PendingEvent := #[]
+    let scheduled ← Db.listDueScheduledMessages db now
+    for item in scheduled do
+      let sent ← if now <= item.deliveryAt + 600 then
+          Messages.submitInDb db (requestFor item) item.userId now item.readBySender
+        else pure (.error (ApiError.badRequest "Message could not be sent at the scheduled time"))
       match sent with
-      | .ok (_, next, published) =>
-        current := removeScheduled next item.id
+      | .ok (_, published) =>
+        Db.deleteScheduledMessage db item.id
         events := events ++ published ++ #[removeScheduledEvent item]
       | .error _ =>
-        let item := { item with failed := true }
-        current := setScheduled current item
-        events := events.push (updateScheduledEvent current item)
-    let reminders := state.reminders.filter (reminderDue · now) |>.qsort (·.scheduledAt < ·.scheduledAt)
-    for reminder in reminders.extract 0 100 do
-      match deliverReminder current reminder now with
-      | .ok (next, published) =>
-        current := next
+        let failedItem := { item with failed := true }
+        Db.upsertScheduledMessage db failedItem
+        let ctx ← Db.loadCoreContext db item.userId
+        events := events.push (updateScheduledEvent ctx failedItem)
+    let reminders ← Db.listDueReminders db now
+    for reminder in reminders do
+      match ← deliverReminderInDb db reminder now with
+      | .ok published =>
         events := events ++ published
       | .error _ =>
-        current := { current with reminders := current.reminders.map (fun item =>
-          if item.id == reminder.id then { item with failed := true } else item) }
-    return ((), current, events)
+        Db.upsertReminder db { reminder with failed := true }
+    return .ok ((), events)
 
 private def routeId (part : String) (action : Nat → IO ApiResult) : IO (Option ApiResult) := do
   match part.toNat? with
@@ -248,11 +240,23 @@ private def routeId (part : String) (action : Nat → IO ApiResult) : IO (Option
 
 def dispatch (req : Request) (store : Store) (user : User) : IO (Option ApiResult) := do
   match req.method, req.path with
-  | "GET", ["scheduled_messages"] => return some (.ok (ok [(scheduledType, pendingScheduled (← store.read) user.id)]))
+  | "GET", ["scheduled_messages"] =>
+    let result ← store.withReadIO fun db => do
+      let ctx ← Db.loadCoreContext db user.id
+      let items ← Db.listUserScheduledMessages db user.id
+      return ok [(scheduledType, pendingScheduled { ctx with scheduledMessages := items } user.id)]
+    return some (.ok result)
   | "POST", ["scheduled_messages"] => return some (← create req store user)
   | "PATCH", ["scheduled_messages", part] => routeId part (update req store user)
   | "DELETE", ["scheduled_messages", part] => routeId part (deleteScheduled store user)
-  | "GET", ["reminders"] => return some (.ok (ok [(reminderType, pendingReminders (← store.read) user.id)]))
+  | "GET", ["reminders"] =>
+    let result ← store.withReadIO fun db => do
+      let ctx ← Db.loadCoreContext db user.id
+      let items ← Db.listUserReminders db user.id
+      let targetIds := (items.map (·.messageId)).toList.eraseDups.toArray
+      let targetMsgs ← Db.listMessagesByIds db targetIds
+      return ok [(reminderType, pendingReminders { ctx with reminders := items, messages := targetMsgs } user.id)]
+    return some (.ok result)
   | "POST", ["reminders"] => return some (← createReminder req store user)
   | "DELETE", ["reminders", part] => routeId part (deleteReminder store user)
   | _, _ => return none

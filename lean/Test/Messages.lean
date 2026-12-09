@@ -74,6 +74,20 @@ def main (args : List String) : IO Unit := do
       ("anchor", "oldest"), ("num_before", "0"), ("num_after", "40"),
       ("narrow", "[[\"channel\",1],[\"topic\",\"Thread\"]]")]
     check ((arrayFor thread "messages").size == 2) "thread list"
+    -- Verify PostgreSQL GIN FTS search (global and channel-scoped)
+    let globalSearch ← call store alice "GET" ["messages"] #[
+      ("anchor", "newest"), ("num_before", "20"), ("num_after", "0"),
+      ("narrow", "[{\"operator\":\"search\",\"operand\":\"Thread\"}]")]
+    check ((arrayFor globalSearch "messages").size == 2) "global FTS search"
+    let chanSearch ← call store alice "GET" ["messages"] #[
+      ("anchor", "newest"), ("num_before", "20"), ("num_after", "0"),
+      ("narrow", "[[\"channel\",1],[\"search\",\"reply\"]]")]
+    check ((arrayFor chanSearch "messages").size == 1 &&
+      jget (arrayFor chanSearch "messages")[0]! "id" == some 2) "channel FTS search"
+    -- Verify rendered_content is persisted directly in PostgreSQL
+    let renderedRows ← Lip.Test.queryRawSql databaseUrl "SELECT rendered_content FROM lip.messages WHERE id = 2"
+    let renderedHtml := renderedRows[0]?.bind (fun rs => (rs.get (α := String) 0 0).toOption) |>.getD ""
+    check (renderedHtml.contains "Thread reply") "rendered_content persisted in PostgreSQL"
     let _ ← call store bob "POST" ["messages", "flags", "narrow"] #[
       ("anchor", "oldest"), ("num_before", "0"), ("num_after", "20"),
       ("include_anchor", "false"), ("narrow", "[[\"is\",\"unread\"]]"), ("op", "add"), ("flag", "read")]
@@ -108,13 +122,18 @@ def main (args : List String) : IO Unit := do
   finally
     store.close
 
+  -- Simulate legacy pre-0002 row with empty rendered_content and verify startup backfill
+  let _ ← Lip.Test.queryRawSql databaseUrl "UPDATE lip.messages SET rendered_content = '' WHERE id = 2"
   let reloaded ← Store.open databaseUrl {}
   try
     let state ← reloaded.read
     check ((state.message? 1).isNone) "deleted message reappeared after PostgreSQL reload"
-    check ((state.message? 2).any (·.content == "Thread reply")) "thread reply did not persist"
+    check ((state.message? 2).any fun m => m.content == "Thread reply" && m.renderedContent.contains "Thread reply")
+      "thread reply and backfilled rendered_content persisted"
     check ((state.message? 3).any (·.recipient == .direct #[1, 2])) "DM recipient did not persist"
     check ((state.message? 4).any (·.recipient == .channel 2)) "private channel message did not persist"
+    let stats ← reloaded.poolStats
+    check (stats.configuredSize == 8 && stats.active == 0) "pool stats idle after reads"
   finally
     reloaded.close
   IO.println "Lip messaging PostgreSQL smoke passed"

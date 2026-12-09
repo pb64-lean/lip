@@ -4,7 +4,7 @@ import Std.Sync.Mutex
 
 namespace Lip.Users
 
-open Lean
+open Lean Std.Async
 
 structure PresenceEntry where
   email : String
@@ -83,8 +83,11 @@ private def setPresence (store : Store) (presence : Presence) (req : Request) (u
 
 private def getUserPresence (store : Store) (presence : Presence) (user : User) (id : String) :
     IO ApiResult := do
-  let state ← store.read
-  let selected := if id == "me" then some user else (id.toNat?.bind state.user?).or (state.userByEmail? id)
+  let selected ← if id == "me" then pure (some user)
+    else store.withReadIO fun db => do
+      if let some uid := id.toNat? then
+        if let some found ← Db.getUserById db uid then return some found
+      Db.getUserByEmail db id
   let some selected := selected.filter (·.active) | return .error (ApiError.notFound "User not found")
   if selected.isBot then return .error (ApiError.badRequest "Presence is not supported for bot users")
   let (_, entries) ← presence.atomically get
@@ -104,9 +107,9 @@ def statusJson (status : UserStatus) : Json := Json.mkObj [
 ]
 
 private def setStatus (store : Store) (req : Request) (userId : Nat) : IO ApiResult :=
-  store.modify fun state => do
-    unless (state.user? userId).any (·.active) do throw (ApiError.notFound "User not found")
-    let current := (state.userStatuses.find? (·.userId == userId)).getD { userId }
+  store.withEventTx fun db => do
+    unless (← Db.getUserById db userId).any (·.active) do return .error (ApiError.notFound "User not found")
+    let current := (← Db.getUserStatus db userId).getD { userId }
     let next : UserStatus := {
       current with
       text := (req.param "status_text").getD current.text
@@ -114,45 +117,49 @@ private def setStatus (store : Store) (req : Request) (userId : Nat) : IO ApiRes
       emojiCode := (req.param "emoji_code").getD current.emojiCode
       reactionType := (req.param "reaction_type").getD current.reactionType
     }
-    unless next.text.length <= 60 do throw (ApiError.badRequest "Status text is too long")
-    let statuses := state.userStatuses.filter (·.userId != userId)
-    let statuses := if next.text.isEmpty && next.emojiName.isEmpty then statuses else statuses.push next
+    unless next.text.length <= 60 do return .error (ApiError.badRequest "Status text is too long")
+    if next.text.isEmpty && next.emojiName.isEmpty then
+      Db.deleteUserStatus db userId
+    else
+      Db.upsertUserStatus db next
     let event : PendingEvent := {
       data := setField (setField (statusJson next) "type" (toJson "user_status")) "user_id" (toJson userId)
     }
-    return (ok [], { state with userStatuses := statuses }, #[event])
+    return .ok (ok [], #[event])
 
 private def updateUser (store : Store) (req : Request) (actor : User) (id : Nat)
     (active : Option Bool := none) : IO ApiResult :=
-  store.modify fun state => do
-    let some acting := state.user? actor.id | throw (ApiError.unauthorized)
+  store.withEventTx fun db => do
+    let some acting ← Db.getUserById db actor.id | return .error ApiError.unauthorized
     unless acting.active && (acting.isAdministrator || acting.id == id) do
-      throw (ApiError.forbidden "Organization administrator access required")
-    let some current := state.user? id | throw (ApiError.notFound "User not found")
+      return .error (ApiError.forbidden "Organization administrator access required")
+    let some current ← Db.getUserForUpdate db id | return .error (ApiError.notFound "User not found")
     if current.role == 100 && acting.role != 100 then
-      throw (ApiError.forbidden "Organization owner access required")
+      return .error (ApiError.forbidden "Organization owner access required")
     let fullName := (req.param "full_name").getD current.fullName |>.trimAscii.toString
     let role := (req.nat "role").getD current.role
     unless !fullName.isEmpty && fullName.length <= 100 do
-      throw (ApiError.badRequest "Invalid full name")
-    unless [100, 200, 300, 400, 600].contains role do throw (ApiError.badRequest "Invalid role")
+      return .error (ApiError.badRequest "Invalid full name")
+    unless [100, 200, 300, 400, 600].contains role do return .error (ApiError.badRequest "Invalid role")
     if role != current.role && (!acting.isAdministrator || (role == 100 && acting.role != 100)) then
-      throw (ApiError.forbidden "Insufficient permission to change role")
+      return .error (ApiError.forbidden "Insufficient permission to change role")
     let enabled := active.getD current.active
-    if current.role == 100 && (!enabled || role != 100) &&
-        !(state.users.any fun user => user.id != id && user.active && user.role == 100) then
-      throw (ApiError.badRequest "The organization must have an active owner")
+    if current.role == 100 && (!enabled || role != 100) then
+      let allUsers ← Db.listUsers db
+      unless allUsers.any (fun user => user.id != id && user.active && user.role == 100) do
+        return .error (ApiError.badRequest "The organization must have an active owner")
     let next := { current with fullName, role, active := enabled }
-    let users := state.users.map (fun user => if user.id == id then next else user)
-    let sessions := if enabled then state.sessions else state.sessions.filter (·.userId != id)
+    Db.upsertUser db next
+    unless enabled do
+      Db.deleteUserSessions db id
     let event : PendingEvent := { data := Json.mkObj [
       ("type", toJson "realm_user"), ("op", toJson "update"), ("person", Auth.person next)
     ] }
-    return (ok [], { state with users, sessions }, #[event])
+    return .ok (ok [], #[event])
 
 private def updateSettings (store : Store) (defaults : Json) (req : Request) (user : User) : IO ApiResult :=
-  store.modify fun state => do
-    let some current := state.user? user.id | throw (ApiError.unauthorized)
+  store.withEventTx fun db => do
+    let some current ← Db.getUserForUpdate db user.id | return .error ApiError.unauthorized
     let mut settings := current.settings
     let mut fullName := current.fullName
     let mut response := []
@@ -162,21 +169,23 @@ private def updateSettings (store : Store) (defaults : Json) (req : Request) (us
       if key == "full_name" then
         let name := string.trimAscii.toString
         unless !name.isEmpty && name.length <= 100 && name.toList.all (·.toNat >= 32) do
-          throw (ApiError.badRequest "Invalid full name")
+          return .error (ApiError.badRequest "Invalid full name")
         fullName := name
         response := response ++ [("full_name", toJson name)]
         continue
       let value ← match defaults.getObjVal? key with
-        | .ok (.bool _) => do
-          let some value := (req.get key : Option Bool) | throw (ApiError.badRequest s!"Expected a boolean for {key}")
-          pure (toJson value)
-        | .ok (.num _) => do
-          let some value := req.nat key | throw (ApiError.badRequest s!"Expected a number for {key}")
-          pure (toJson value)
+        | .ok (.bool _) =>
+          match (req.get key : Option Bool) with
+          | some v => pure (toJson v)
+          | none => return .error (ApiError.badRequest s!"Expected a boolean for {key}")
+        | .ok (.num _) =>
+          match req.nat key with
+          | some v => pure (toJson v)
+          | none => return .error (ApiError.badRequest s!"Expected a number for {key}")
         | .ok (.str _) => pure (toJson string)
-        | _ => throw (ApiError.badRequest s!"Unsupported preference: {key}")
+        | _ => return .error (ApiError.badRequest s!"Unsupported preference: {key}")
       if key == "web_home_view" && !["inbox", "recent", "all_messages"].contains string then
-        throw (ApiError.badRequest "Invalid web home view")
+        return .error (ApiError.badRequest "Invalid web home view")
       settings := setField settings key value
       response := response ++ [(key, value)]
       events := events.push {
@@ -185,43 +194,51 @@ private def updateSettings (store : Store) (defaults : Json) (req : Request) (us
           ("property", toJson key), ("value", value)]
       }
     let updated := { current with settings, fullName }
-    let users := state.users.map (fun entry => if entry.id == user.id then updated else entry)
+    Db.upsertUser db updated
     if current.fullName != fullName then
       events := events.push { data := Json.mkObj [
         ("type", toJson "realm_user"), ("op", toJson "update"), ("person", Auth.person updated)
       ] }
-    return (ok response, { state with users }, events)
+    return .ok (ok response, events)
 
 private def typingPerson (user : User) : Json :=
   Json.mkObj [("email", toJson user.email), ("user_id", toJson user.id)]
 
 private def typing (store : Store) (req : Request) (user : User) : IO ApiResult := do
-  let state ← store.read
   let op := req.string "op"
   unless ["start", "stop"].contains op do return .error (ApiError.badRequest "Invalid typing operation")
   let kind := req.string "type"
   let base := [("type", toJson "typing"), ("op", toJson op), ("sender", typingPerson user)]
-  if kind == "stream" || kind == "channel" then
-    let stream := (req.nat "stream_id").or (req.nat "channel_id")
-    let some channel := stream.bind state.channel? | return .error (ApiError.notFound "Channel not found")
-    unless state.canReadChannel user.id channel && !channel.isArchived do
-      return .error (ApiError.notFound "Channel not found")
-    store.publish #[{
-      audience := some channel.subscribers
-      data := Json.mkObj (base ++ [("message_type", toJson "stream"),
-        ("stream_id", toJson channel.id), ("topic", toJson (req.string "topic"))])
-    }]
-  else
-    let some ids := (req.get "to" : Option (Array Nat)) | return .error (ApiError.badRequest "Invalid recipients")
-    let ids := if ids.contains user.id then ids else ids.push user.id
-    let people := ids.filterMap state.user?
-    unless ids.size == people.size && people.all (·.active) do
-      return .error (ApiError.badRequest "Invalid recipients")
-    store.publish #[{
-      audience := some ids
-      data := Json.mkObj (base ++ [("message_type", toJson "direct"), ("recipients", toJson (people.map typingPerson))])
-    }]
-  return .ok (ok [])
+  let event? ← store.withRead fun db => do
+    if kind == "stream" || kind == "channel" then
+      let some cid := (req.nat "stream_id").or (req.nat "channel_id")
+        | return .error (ApiError.notFound "Channel not found")
+      let some channel ← Db.getChannelById db cid | return .error (ApiError.notFound "Channel not found")
+      unless channel.canReadBy user && !channel.isArchived do
+        return .error (ApiError.notFound "Channel not found")
+      return .ok {
+        audience := some channel.subscribers
+        data := Json.mkObj (base ++ [("message_type", toJson "stream"),
+          ("stream_id", toJson channel.id), ("topic", toJson (req.string "topic"))])
+      }
+    else
+      let some ids := (req.get "to" : Option (Array Nat))
+        | return .error (ApiError.badRequest "Invalid recipients")
+      let ids := if ids.contains user.id then ids else ids.push user.id
+      let mut people : Array User := #[]
+      for id in ids do
+        let some p ← Db.getUserById db id | return .error (ApiError.badRequest "Invalid recipients")
+        unless p.active do return .error (ApiError.badRequest "Invalid recipients")
+        people := people.push p
+      return .ok {
+        audience := some ids
+        data := Json.mkObj (base ++ [("message_type", toJson "direct"), ("recipients", toJson (people.map typingPerson))])
+      }
+  match event? with
+  | .error err => return .error err
+  | .ok event =>
+    store.publish #[event]
+    return .ok (ok [])
 
 def draftJson (draft : Draft) : Json :=
   let (kind, recipients) := match draft.recipient with
@@ -233,82 +250,98 @@ def draftJson (draft : Draft) : Json :=
   }
   toJson wire
 
-private def parseDraft (state : ChatState) (user : User) (id now : Nat) (data : Json) :
-    Except ApiError Draft := do
-  let some content := (jget data "content" : Option String) | throw (ApiError.badRequest "Missing draft content")
+private def parseDraftInDb (db : DbConn) (user : User) (id now : Nat) (data : Json) :
+    Async (Except ApiError Draft) := do
+  let some content := (jget data "content" : Option String)
+    | return .error (ApiError.badRequest "Missing draft content")
   let kind : String := (jget data "type").getD ""
   let to : Array Nat := (jget data "to").getD #[]
   let recipient ← match kind, to.toList with
     | "stream", [channelId] =>
-      if (state.channel? channelId).any (state.canReadChannel user.id) then pure (.channel channelId)
-      else throw (ApiError.notFound "Channel not found")
+      let some ch ← Db.getChannelById db channelId | return .error (ApiError.notFound "Channel not found")
+      if ch.canReadBy user then pure (.channel channelId)
+      else return .error (ApiError.notFound "Channel not found")
     | "private", _ => pure (.direct to)
     | "", [] => pure (.direct #[])
-    | _, _ => throw (ApiError.badRequest "Invalid draft recipient")
-  return {
+    | _, _ => return .error (ApiError.badRequest "Invalid draft recipient")
+  return .ok {
     id, userId := user.id, recipient, content, timestamp := (jget data "timestamp").getD now
     topic := (jget data "topic").getD ""
   }
 
 private def drafts (store : Store) (req : Request) (user : User) (id : Option Nat) : IO ApiResult := do
   if req.method == "GET" then
-    let state ← store.read
-    return .ok (ok [("drafts", toJson ((state.drafts.filter (·.userId == user.id)).map draftJson))])
+    let list ← store.withReadIO (Db.listUserDrafts · user.id)
+    return .ok (ok [("drafts", toJson (list.map draftJson))])
   let now ← unixSeconds
-  store.modify fun state => do
+  store.withEventTx fun db => do
     let toEvent (op : String) (fields : List (String × Json)) : PendingEvent := {
       audience := some #[user.id], data := Json.mkObj ([("type", toJson "drafts"), ("op", toJson op)] ++ fields)
     }
     match req.method, id with
     | "POST", none =>
-      let some input := (req.get "drafts" : Option (Array Json)) | throw (ApiError.badRequest "Missing drafts")
-      let mut newDrafts := #[]
+      let some input := (req.get "drafts" : Option (Array Json))
+        | return .error (ApiError.badRequest "Missing drafts")
+      let mut parsed : Array Draft := #[]
       for data in input do
-        newDrafts := newDrafts.push (← parseDraft state user (state.nextDraftId + newDrafts.size) now data)
-      return (ok [("ids", toJson (newDrafts.map (·.id)))],
-        { state with drafts := state.drafts ++ newDrafts, nextDraftId := state.nextDraftId + newDrafts.size },
+        match ← parseDraftInDb db user 0 now data with
+        | .error err => return .error err
+        | .ok d => parsed := parsed.push d
+      let startId ← if parsed.isEmpty then pure 0 else Db.allocDraftIds db parsed.size
+      let mut newDrafts : Array Draft := #[]
+      for i in [:parsed.size] do
+        let d := { parsed[i]! with id := startId + i }
+        Db.upsertDraft db d
+        newDrafts := newDrafts.push d
+      return .ok (ok [("ids", toJson (newDrafts.map (·.id)))],
         #[toEvent "add" [("drafts", toJson (newDrafts.map draftJson))]])
     | method, some id =>
-      unless state.drafts.any (fun draft => draft.id == id && draft.userId == user.id) do
-        throw (ApiError.notFound "Draft does not exist")
+      let some existing ← Db.getDraftById db id | return .error (ApiError.notFound "Draft does not exist")
+      unless existing.userId == user.id do return .error (ApiError.notFound "Draft does not exist")
       if method == "DELETE" then
-        return (ok [], { state with drafts := state.drafts.filter (·.id != id) },
-          #[toEvent "remove" [("draft_id", toJson id)]])
-      unless method == "PATCH" do throw (ApiError.notFound "Unknown endpoint")
-      let some input := req.json "draft" | throw (ApiError.badRequest "Missing draft")
-      let draft ← parseDraft state user id now input
-      return (ok [], { state with drafts := state.drafts.map (fun d => if d.id == id then draft else d) },
-        #[toEvent "update" [("draft", draftJson draft)]])
-    | _, _ => throw (ApiError.notFound "Unknown endpoint")
+        Db.deleteDraft db id
+        return .ok (ok [], #[toEvent "remove" [("draft_id", toJson id)]])
+      unless method == "PATCH" do return .error (ApiError.notFound "Unknown endpoint")
+      let some input := req.json "draft" | return .error (ApiError.badRequest "Missing draft")
+      match ← parseDraftInDb db user id now input with
+      | .error err => return .error err
+      | .ok draft =>
+        Db.upsertDraft db draft
+        return .ok (ok [], #[toEvent "update" [("draft", draftJson draft)]])
+    | _, _ => return .error (ApiError.notFound "Unknown endpoint")
 
 def dispatch (req : Request) (store : Store) (presence : Presence) (defaults : Json) (user : User) :
     IO (Option ApiResult) := do
   match req.method, req.path with
   | "GET", ["users"] =>
-    let state ← store.read
-    return some (.ok (ok [("members", toJson ((state.users.filter (·.active)).map Auth.person))]))
+    let users ← store.withReadIO Db.listUsers
+    return some (.ok (ok [("members", toJson ((users.filter (·.active)).map Auth.person))]))
   | "GET", ["users", "me"] =>
-    let state ← store.read
-    let maxId := (state.messages.filter (state.canReadMessage user.id)).foldl (fun id message => max id message.id) 0
+    let maxId ← store.withReadIO fun db => do
+      let ctx ← Db.loadCoreContext db user.id
+      let msgs ← Db.listMessagesForUser db user.id
+      return (msgs.filter (ctx.canReadMessage user.id)).foldl (fun id message => max id message.id) 0
     let fields := (Auth.person user).getObj?.toOption.map (·.toList) |>.getD []
     return some (.ok (ok (fields ++ [("max_message_id", toJson maxId), ("short_name", toJson user.fullName)])))
   | "POST", ["users", "me", "api_key", "regenerate"] =>
     let apiKey ← randomToken 16
-    return some (← store.modify fun state =>
-      let users := state.users.map (fun entry => if entry.id == user.id then { entry with apiKey } else entry)
-      .ok (ok [("api_key", toJson apiKey)], { state with users }, #[]))
+    return some (← store.withTx fun db => do
+      let some current ← Db.getUserForUpdate db user.id | return .error ApiError.unauthorized
+      Db.upsertUser db { current with apiKey }
+      return .ok (ok [("api_key", toJson apiKey)]))
   | "POST", ["users"] =>
     if !user.isAdministrator then return some (.error (ApiError.forbidden "Organization administrator access required"))
     let created ← Auth.addUser store (some user.id) (req.string "email") (req.string "full_name") (req.string "password")
     return some (created.map fun created => ok [("user_id", toJson created.id)])
   | "GET", ["users", "email", email] =>
-    let state ← store.read
-    return some (match state.userByEmail? email with
+    let selected? ← store.withReadIO (Db.getUserByEmail · email)
+    return some (match selected? with
       | some selected => .ok (ok [("user", Auth.person selected)])
       | none => .error (ApiError.notFound "User not found"))
   | "GET", ["users", id] =>
-    let state ← store.read
-    return some (match id.toNat?.bind state.user? with
+    let some uid := id.toNat? | return some (.error (ApiError.notFound "User not found"))
+    let selected? ← store.withReadIO (Db.getUserById · uid)
+    return some (match selected? with
       | some selected => .ok (ok [("user", Auth.person selected)])
       | none => .error (ApiError.notFound "User not found"))
   | "PATCH", ["users", id] | "DELETE", ["users", id] =>
@@ -328,9 +361,9 @@ def dispatch (req : Request) (store : Store) (presence : Presence) (defaults : J
     return some (← getUserPresence store presence user id)
   | "POST", ["users", "me", "status"] => return some (← setStatus store req user.id)
   | "GET", ["users", id, "status"] =>
-    let state ← store.read
-    let some id := id.toNat? | return some (.error (ApiError.notFound "User not found"))
-    return some (.ok (ok [("status", (state.userStatuses.find? (·.userId == id)).map statusJson |>.getD (Json.mkObj []))]))
+    let some uid := id.toNat? | return some (.error (ApiError.notFound "User not found"))
+    let status? ← store.withReadIO (Db.getUserStatus · uid)
+    return some (.ok (ok [("status", status?.map statusJson |>.getD (Json.mkObj []))]))
   | "POST", ["typing"] => return some (← typing store req user)
   | _, ["drafts"] => return some (← drafts store req user none)
   | _, ["drafts", id] =>

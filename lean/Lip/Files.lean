@@ -90,25 +90,25 @@ def staticFile (root : FilePath) (segments : List String)
 private def pathId (file : Upload) : String :=
   (file.path.drop "/user_uploads/".length).toString
 
-private def references (state : ChatState) (userId : Nat) (path : String) : Array Nat :=
-  (state.messages.filter fun message =>
-    (message.content.splitOn path).length > 1 && state.canReadMessage userId message).map (·.id)
+private def referencesInDb (db : DbConn) (userId : Nat) (path : String) : Async (Array Nat) := do
+  let msgs ← Db.listMessagesForAttachment db path
+  if msgs.isEmpty then return #[]
+  let ctx ← Db.loadCoreContext db userId
+  return (msgs.filter (ctx.canReadMessage userId)).map (·.id)
 
-private def metadata (state : ChatState) (file : Upload) : Json := Json.mkObj [
+private def metadata (file : Upload) (messageIds : Array Nat) : Json := Json.mkObj [
   ("id", toJson file.id), ("name", toJson file.fileName), ("path_id", toJson (pathId file)),
   ("size", toJson file.size), ("create_time", toJson (file.timestamp * 1000)),
-  ("message_ids", toJson (references state file.ownerId file.path))
+  ("message_ids", toJson messageIds)
 ]
 
-private def storageUsed (state : ChatState) : Nat :=
-  state.uploads.foldl (fun total file => total + file.size) 0
-
-private def attachmentEvent (state : ChatState) (file : Upload) (op : String) : PendingEvent :=
-  let data := if op == "remove" then Json.mkObj [("id", toJson file.id)] else metadata state file
+private def attachmentEvent (file : Upload) (messageIds : Array Nat) (usedBytes : Nat)
+    (op : String) : PendingEvent :=
+  let data := if op == "remove" then Json.mkObj [("id", toJson file.id)] else metadata file messageIds
   {
     audience := some #[file.ownerId]
     data := Json.mkObj [("type", toJson "attachment"), ("op", toJson op),
-      ("attachment", data), ("upload_space_used", toJson (storageUsed state))]
+      ("attachment", data), ("upload_space_used", toJson usedBytes)]
   }
 
 private def save (store : Store) (root : FilePath) (user : User) (file : FormFile) :
@@ -128,15 +128,17 @@ private def save (store : Store) (root : FilePath) (user : User) (file : FormFil
   IO.FS.writeBinFile localPath file.bytes
   let timestamp ← unixSeconds
   let result ← try
-    store.modify fun state => do
-      unless (state.user? user.id).any (·.active) do throw (ApiError.unauthorized)
+    store.withEventTx fun db => do
+      unless (← Db.getUserById db user.id).any (·.active) do return .error ApiError.unauthorized
+      let id ← Db.allocUploadId db
       let upload : Upload := {
-        id := state.nextUploadId, ownerId := user.id, path, fileName := filename
+        id, ownerId := user.id, path, fileName := filename
         contentType := mimeType filename, size := file.bytes.size, timestamp
       }
-      let state := { state with uploads := state.uploads.push upload, nextUploadId := upload.id + 1 }
-      return (ok [("uri", toJson path), ("url", toJson path), ("filename", toJson filename)],
-        state, #[attachmentEvent state upload "add"])
+      Db.upsertUpload db upload
+      let used ← Db.totalUploadBytes db
+      return .ok (ok [("uri", toJson path), ("url", toJson path), ("filename", toJson filename)],
+        #[attachmentEvent upload #[] used "add"])
   catch error =>
     let _ ← (IO.FS.removeFile localPath).toBaseIO
     throw error
@@ -158,11 +160,14 @@ def upload (request : Http.Incoming) (store : Store) (root : FilePath) (user : U
     return Http.api (← save store root user file)
 
 def download (store : Store) (root : FilePath) (user : User) (key : String) : IO Http.Reply := do
-  let state ← store.read
   let path := "/user_uploads/1/" ++ key
   let missing := Http.failure (ApiError.notFound "Attachment not found")
-  let some upload := state.uploads.find? (·.path == path) | return missing
-  unless upload.ownerId == user.id || !(references state user.id path).isEmpty do return missing
+  let allowedUpload? ← store.withReadIO fun db => do
+    let some upload ← Db.getUploadByPath db path | return none
+    if upload.ownerId == user.id then return some upload
+    let refs ← referencesInDb db user.id path
+    return if refs.isEmpty then none else some upload
+  let some upload := allowedUpload? | return missing
   let file := root / key
   if !(← file.pathExists) then return missing
   let inline := ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
@@ -173,18 +178,24 @@ def download (store : Store) (root : FilePath) (user : User) (key : String) : IO
     headers := if inline then #[] else #[("content-disposition", "attachment")]
   }
 
-def attachmentList (state : ChatState) (user : User) : Json :=
-  let uploads := (state.uploads.filter (·.ownerId == user.id)).map (metadata state)
-  ok [("attachments", toJson uploads), ("upload_space_used", toJson (storageUsed state))]
+def attachmentList (store : Store) (user : User) : IO Json :=
+  store.withReadIO fun db => do
+    let uploads ← Db.listUserUploads db user.id
+    let used ← Db.totalUploadBytes db
+    let items ← uploads.mapM fun file => do
+      let refs ← referencesInDb db user.id file.path
+      return metadata file refs
+    return ok [("attachments", toJson items), ("upload_space_used", toJson used)]
 
 def removeAttachment (store : Store) (root : FilePath) (user : User) (id : Nat) :
     IO ApiResult := do
-  let result ← store.modify fun state => do
-    unless (state.user? user.id).any (·.active) do throw (ApiError.unauthorized)
-    let some file := state.uploads.find? (fun file => file.id == id && file.ownerId == user.id)
-      | throw (ApiError.notFound "Attachment not found")
-    let state := { state with uploads := state.uploads.filter (·.id != id) }
-    return (file, state, #[attachmentEvent state file "remove"])
+  let result ← store.withEventTx fun db => do
+    unless (← Db.getUserById db user.id).any (·.active) do return .error ApiError.unauthorized
+    let some file ← Db.getUploadById db id | return .error (ApiError.notFound "Attachment not found")
+    unless file.ownerId == user.id do return .error (ApiError.notFound "Attachment not found")
+    Db.deleteUpload db id
+    let used ← Db.totalUploadBytes db
+    return .ok (file, #[attachmentEvent file #[] used "remove"])
   match result with
   | .error error => return .error error
   | .ok file =>

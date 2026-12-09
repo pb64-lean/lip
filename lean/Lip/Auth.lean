@@ -7,16 +7,19 @@ import LeanAuth.WebAuth
 import Std.Time
 
 namespace Lip.Auth
-open Lean
+open Lean Std.Async
 
 def equal (expected actual : String) : Bool :=
   LeanAuth.OAuth.constantTimeEqual expected actual
 
-def basic (state : ChatState) (authorization : String) : Option User := do
-  let (email, apiKey) ← LeanAuth.BasicAuth.parse authorization
-  let user ← state.userByEmail? email
-  guard (user.active && !user.apiKey.isEmpty && equal user.apiKey apiKey)
-  return user
+def basic (store : Store) (authorization : String) : IO (Option User) := do
+  let some (email, apiKey) := LeanAuth.BasicAuth.parse authorization | return none
+  store.withReadIO fun db => do
+    let some user ← Db.getUserByEmail db email | return none
+    if user.active && !user.apiKey.isEmpty && equal user.apiKey apiKey then
+      return some user
+    else
+      return none
 
 private def passwordPolicy : LeanAuth.Password.Policy := {}
 
@@ -41,15 +44,15 @@ def changePassword (store : Store) (user : User) (currentSession : Option Sessio
     return .error (ApiError.badRequest "Password must contain at least 8 characters and at most 256 UTF-8 bytes")
   let some _ ← verify (some user) oldPassword | return .error (ApiError.badRequest "Password is incorrect")
   let nextHash ← passwordHash newPassword
-  store.modify fun state => do
-    let some current := state.user? user.id | throw (ApiError.unauthorized)
+  store.withTx fun db => do
+    let some current ← Db.getUserForUpdate db user.id | return .error ApiError.unauthorized
     unless current.active && equal current.passwordHash user.passwordHash do
-      throw (ApiError.unauthorized)
-    let users := state.users.map (fun candidate =>
-      if candidate.id == user.id then { candidate with passwordHash := nextHash } else candidate)
-    let sessions := state.sessions.filter (fun session =>
-      session.userId != user.id || currentSession.any (fun active => active.token == session.token))
-    return (ok [], { state with users, sessions }, #[])
+      return .error ApiError.unauthorized
+    Db.upsertUser db { current with passwordHash := nextHash }
+    match currentSession with
+    | some active => Db.deleteUserSessionsExcept db user.id active.token
+    | none => Db.deleteUserSessions db user.id
+    return .ok (ok [])
 
 def person (user : User) : Json :=
   let wire : LipProto.Wire.UserWire := {
@@ -82,6 +85,24 @@ def person (user : User) : Json :=
     [("is_system_bot", toJson true)] else []
   (toJson wire).mergeObj (Json.mkObj (extra ++ botFields ++ systemBot))
 
+private def subscribeToDefaultsInTx (db : DbConn) (user : User) : Async Unit := do
+  if user.isGuest then return
+  let realm ← Db.getRealm db
+  if realm.defaultChannelIds.isEmpty then return
+  let channels ← Db.listChannels db
+  for channel in channels do
+    if realm.defaultChannelIds.contains channel.id && !channel.isPrivate && !channel.isArchived &&
+        !channel.subscribers.contains user.id then
+      let notifications := (channel.settings.getObjValAs? Bool "default_push_notifications").toOption.getD false
+      let settings := Json.mkObj (if notifications then [("push_notifications", toJson true)] else [])
+      Db.upsertChannel db { channel with subscribers := channel.subscribers.push user.id }
+      Db.upsertSubscription db {
+        userId := user.id
+        channelId := channel.id
+        historyStartId := realm.nextMessageId
+        settings
+      }
+
 def addUser (store : Store) (actor : Option Nat) (email fullName password : String)
     (role : Nat := 400) : IO (Except ApiError User) := do
   let email := email.trimAscii.toString.toLower
@@ -99,34 +120,36 @@ def addUser (store : Store) (actor : Option Nat) (email fullName password : Stri
   let hash ← passwordHash password
   let apiKey ← randomToken 16
   let now ← unixSeconds
-  store.modify fun state => do
+  store.withEventTx fun db => do
     if let some id := actor then
-      unless (state.user? id).any (fun user => user.active && user.isAdministrator) do
-        throw (ApiError.forbidden "Organization administrator access required")
-    if (state.userByEmail? email).isSome then
-      throw (ApiError.badRequest "Email address already in use")
+      unless (← Db.getUserById db id).any (fun user => user.active && user.isAdministrator) do
+        return .error (ApiError.forbidden "Organization administrator access required")
+    if (← Db.getUserByEmail db email).isSome then
+      return .error (ApiError.badRequest "Email address already in use")
+    let id ← Db.allocUserId db
     let user : User := {
-      id := state.nextUserId, email, fullName, apiKey, passwordHash := hash
+      id, email, fullName, apiKey, passwordHash := hash
       role, joinedAt := now
     }
-    let state := { state with users := state.users.push user, nextUserId := user.id + 1 }
-    let state := state.subscribeToDefaults user
+    Db.upsertUser db user
+    subscribeToDefaultsInTx db user
     let event : PendingEvent := {
       data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "add"), ("person", person user)]
     }
-    return (user, state, #[event])
+    return .ok (user, #[event])
 
 def createSession (store : Store) (user : User) : IO (Except ApiError Session) := do
   let token ← randomToken
   let csrf ← randomToken 16
   let now ← unixSeconds
   let session : Session := { token, csrf, userId := user.id, expiresAt := now + 14 * 86400 }
-  store.modify fun state => do
-    unless (state.user? user.id).any (fun current =>
+  store.withTx fun db => do
+    unless (← Db.getUserById db user.id).any (fun current =>
         current.active && equal current.passwordHash user.passwordHash) do
-      throw (ApiError.unauthorized)
-    let sessions := (state.sessions.filter (now < ·.expiresAt)).push session
-    return (session, { state with sessions }, #[])
+      return .error ApiError.unauthorized
+    Db.deleteExpiredSessions db now
+    Db.upsertSession db session
+    return .ok session
 
 structure OAuthProvisionPolicy where
   allowSignup : Bool := true
@@ -175,107 +198,103 @@ def findOrProvisionOAuthUser (store : Store) (provider : String)
   let apiKey ← randomToken 16
   let now ← unixSeconds
   let picture? := sanitizeAvatarUrl claims.picture?
-  store.modify fun state => do
+  store.withEventTx fun db => do
     -- 1. Existing immutable (issuer, subject) link
-    if let some existingLink := state.externalIdentities.find? (fun ext =>
-        ext.issuer == claims.issuer && ext.subject == claims.subject) then
-      let some user := state.user? existingLink.userId | throw (ApiError.unauthorized "Account not found")
-      unless user.active do throw (ApiError.forbidden "Account is deactivated")
+    if let some existingLink ← Db.getExternalIdentity db claims.issuer claims.subject then
+      let some user ← Db.getUserForUpdate db existingLink.userId
+        | return .error (ApiError.unauthorized "Account not found")
+      unless user.active do return .error (ApiError.forbidden "Account is deactivated")
       let updatedEmail := (claims.email?.map (·.trimAscii.toString.toLower)).getD existingLink.email
-      let externalIdentities := state.externalIdentities.map fun ext =>
-        if ext.issuer == claims.issuer && ext.subject == claims.subject then
-          { ext with email := updatedEmail }
-        else ext
-      let (user, users, events) :=
-        if picture?.isSome && picture? != user.avatarUrl then
-          let nextUser := { user with avatarUrl := picture? }
-          let nextUsers := state.users.map fun u => if u.id == user.id then nextUser else u
-          let ev : PendingEvent := {
-            data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "update"), ("person", person nextUser)]
-          }
-          (nextUser, nextUsers, #[ev])
-        else
-          (user, state.users, #[])
-      return (user, { state with users, externalIdentities }, events)
+      if updatedEmail != existingLink.email then
+        Db.upsertExternalIdentity db { existingLink with email := updatedEmail }
+      if picture?.isSome && picture? != user.avatarUrl then
+        let nextUser := { user with avatarUrl := picture? }
+        Db.upsertUser db nextUser
+        let ev : PendingEvent := {
+          data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "update"), ("person", person nextUser)]
+        }
+        return .ok (nextUser, #[ev])
+      else
+        return .ok (user, #[])
 
     -- 2. New binding requires verified email
     unless claims.emailVerified do
-      throw (ApiError.forbidden "A verified email address is required to sign in with Google")
-    let some rawEmail := claims.email? | throw (ApiError.forbidden "Email claim missing from identity token")
+      return .error (ApiError.forbidden "A verified email address is required to sign in with Google")
+    let some rawEmail := claims.email?
+      | return .error (ApiError.forbidden "Email claim missing from identity token")
     let email := rawEmail.trimAscii.toString.toLower
     unless validNormalizedEmail email do
-      throw (ApiError.badRequest "Invalid email address")
+      return .error (ApiError.badRequest "Invalid email address")
 
     -- 3. Optional domain allowlist
     if !policy.allowedDomains.isEmpty then
-      let some domain := emailDomain? email | throw (ApiError.forbidden "Email domain not allowed")
+      let some domain := emailDomain? email
+        | return .error (ApiError.forbidden "Email domain not allowed")
       unless policy.allowedDomains.any (fun allowed => allowed.trimAscii.toString.toLower == domain) do
-        throw (ApiError.forbidden "Email domain is not permitted for this organization")
+        return .error (ApiError.forbidden "Email domain is not permitted for this organization")
 
     -- 4. Link to existing account with matching verified email
-    if let some existing := state.userByEmail? email then
+    if let some existing ← Db.getUserByEmail db email then
       unless policy.linkByVerifiedEmail do
-        throw (ApiError.forbidden "An account with this email already exists")
+        return .error (ApiError.forbidden "An account with this email already exists")
       unless existing.active do
-        throw (ApiError.forbidden "Account is deactivated")
+        return .error (ApiError.forbidden "Account is deactivated")
       let link : ExternalIdentity := {
         provider, issuer := claims.issuer, subject := claims.subject,
         email, userId := existing.id, linkedAt := now
       }
-      let (linkedUser, users, events) :=
-        if existing.avatarUrl.isNone && picture?.isSome then
-          let nextUser := { existing with avatarUrl := picture? }
-          let nextUsers := state.users.map fun u => if u.id == existing.id then nextUser else u
-          let ev : PendingEvent := {
-            data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "update"), ("person", person nextUser)]
-          }
-          (nextUser, nextUsers, #[ev])
-        else
-          (existing, state.users, #[])
-      return (linkedUser, { state with users, externalIdentities := state.externalIdentities.push link }, events)
+      Db.upsertExternalIdentity db link
+      if existing.avatarUrl.isNone && picture?.isSome then
+        let nextUser := { existing with avatarUrl := picture? }
+        Db.upsertUser db nextUser
+        let ev : PendingEvent := {
+          data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "update"), ("person", person nextUser)]
+        }
+        return .ok (nextUser, #[ev])
+      else
+        return .ok (existing, #[])
 
     -- 5. Provision a new passwordless account
     unless policy.allowSignup do
-      throw (ApiError.forbidden "New account registration is disabled; contact an administrator")
-    let role := if state.users.isEmpty then 100 else 400
+      return .error (ApiError.forbidden "New account registration is disabled; contact an administrator")
+    let id ← Db.allocUserId db
+    let existingCount ← Db.countUsers db
+    let role := if existingCount == 0 then 100 else 400
     let fullName := sanitizeDisplayName claims.name? email
     let user : User := {
-      id := state.nextUserId, email, fullName, apiKey, passwordHash := ""
+      id, email, fullName, apiKey, passwordHash := ""
       role, joinedAt := now, avatarUrl := picture?
     }
     let link : ExternalIdentity := {
       provider, issuer := claims.issuer, subject := claims.subject,
       email, userId := user.id, linkedAt := now
     }
-    let state := { state with
-      users := state.users.push user
-      externalIdentities := state.externalIdentities.push link
-      nextUserId := user.id + 1
-    }
-    let state := state.subscribeToDefaults user
+    Db.upsertUser db user
+    Db.upsertExternalIdentity db link
+    subscribeToDefaultsInTx db user
     let event : PendingEvent := {
       data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "add"), ("person", person user)]
     }
-    return (user, state, #[event])
+    return .ok (user, #[event])
 
 /-- Upsert an AEAD-encrypted OAuth token grant for `userId` and `provider`. -/
 def saveOAuthGrant (store : Store) (provider issuer subject : String) (userId : Nat)
     (scopes : Array String) (encryptedToken : String) (expiresAt : Option Nat) :
     IO (Except ApiError Unit) := do
   let now ← unixSeconds
-  store.modify fun state => do
-    unless (state.user? userId).any (·.active) do throw (ApiError.unauthorized)
-    let others := state.oauthGrants.filter fun g => !(g.provider == provider && g.userId == userId)
+  store.withTx fun db => do
+    unless (← Db.getUserById db userId).any (·.active) do return .error ApiError.unauthorized
     let grant : OAuthGrant := {
       provider, issuer, subject, userId, scopes, encryptedToken, expiresAt, updatedAt := now
     }
-    return ((), { state with oauthGrants := others.push grant }, #[])
+    Db.upsertOAuthGrant db grant
+    return .ok ()
 
 /-- Remove a stored OAuth token grant for `userId` and `provider`. -/
 def deleteOAuthGrant (store : Store) (provider : String) (userId : Nat) :
-    IO (Except ApiError Unit) := do
-  store.modify fun state =>
-    let remaining := state.oauthGrants.filter fun g => !(g.provider == provider && g.userId == userId)
-    .ok ((), { state with oauthGrants := remaining }, #[])
+    IO (Except ApiError Unit) :=
+  store.withTx fun db => do
+    Db.deleteOAuthGrant db provider userId
+    return .ok ()
 
 end Lip.Auth

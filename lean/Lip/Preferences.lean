@@ -3,7 +3,7 @@ import Lip.Store
 
 namespace Lip.Preferences
 
-open Lean
+open Lean Std.Async
 
 private def readList (user : User) (key : String) [FromJson α] : Array α :=
   (jget user.settings key).getD #[]
@@ -12,26 +12,25 @@ def initialJson (user : User) : List (String × Json) :=
   ["navigation_views", "alert_words", "muted_users", "saved_snippets"].map fun key =>
     (key, toJson (readList (α := Json) user key))
 
-private def currentUser (state : ChatState) (user : User) : Except ApiError User := do
-  let some live := (state.user? user.id).filter (·.active) | throw ApiError.unauthorized
-  return live
-
-private def listPreference (store : Store) (user : User) (key : String) : IO ApiResult := do
-  let state ← store.read
-  return do
-    let live ← currentUser state user
-    return ok [(key, toJson (readList (α := Json) live key))]
+private def listPreference (store : Store) (user : User) (key : String) : IO ApiResult :=
+  store.withRead fun db => do
+    let some live := (← Db.getUserById db user.id).filter (·.active)
+      | return .error ApiError.unauthorized
+    return .ok (ok [(key, toJson (readList (α := Json) live key))])
 
 private def scopedEvent (user : User) (name : String) (fields : List (String × Json)) : PendingEvent :=
   { data := Json.mkObj (("type", toJson name) :: fields), audience := some #[user.id] }
 
 private def putSettings (store : Store) (user : User)
-    (action : ChatState → User → Except ApiError (Json × Json × Array PendingEvent)) : IO ApiResult :=
-  store.modify fun state => do
-    let live ← currentUser state user
-    let (reply, settings, events) ← action state live
-    let users := state.users.map fun entry => if entry.id == live.id then { entry with settings } else entry
-    return (reply, { state with users }, events)
+    (action : DbConn → User → Async (Except ApiError (Json × Json × Array PendingEvent))) : IO ApiResult :=
+  store.withEventTx fun db => do
+    let some live := (← Db.getUserForUpdate db user.id).filter (·.active)
+      | return .error ApiError.unauthorized
+    match ← action db live with
+    | .error err => return .error err
+    | .ok (reply, settings, events) =>
+      Db.upsertUser db { live with settings }
+      return .ok (reply, events)
 
 private def builtinViews : List String :=
   ["inbox", "recent", "feed", "drafts", "narrow/has/reaction/sender/me",
@@ -54,7 +53,7 @@ private def pinForView (req : Request) (creating : Bool) : Except ApiError (Opti
 
 private def view (req : Request) (store : Store) (user : User) (pathFragment : Option String) :
     IO ApiResult :=
-  putSettings store user fun _ live => do
+  putSettings store user fun _ live => pure do
     let key := "navigation_views"
     let fragment := (pathFragment.getD (req.string "fragment")).trimAscii.toString
     if fragment.isEmpty then throw (ApiError.badRequest "A navigation view requires a fragment")
@@ -106,7 +105,7 @@ def hasAlertWord (user : User) (content : String) : Bool :=
   (readList (α := String) user "alert_words").any (matchesAlertWord content)
 
 private def alertWords (req : Request) (store : Store) (user : User) : IO ApiResult :=
-  putSettings store user fun _ live => do
+  putSettings store user fun _ live => pure do
     let key := "alert_words"
     let some words := req.get (α := Array String) key | throw (ApiError.badRequest "Invalid alert words")
     let old := readList (α := String) live key
@@ -132,18 +131,20 @@ def mutes (user : User) (senderId : Nat) : Bool :=
 
 private def mute (req : Request) (store : Store) (user : User) (rawId : String) : IO ApiResult := do
   let now ← unixSeconds
-  putSettings store user fun state live => do
-    let some target := rawId.toNat?.bind state.user? | throw (ApiError.notFound "User not found")
+  putSettings store user fun db live => do
+    let some targetId := rawId.toNat? | return .error (ApiError.notFound "User not found")
+    let some target ← Db.getUserById db targetId | return .error (ApiError.notFound "User not found")
     let key := "muted_users"
     let existing := readList (α := Json) live key
-    let changed ← if req.method == "POST" then do
-        if target.id == live.id then throw (ApiError.badRequest "Cannot mute self")
-        if mutes live target.id then throw (ApiError.badRequest "User already muted")
-        pure (existing.push (Json.mkObj [("id", toJson target.id), ("timestamp", toJson now)]))
-      else do
-        unless mutes live target.id do throw (ApiError.badRequest "User is not muted")
-        pure (existing.filter (fun entry => jget (α := Nat) entry "id" != some target.id))
-    return (ok [], setField live.settings key (toJson changed), #[scopedEvent live key [(key, toJson changed)]])
+    if req.method == "POST" then
+      if target.id == live.id then return .error (ApiError.badRequest "Cannot mute self")
+      if mutes live target.id then return .error (ApiError.badRequest "User already muted")
+      let changed := existing.push (Json.mkObj [("id", toJson target.id), ("timestamp", toJson now)])
+      return .ok (ok [], setField live.settings key (toJson changed), #[scopedEvent live key [(key, toJson changed)]])
+    else
+      unless mutes live target.id do return .error (ApiError.badRequest "User is not muted")
+      let changed := existing.filter (fun entry => jget (α := Nat) entry "id" != some target.id)
+      return .ok (ok [], setField live.settings key (toJson changed), #[scopedEvent live key [(key, toJson changed)]])
 
 private def snippetField (req : Request) (key : String) (maxLength : Nat) (creating : Bool) :
     Except ApiError (Option String) := do
@@ -163,36 +164,41 @@ private def snippetCounter (live : User) : Nat :=
 private def snippet (req : Request) (store : Store) (user : User) (rawId : Option String) :
     IO ApiResult := do
   let now ← unixSeconds
-  putSettings store user fun state live => do
+  putSettings store user fun db live => do
     let key := "saved_snippets"
     let current := readList (α := Json) live key
     let event (op : String) (fields : List (String × Json)) :=
       scopedEvent live key (("op", toJson op) :: fields)
     let creating := req.method == "POST"
     if creating then
-      let title ← snippetField req "title" 60 true
-      let content ← snippetField req "content" 10000 true
+      let title ← match snippetField req "title" 60 true with
+        | .ok v => pure v | .error err => return .error err
+      let content ← match snippetField req "content" 10000 true with
+        | .ok v => pure v | .error err => return .error err
       let keyId := "next_saved_snippet_id"
-      let id := state.users.foldl (fun sequence owner => max sequence (snippetCounter owner)) 1
+      let users ← Db.listUsers db
+      let id := users.foldl (fun sequence owner => max sequence (snippetCounter owner)) 1
       let data := Json.mkObj [("id", toJson id), ("title", toJson (title.getD "")),
         ("content", toJson (content.getD "")), ("date_created", toJson now)]
       let settings := setField (setField live.settings key (toJson (current.push data))) keyId (toJson (id + 1))
-      return (ok [("saved_snippet_id", toJson id)], settings, #[event "add" [("saved_snippet", data)]])
+      return .ok (ok [("saved_snippet_id", toJson id)], settings, #[event "add" [("saved_snippet", data)]])
     let missing := ApiError.badRequest "Saved snippet does not exist"
-    let some id := rawId.bind String.toNat? | throw missing
+    let some id := rawId.bind String.toNat? | return .error missing
     let sameId (entry : Json) := jget (α := Nat) entry "id" == some id
-    let some before := current.find? sameId | throw missing
+    let some before := current.find? sameId | return .error missing
     if req.method == "DELETE" then
       let settings := setField live.settings key (toJson (current.filter (!sameId ·)))
-      return (ok [], settings, #[event "remove" [("saved_snippet_id", toJson id)]])
-    let title ← snippetField req "title" 60 false
-    let content ← snippetField req "content" 10000 false
+      return .ok (ok [], settings, #[event "remove" [("saved_snippet_id", toJson id)]])
+    let title ← match snippetField req "title" 60 false with
+      | .ok v => pure v | .error err => return .error err
+    let content ← match snippetField req "content" 10000 false with
+      | .ok v => pure v | .error err => return .error err
     let details := title.toList.map (fun value => ("title", toJson value)) ++
       content.toList.map (fun value => ("content", toJson value))
-    if details.isEmpty then return (ok [], live.settings, #[])
+    if details.isEmpty then return .ok (ok [], live.settings, #[])
     let updated := before.mergeObj (Json.mkObj details)
     let next := current.map (fun entry => if sameId entry then updated else entry)
-    return (ok [], setField live.settings key (toJson next), #[event "update" [("saved_snippet", updated)]])
+    return .ok (ok [], setField live.settings key (toJson next), #[event "update" [("saved_snippet", updated)]])
 
 def dispatch (req : Request) (store : Store) (user : User) : IO (Option ApiResult) := do
   match req.method, req.path with

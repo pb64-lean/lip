@@ -178,6 +178,7 @@ structure Message where
   recipient : Recipient
   topic : String := ""
   content : String
+  renderedContent : String := ""
   timestamp : Nat
   client : String := "API"
   deliveredTo : Array Nat := #[]
@@ -191,7 +192,8 @@ structure Message where
 instance : BEq Message where
   beq a b :=
     a.id == b.id && a.senderId == b.senderId && a.recipient == b.recipient &&
-    a.topic == b.topic && a.content == b.content && a.timestamp == b.timestamp &&
+    a.topic == b.topic && a.content == b.content && a.renderedContent == b.renderedContent &&
+    a.timestamp == b.timestamp &&
     a.client == b.client && a.deliveredTo == b.deliveredTo &&
     a.lastEditTimestamp == b.lastEditTimestamp &&
     a.lastMovedTimestamp == b.lastMovedTimestamp &&

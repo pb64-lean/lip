@@ -76,9 +76,10 @@ private def verify (databaseUrl : String) : IO Unit := do
       timestamp := 1
       deliveredTo := #[root.id]
     }
-    let _ ← unwrap (← store.modify fun state => .ok ((), { state with
-      messages := #[early]
-      nextMessageId := 2 }, #[]))
+    let _ ← unwrap (← store.withTx fun db => do
+      let id ← Db.allocMessageId db
+      Db.upsertMessage db { early with id, renderedContent := "<p>before</p>" }
+      return .ok ())
     let _ ← unwrap (← send store root "POST" ["users", "me", "subscriptions"]
       #[("subscriptions", "[{\"name\":\"safer\"}]"), ("principals", "[2]")])
     let state ← store.read
@@ -116,9 +117,10 @@ private def verifyConcurrent (databaseUrl : String) : IO Unit := do
     ensure (snapshot.nextMessageId == 1 && cursor == -1) "queue and snapshot did not start together"
     let worker : IO Unit := do
       for _ in [:10] do
-        let _ ← unwrap (← store.modify fun state =>
-          let data := Json.mkObj [("type", toJson "write"), ("message_id", toJson state.nextMessageId)]
-          .ok ((), { state with nextMessageId := state.nextMessageId + 1 }, #[{ data }]))
+        let _ ← unwrap (← store.withEventTx fun db => do
+          let id ← Db.allocMessageId db
+          let data := Json.mkObj [("type", toJson "write"), ("message_id", toJson id)]
+          return .ok ((), #[{ data }]))
     let tasks ← (List.range 4).mapM fun _ => IO.asTask worker
     for task in tasks do IO.ofExcept task.get
     let finalState ← store.read

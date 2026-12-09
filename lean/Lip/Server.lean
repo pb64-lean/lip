@@ -184,8 +184,8 @@ private def run (config : Options) : IO UInt32 := do
     let databaseUrl ← resolveDatabaseUrl config
     let store ← Store.open databaseUrl { realmName }
     try
-      let state ← store.read
-      let role := if state.users.isEmpty then 100 else if config.admin then 200 else 400
+      let existingCount ← store.withReadIO Db.countUsers
+      let role := if existingCount == 0 then 100 else if config.admin then 200 else 400
       match ← Auth.addUser store none email fullName password role with
       | .error error => throw (IO.userError error.msg)
       | .ok user => IO.println s!"Created user {user.id} ({user.email})"; return 0
@@ -195,7 +195,7 @@ private def run (config : Options) : IO UInt32 := do
     let databaseUrl ← resolveDatabaseUrl config
     let store ← Store.open databaseUrl { realmName } (exclusiveLock := false) (seedIfEmpty := false)
     try
-      let some user := (← store.read).userByEmail? email | throw (IO.userError "No such user")
+      let some user ← store.withReadIO (Db.getUserByEmail · email) | throw (IO.userError "No such user")
       IO.println user.apiKey
       return 0
     finally
