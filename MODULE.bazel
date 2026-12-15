@@ -8,9 +8,9 @@ bazel_dep(name = "aspect_rules_ts", version = "3.10.1", dev_dependency = True)
 bazel_dep(name = "lean-web", version = "0.1.0", repo_name = "lean_web")
 archive_override(
     module_name = "lean-web",
-    integrity = "sha256-7QP5aJmYaFR0u16OBkrEk+/s7qzwxTCwK1cFLhhrw1s=",
-    strip_prefix = "lean-web-824851beeba6e6989d70c03aed22d31f00639b05",
-    urls = ["https://github.com/pb64-lean/lean-web/archive/824851beeba6e6989d70c03aed22d31f00639b05.tar.gz"],
+    integrity = "sha256-A+UpzM+z+1Odc6m/I54jT0l92xvQmzQx8Fc0w7BCzcc=",
+    strip_prefix = "lean-web-b58a71d65a6dc5ef7d4d8ef0da37d2bae74ba28e",
+    urls = ["https://github.com/pb64-lean/lean-web/archive/b58a71d65a6dc5ef7d4d8ef0da37d2bae74ba28e.tar.gz"],
 )
 
 bazel_dep(name = "lean-wasm", version = "0.1.0")
@@ -24,24 +24,24 @@ archive_override(
 bazel_dep(name = "lean-auth", version = "0.1.0", repo_name = "lean_auth")
 git_override(
     module_name = "lean-auth",
-    commit = "8e68ab229be1c6369aa9cf529edfee6e4b4836c2",
+    commit = "771f2da202b2c00c14b9794f3c954817eb4e3924",
     remote = "https://github.com/pb64-lean/lean-auth.git",
 )
 
 bazel_dep(name = "pg-lean", version = "0.1.0", repo_name = "pg_lean")
 archive_override(
     module_name = "pg-lean",
-    integrity = "sha256-uOY7sHbKe6GWVsdbv2OGQp9rS2BTvQaW3qzsBxBW1kc=",
-    strip_prefix = "pg-lean-1fb600232f358251f1261ea315fbcbb9db533086",
-    urls = ["https://github.com/pb64-lean/pg-lean/archive/1fb600232f358251f1261ea315fbcbb9db533086.tar.gz"],
+    integrity = "sha256-WdqP/B+mnc0QE+L/VjoLFELPGFBZZVbokjfbsAt/WJ0=",
+    strip_prefix = "pg-lean-dc138425b62265be0d54bbb117c569268622e065",
+    urls = ["https://github.com/pb64-lean/pg-lean/archive/dc138425b62265be0d54bbb117c569268622e065.tar.gz"],
 )
 
 bazel_dep(name = "lean-pgx", version = "0.1.0")
 archive_override(
     module_name = "lean-pgx",
-    integrity = "sha256-4Bmti5wnhx8+x2cD0LZPmuS6ER9SYc/IfI4T5e6n0ks=",
-    strip_prefix = "lean-pgx-763b5977bd9379f17be041140211fc59be11fb3f",
-    urls = ["https://github.com/pb64-lean/lean-pgx/archive/763b5977bd9379f17be041140211fc59be11fb3f.tar.gz"],
+    integrity = "sha256-YgA7zVF0WFepbDEbFIqIexmtkV3weZjkzlLjXkKHu1I=",
+    strip_prefix = "lean-pgx-bf812bacbcb9e41b43a7a6cff3ce836f076ec613",
+    urls = ["https://github.com/pb64-lean/lean-pgx/archive/bf812bacbcb9e41b43a7a6cff3ce836f076ec613.tar.gz"],
 )
 
 pgx_tools = use_extension("@lean-pgx//bazel:extensions.bzl", "lean_pgx_tools")
@@ -64,9 +64,9 @@ use_repo(npm, "lean_web_npm")
 bazel_dep(name = "http-lean", version = "0.1.0", repo_name = "http_lean")
 archive_override(
     module_name = "http-lean",
-    integrity = "sha256-m2bEgfCbOKedAqf/c+3V+1aHwPcor++Y8pnGTFeJfQs=",
-    strip_prefix = "http-lean-1adbafa69a643e1221eba00114f0ae693ed2ad74",
-    urls = ["https://github.com/pb64-lean/http-lean/archive/1adbafa69a643e1221eba00114f0ae693ed2ad74.tar.gz"],
+    integrity = "sha256-nfJ3KmXWGU55f/ku/XzNizMQNgEGehBWT9r0VzzD620=",
+    strip_prefix = "http-lean-bdbbb4c4eb6d0a40f996ea0afc4e1813bb18684c",
+    urls = ["https://github.com/pb64-lean/http-lean/archive/bdbbb4c4eb6d0a40f996ea0afc4e1813bb18684c.tar.gz"],
 )
 
 bazel_dep(name = "lean-process", version = "0.1.0", repo_name = "lean_process")
@@ -79,25 +79,25 @@ archive_override(
 
 archive_override(
     module_name = "ws-lean",
-    integrity = "sha256-0U5TcGsmj2vOKU12+TAj/0QoIt9b7BpEtdlr9XSOZLA=",
-    strip_prefix = "ws-lean-38164126a8ce0ad2b3f1e516a0ea46e41f4e2651",
-    urls = ["https://github.com/pb64-lean/ws-lean/archive/38164126a8ce0ad2b3f1e516a0ea46e41f4e2651.tar.gz"],
+    integrity = "sha256-Z4dmRa/Bo+uMinMVROMeSQJ2vf9iq7JPGvA6lcO7zKw=",
+    strip_prefix = "ws-lean-b08d6929bb1d0b0204727f71e3ff30d162266d2c",
+    urls = ["https://github.com/pb64-lean/ws-lean/archive/b08d6929bb1d0b0204727f71e3ff30d162266d2c.tar.gz"],
 )
 
 bazel_dep(name = "http2-lean", version = "0.1.0", repo_name = "http2_lean")
 archive_override(
     module_name = "http2-lean",
-    integrity = "sha256-Sh8jZRaxo6kEaW9sDrPeB/BxSk0BVpQByHqXVdgLb7M=",
-    strip_prefix = "http2-lean-831cb714aaf404790294807831a8224f12087daf",
-    urls = ["https://github.com/pb64-lean/http2-lean/archive/831cb714aaf404790294807831a8224f12087daf.tar.gz"],
+    integrity = "sha256-/ozIaHDBxJKkpwvvI9ZGVo3sbe9ENqWcAlA7ESHKjDg=",
+    strip_prefix = "http2-lean-40ece1a9ab9e2ec38e7f459b2d7e68788f6231d0",
+    urls = ["https://github.com/pb64-lean/http2-lean/archive/40ece1a9ab9e2ec38e7f459b2d7e68788f6231d0.tar.gz"],
 )
 
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 archive_override(
     module_name = "tls13-lean",
-    integrity = "sha256-W51MS5CuxAfnrD5MTScwGKoklwpFcJyisoI7OgN+cx4=",
-    strip_prefix = "tls13-lean-33bac211d8f437397c5e32fae9fba762b1c76802",
-    urls = ["https://github.com/pb64-lean/tls13-lean/archive/33bac211d8f437397c5e32fae9fba762b1c76802.tar.gz"],
+    integrity = "sha256-zU7ZdcRKnd26J44qRSjyOKH4x+ksB2beKKK/hxHmDZg=",
+    strip_prefix = "tls13-lean-54dc3e80ea8b26ccafc7cfdb2f4f293f95299c55",
+    urls = ["https://github.com/pb64-lean/tls13-lean/archive/54dc3e80ea8b26ccafc7cfdb2f4f293f95299c55.tar.gz"],
 )
 
 bazel_dep(name = "lean-logger", version = "0.1.0", repo_name = "lean_logger")
@@ -111,31 +111,31 @@ archive_override(
 bazel_dep(name = "otel-lean", version = "0.1.0", repo_name = "otel_lean")
 archive_override(
     module_name = "otel-lean",
-    integrity = "sha256-HjeTOW3r9lJKNH8B2joseN1M8nikanNpgr+Br8/Guic=",
-    strip_prefix = "otel-lean-de0a943f81e7c2be911dea226c66d72a75858711",
-    urls = ["https://github.com/pb64-lean/otel-lean/archive/de0a943f81e7c2be911dea226c66d72a75858711.tar.gz"],
+    integrity = "sha256-9u1J0BOFDedJSmiXrctiM40Y9JiiXFWDZfKSiP2sYhg=",
+    strip_prefix = "otel-lean-6cf7ac9cdd3c5ddcbb498390442071ba336b6ccb",
+    urls = ["https://github.com/pb64-lean/otel-lean/archive/6cf7ac9cdd3c5ddcbb498390442071ba336b6ccb.tar.gz"],
 )
 
 # Bzlmod applies overrides only from the root module; pin otel-lean's transitive grpc-lean deps.
 archive_override(
     module_name = "rules_lean_grpc",
-    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
-    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8",
-    urls = ["https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz"],
+    integrity = "sha256-X0wd235xDl9KHc4weHfzb026OxA/DxbfOxVtSszB2CQ=",
+    strip_prefix = "grpc-lean-51823139f3e406dfcfde3b05b8684fd18d3f7762",
+    urls = ["https://github.com/pb64-lean/grpc-lean/archive/51823139f3e406dfcfde3b05b8684fd18d3f7762.tar.gz"],
 )
 
 archive_override(
     module_name = "grpc_lean_protobuf",
-    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
-    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8/third_party/Lean-zh/protobuf",
-    urls = ["https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz"],
+    integrity = "sha256-X0wd235xDl9KHc4weHfzb026OxA/DxbfOxVtSszB2CQ=",
+    strip_prefix = "grpc-lean-51823139f3e406dfcfde3b05b8684fd18d3f7762/third_party/Lean-zh/protobuf",
+    urls = ["https://github.com/pb64-lean/grpc-lean/archive/51823139f3e406dfcfde3b05b8684fd18d3f7762.tar.gz"],
 )
 
 archive_override(
     module_name = "grpc_lean_protobuf_binary",
-    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
-    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8/third_party/Lean-zh/binary",
-    urls = ["https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz"],
+    integrity = "sha256-X0wd235xDl9KHc4weHfzb026OxA/DxbfOxVtSszB2CQ=",
+    strip_prefix = "grpc-lean-51823139f3e406dfcfde3b05b8684fd18d3f7762/third_party/Lean-zh/binary",
+    urls = ["https://github.com/pb64-lean/grpc-lean/archive/51823139f3e406dfcfde3b05b8684fd18d3f7762.tar.gz"],
 )
 
 bazel_dep(name = "rules_lean", version = "0.1.0")
