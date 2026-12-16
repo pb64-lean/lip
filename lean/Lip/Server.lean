@@ -29,7 +29,7 @@ structure Options where
 private def usage : String :=
   "Usage: lip serve [--host IPV4] [--port PORT] [--database-url URL]\n" ++
   "                 [--realm NAME] [--origin URL] [--web-root DIR] [--uploads DIR]\n" ++
-  "                 [--s3-endpoint URL --s3-bucket BUCKET [--s3-region REGION] [--s3-prefix PREFIX] [--s3-virtual-host]]\n" ++
+  "                 [--s3-endpoint HTTPS_ORIGIN --s3-bucket BUCKET [--s3-region REGION] [--s3-prefix PREFIX] [--s3-virtual-host]]\n" ++
   "                 [--google-client-id ID] [--google-oauth-json FILE]\n" ++
   "                 [--google-redirect-uri URL] [--google-signup open|existing]\n" ++
   "                 [--google-allowed-domain DOMAIN] [--google-hd DOMAIN]\n" ++
@@ -123,6 +123,16 @@ private def loadBlobStore (config : Options) : IO (BlobStore × IO Unit) := do
         match ← IO.getEnv "LIP_S3_SECRET_ACCESS_KEY" with
         | some s => pure s.trimAscii.toString
         | none => throw (IO.userError "LIP_S3_SECRET_ACCESS_KEY or LIP_S3_SECRET_ACCESS_KEY_FILE is required for S3 storage")
+    let cfg : BlobStore.S3Config := {
+      endpoint := endpoint.trimAscii.toString
+      bucket := bucket.trimAscii.toString
+      region := region.trimAscii.toString
+      accessKeyId := accessKeyId.trimAscii.toString
+      secretAccessKey := secretKey
+      keyPrefix := config.s3.prefixStr
+      pathStyle := config.s3.pathStyle
+    }
+    let _ ← IO.ofExcept (cfg.authority.mapError IO.userError)
     let s3Http ← HttpLean.Transport.create {
       client := {
         maximumRequestBytes := Http.maximumBodyBytes + 65536
@@ -132,15 +142,6 @@ private def loadBlobStore (config : Options) : IO (BlobStore × IO Unit) := do
         timeoutMs := 15000
         redirects := .disabled
       }
-    }
-    let cfg : BlobStore.S3Config := {
-      endpoint := endpoint.trimAscii.toString
-      bucket := bucket.trimAscii.toString
-      region := region.trimAscii.toString
-      accessKeyId := accessKeyId.trimAscii.toString
-      secretAccessKey := secretKey
-      keyPrefix := config.s3.prefixStr
-      pathStyle := config.s3.pathStyle
     }
     return (BlobStore.s3 s3Http cfg, s3Http.close)
   | none, none =>
@@ -219,7 +220,8 @@ private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
       (← IO.getStdout).flush
       telemetry.logInfo "lip.server" s!"Lip listening on http://{address}"
     repeat
-      try Scheduled.runDue store catch error => telemetry.logError "lip.scheduled" s!"Scheduled delivery failed: {error}"
+      try Scheduled.runDue store config.origin
+      catch error => telemetry.logError "lip.scheduled" s!"Scheduled delivery failed: {error}"
       let sleep ← Selector.sleep (Std.Time.Millisecond.Offset.ofInt 1000)
       let stopped ← Selectable.one #[⟨server.waitShutdownSelector, fun _ => pure true⟩,
         ⟨sleep, fun _ => pure false⟩]

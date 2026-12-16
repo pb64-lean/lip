@@ -524,3 +524,175 @@ test("Google OAuth user profile image, account popover, and Settings affordances
     await server.close();
   }
 });
+
+test("Wasm waits for delivery and logout confirmations", { timeout: 90000 }, async () => {
+  const pw = await loadPlaywright();
+  const server = await startLipServer();
+  const browser = await pw.chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 920 } });
+    page.setDefaultTimeout(15000);
+    await signIn(page, server.url, "alice@nyc.lean", "alice-password-123");
+    await page.locator("#open-create-channel-btn").click();
+    await page.locator("#create-ch-name").fill("confirmations");
+    await page.locator("#submit-create-channel").click();
+    await page.locator("[data-channel-id]").filter({ hasText: "confirmations" }).click();
+    const main = page.locator("#main-compose-input");
+    const banner = page.locator(".nyc-status-banner");
+    await main.fill("Schedule tests");
+    await page.locator("#main-send-btn").click();
+    const root = page.locator("#message_feed_container .nyc-message-row").filter({ hasText: "Schedule tests" });
+    await root.waitFor();
+
+    // Leave a private draft open while switching directly to the public thread.
+    await page.locator("#add-channels-btn").click();
+    await page.locator("#open-create-channel-btn").click();
+    await page.locator("#create-ch-name").fill("staff");
+    await page.getByRole("checkbox", { name: "Private channel (invite only)" }).check();
+    await page.locator("#submit-create-channel").click();
+    await page.locator("[data-channel-id]").filter({ hasText: "staff" }).click();
+    await main.fill("Staff meeting");
+    await page.locator("#main-send-btn").click();
+    const privateRoot = page.locator("#message_feed_container .nyc-message-row").filter({ hasText: "Staff meeting" });
+    await privateRoot.hover();
+    await privateRoot.locator('[data-action="reply-in-thread"]').click();
+    const thread = page.locator("#thread-compose-input");
+    await thread.fill("Private staff draft");
+    await page.locator("[data-channel-id]").filter({ hasText: "confirmations" }).click();
+    await root.hover();
+    assert.equal(await thread.inputValue(), "Private staff draft");
+    await root.locator('[data-action="reply-in-thread"]').click();
+    await page.locator("#slack-thread-messages").filter({ hasText: "Schedule tests" }).waitFor();
+    assert.equal(await thread.inputValue(), "");
+    await thread.pressSequentially("Reply later");
+    assert.equal(await thread.inputValue(), "Reply later");
+    await main.fill("Send later");
+
+    // A missing server timestamp must leave the draft intact without submitting a guessed time.
+    const dialog = page.getByRole("dialog");
+    const scheduleError = dialog.locator(".nyc-compose-error");
+    const submitSchedule = dialog.locator("#submit-schedule-msg");
+    const schedule = async (target: "main" | "thread") => {
+      await page.locator(`.nyc-compose-wrap.is-${target} [data-action="schedule-send"]`).click();
+      await submitSchedule.click();
+    };
+    const scheduled = "**/json/scheduled_messages";
+    const clock = "**/json/realm/presence";
+    await page.route(clock, route => route.fulfill({ json: { result: "success" } }), { times: 1 });
+    await schedule("main");
+    await scheduleError.filter({ hasText: "Could not get the current server time" }).waitFor();
+    assert.equal(await main.inputValue(), "Send later");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+
+    // Supply a different clock reading each time so a cached timestamp fails the assertions.
+    let now = Math.floor(Date.now() / 1000) + 86400;
+    await page.route(clock, route => route.fulfill({ json: { result: "success", server_timestamp: now } }));
+    const denyNextSchedule = () => page.route(scheduled, route => route.fulfill({
+      status: 403, json: { result: "error", msg: "Scheduling denied" },
+    }), { times: 1 });
+    await denyNextSchedule();
+    await schedule("thread");
+    await scheduleError.filter({ hasText: "Scheduling denied" }).waitFor();
+    assert.equal(await thread.inputValue(), "Reply later");
+    now += 3600;
+    const threadPost = page.waitForRequest(scheduled);
+    await submitSchedule.click();
+    const threadBody = new URLSearchParams((await threadPost).postData()!);
+    assert.equal(threadBody.get("scheduled_delivery_timestamp"), String(now + 30 * 60));
+    assert.equal(threadBody.get("topic"), "Schedule tests");
+    assert.equal(threadBody.get("content"), "Reply later");
+    await banner.filter({ hasText: "Message scheduled" }).waitFor();
+    assert.equal(await thread.inputValue(), "");
+    assert.equal(await main.inputValue(), "Send later");
+
+    // Hold the request while editing the next draft. Its confirmation only covers the first draft.
+    await banner.getByRole("button", { name: "Dismiss" }).click();
+    now += 3600;
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    await page.route(scheduled, async route => {
+      await gate;
+      await route.continue();
+    }, { times: 1 });
+    const mainPost = page.waitForRequest(scheduled);
+    await schedule("main");
+    const mainBody = new URLSearchParams((await mainPost).postData()!);
+    assert.equal(mainBody.get("scheduled_delivery_timestamp"), String(now + 30 * 60));
+    assert.equal(mainBody.get("content"), "Send later");
+    assert.equal(await main.inputValue(), "Send later");
+    await main.fill("New unsent text");
+    resume();
+    await banner.filter({ hasText: "Message scheduled" }).waitFor();
+    assert.equal(await main.inputValue(), "New unsent text");
+
+    now += 3600;
+    await root.hover();
+    await root.locator('button[aria-label="More actions"]').click();
+    await page.getByRole("button", { name: "Remind me" }).click();
+    const reminder = page.waitForRequest("**/json/reminders");
+    await page.getByRole("button", { name: "Set reminder" }).click();
+    const reminderBody = new URLSearchParams((await reminder).postData()!);
+    assert.equal(reminderBody.get("scheduled_delivery_timestamp"), String(now + 30 * 60));
+    await banner.filter({ hasText: "Reminder set" }).waitFor();
+
+    // Back changes the conversation behind the dialog. The draft still belongs to Bob.
+    await page.locator("#thread-close-btn").click();
+    await page.locator("#new-message-btn").click();
+    await page.locator(".slack-new-message-suggestion").filter({ hasText: "Bob Builder" }).click();
+    await page.waitForURL("**/#narrow/dm/2");
+    assert.equal(await main.inputValue(), "");
+    await main.fill("Private reminder for Bob");
+    await page.locator('.nyc-compose-wrap.is-main [data-action="schedule-send"]').click();
+    await submitSchedule.waitFor();
+    await page.goBack();
+    await page.locator("#message_view_header h1").filter({ hasText: "#confirmations" }).waitFor();
+    assert.equal(await main.inputValue(), "New unsent text");
+    await dialog.getByRole("button", { name: "In 5 min" }).click();
+    const submitPrivateSchedule = async () => {
+      await dialog.filter({ hasText: "Bob Builder" }).waitFor();
+      const privatePost = page.waitForRequest(scheduled);
+      await submitSchedule.click();
+      const privateBody = new URLSearchParams((await privatePost).postData()!);
+      assert.equal(privateBody.get("type"), "direct");
+      assert.equal(privateBody.get("to"), "[2]");
+      assert.equal(privateBody.get("content"), "Private reminder for Bob");
+      assert.equal(privateBody.get("scheduled_delivery_timestamp"), String(now + 5 * 60));
+    };
+    await denyNextSchedule();
+    await submitPrivateSchedule();
+    await scheduleError.filter({ hasText: "Scheduling denied" }).waitFor();
+    assert.equal(await main.inputValue(), "New unsent text");
+    now += 3600;
+    await submitPrivateSchedule();
+    await banner.filter({ hasText: "Message scheduled" }).waitFor();
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(await main.inputValue(), "New unsent text");
+    await page.goForward();
+    await page.locator("#message_view_header h1").filter({ hasText: "Bob Builder" }).waitFor();
+    assert.equal(await main.inputValue(), "");
+
+    const logout = "**/accounts/logout/";
+    const signOut = async () => {
+      await page.locator("#topbar-account-btn").click();
+      await page.locator("#sign-out-btn").click();
+    };
+    const beforeLogout = page.url();
+    await page.route(logout, route => route.fulfill({ status: 403 }), { times: 1 });
+    await signOut();
+    await banner.filter({ hasText: "Sign out failed. HTTP 403" }).waitFor();
+    assert.equal(page.url(), beforeLogout);
+    await banner.getByRole("button", { name: "Dismiss" }).click();
+    await page.route(logout, route => route.abort(), { times: 1 });
+    await signOut();
+    await banner.filter({ hasText: "Sign out failed." }).waitFor();
+    assert.equal(page.url(), beforeLogout);
+    const response = page.waitForResponse(logout);
+    await signOut();
+    assert.equal((await response).status(), 200);
+    await page.waitForURL(`${server.url}/login/`);
+    assert.ok(!(await page.context().cookies()).some(cookie => cookie.name === "sessionid"));
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});

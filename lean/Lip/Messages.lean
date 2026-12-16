@@ -1,4 +1,5 @@
 import Lip.Api
+import Lip.Http
 import Lip.Markdown
 import Lip.Preferences
 import Lip.Store
@@ -143,6 +144,61 @@ private def contentValid (content : String) : Except ApiError Unit := do
   require (!content.trimAscii.isEmpty) "Message must not be empty"
   require (content.length <= 10000) "Message is too long"
 
+private def decodeUploadHost? (authority : String) : Option String := do
+  let hostStart := authority.skipSuffixWhile (· != '@')
+  let hostPort := authority.sliceFrom hostStart
+  let portStart := hostPort.find ':'
+  let host := hostPort.sliceTo portStart
+  if !host.contains '%' then return authority
+  let decoded ← Http.decode host.toString false
+  -- Map UTS #46 label separators before DomainName lowercases and validates the host.
+  let normalized := decoded.map fun
+    | '\u3002' | '\uFF0E' | '\uFF61' => '.'
+    | c => c
+  let name ← Std.Http.URI.DomainName.ofString? normalized
+  return (authority.sliceTo hostStart).toString ++ name.val ++ (hostPort.sliceFrom portStart).toString
+
+private def uploadPath? (site : Option Std.Http.URI) (raw : String) : Option String := do
+  guard (!raw.startsWith "//")
+  let target := (raw.takeWhile fun c => c != '?' && c != '#').toString
+  let parts ← match target.splitOn "/" with
+    | "" :: parts => pure parts
+    | scheme :: "" :: authority :: parts => do
+      let origin ← site
+      let authority ← decodeUploadHost? authority
+      let url ← Std.Http.URI.parse? (scheme ++ "//" ++ authority)
+      guard (url.scheme == origin.scheme && url.host?.isSome && url.host? == origin.host? &&
+        url.port == origin.port)
+      pure parts
+    | _ => none
+  -- Expose encoded dots to RFC 3986 normalization while keeping punctuation and encoded
+  -- separators within their original segments. Only then apply the download route checks.
+  let segments := parts.toArray.map fun part =>
+    Std.Http.URI.EncodedSegment.encode ((Http.decode part false).getD part)
+  let path : Std.Http.URI.Path := { segments, absolute := true }
+  let path ← (Http.routePath (.originForm path.normalize none)).toOption
+  guard (path.head? == some "user_uploads" && path.length > 1)
+  return "/" ++ String.intercalate "/" path
+
+private def uploadPaths (state : ChatState) (site : Option Std.Http.URI) (content : String) : List String :=
+  let (_, links) := Markdown.renderMessageWithLinks content (resolveMention state)
+  (links.toList.filterMap (uploadPath? site)).eraseDups
+
+private def validateNewUploadsInDb (db : DbConn) (state : ChatState) (req : Request)
+    (content previous : String) : Async (Except ApiError Unit) := do
+  if content == previous || !content.contains '/' then return .ok ()
+  let origin := req.origin <|> jget state.realmSettings "realm_url" <|> jget state.realmSettings "realm_uri"
+  let site := origin.bind Std.Http.URI.parse?
+  let paths := uploadPaths state site content
+  if paths.isEmpty then return .ok ()
+  let retained := if previous.isEmpty then [] else uploadPaths state site previous
+  for path in paths do
+    if retained.contains path then continue
+    -- The same lookup used by downloads excludes uploads pending deletion.
+    if (← Db.getUploadByPath db path).isNone then
+      return .error (ApiError.badRequest "Attachment is unavailable")
+  return .ok ()
+
 private def topicValid (state : ChatState) (channel : Channel) (topic : String) :
     Except ApiError Unit := do
   require (topic.length <= 60) "Topic is too long"
@@ -253,11 +309,13 @@ private def deliveryEvent (state : ChatState) (message : Message) (userId : Nat)
   { data := Json.mkObj fields, audience := some #[userId], localQueueId := queueId }
 
 /-- Validate immediate and scheduled submissions with the same access and topic rules. -/
-def validateSubmissionInDb (db : DbConn) (state : ChatState) (req : Request) (userId now : Nat) :
+def validateSubmissionInDb (db : DbConn) (state : ChatState) (req : Request) (userId now : Nat)
+    (previousContent : String := "") :
     Async (Except ApiError (User × Recipient × String × String)) := do
   let content := req.string "content"
   if let .error err := contentValid content then return .error err
   let some user := (state.user? userId).filter (·.active) | return .error ApiError.unauthorized
+  if let .error err := ← validateNewUploadsInDb db state req content previousContent then return .error err
   match ← requestRecipientInDb db state req user now with
   | .error err => return .error err
   | .ok (recipient, topic) => return .ok (user, recipient, topic, content)
@@ -373,13 +431,6 @@ private def searchWords (value : String) : List String :=
     [(value.drop 1 |>.dropEnd 1).toString]
   else (value.splitOn " ").filter (!·.isEmpty)
 
-private def ftsQueryText (raw : String) : Option String :=
-  let stripped := if raw.startsWith "\"" && raw.endsWith "\"" then
-      (raw.drop 1 |>.dropEnd 1).toString
-    else raw
-  let trimmed := stripped.trimAscii.toString
-  if !trimmed.isEmpty && trimmed.toList.any Char.isAlphanum then some trimmed else none
-
 private def termMatches (state : ChatState) (userId : Nat) (message : Message) (term : Term) : Bool :=
   let text := operandText term.operand
   let flags := sharedFlags message userId
@@ -458,8 +509,12 @@ private def isSharedHistory (terms : Array Term) : Bool :=
 private def findPositiveTerm (terms : Array Term) (ops : List String) : Option Term :=
   terms.find? fun t => !t.negated && ops.contains t.operator
 
-/-- Push narrow selectivity into PostgreSQL indexes and GIN FTS before applying exact
-Zulip visibility and narrow semantics in Lean. -/
+/-- Use one required substring as a prefilter. Other words may be in a different order
+or split across topic and content. An empty search must keep every candidate. -/
+private def searchPrefilter (term : Term) : String :=
+  (searchWords (operandText term.operand)).head?.getD ""
+
+/-- Narrow the candidates in PostgreSQL before applying exact visibility and search rules. -/
 private def queryMatchingInDb (db : DbConn) (ctx : ChatState) (user : User) (terms : Array Term) :
     Async (ChatState × Array Message) := do
   -- Resolve any `with` reference message IDs so `termMatches` can inspect them.
@@ -483,9 +538,7 @@ private def queryMatchingInDb (db : DbConn) (ctx : ChatState) (user : User) (ter
         if let some topicTerm := findPositiveTerm terms ["topic", "subject"] then
           Db.listMessagesByChannelTopic db ch.id (normalizeTopic ctx (operandText topicTerm.operand))
         else if let some searchTerm := findPositiveTerm terms ["search", ""] then
-          match ftsQueryText (operandText searchTerm.operand) with
-          | some q => Db.listMessagesSearchChannel db ch.id q
-          | none => Db.listMessagesByChannel db ch.id
+          Db.listMessagesSearchChannel db ch.id (searchPrefilter searchTerm)
         else
           Db.listMessagesByChannel db ch.id
     else if let some withTerm := findPositiveTerm terms ["with"] then
@@ -496,9 +549,7 @@ private def queryMatchingInDb (db : DbConn) (ctx : ChatState) (user : User) (ter
         | .channel cid => Db.listMessagesByChannelTopic db cid target.topic
         | .direct _ => Db.listMessagesDirectForUser db user.id
     else if let some searchTerm := findPositiveTerm terms ["search", ""] then
-      match ftsQueryText (operandText searchTerm.operand) with
-      | some q => Db.listMessagesSearch db q
-      | none => Db.listMessagesForUser db user.id
+      Db.listMessagesSearch db (searchPrefilter searchTerm)
     else if (findPositiveTerm terms ["dm", "pm-with", "dm-including", "group-pm-with"]).isSome ||
         terms.any (fun t => !t.negated && t.operator == "is" &&
           ["dm", "private", "group-dm"].contains (operandText t.operand)) then
@@ -718,7 +769,8 @@ private def withEditedMessage (state : ChatState) (before : Message) (recipient 
   let changedChannel := before.recipient != recipient
   let mut after := { before with recipient, topic, content }
   if changedChannel then
-    let audience := state.messageAudience after
+    -- A previous delivery in the source channel cannot grant destination history access.
+    let audience := state.messageAudience { after with deliveredTo := #[] }
     after := { after with deliveredTo := audience, flags := after.flags.filter (audience.contains ·.userId) }
   if before.content != content then
     let rendered := renderedContent state content
@@ -734,7 +786,7 @@ private def withEditedMessage (state : ChatState) (before : Message) (recipient 
     editHistory := #[updateHistory state before after editorId timestamp] ++ before.editHistory }
 
 private def editEvent (state : ChatState) (before after : Message) (userId editorId timestamp : Nat)
-    (messageIds : Array Nat) (mode : String) : PendingEvent :=
+    (mode : String) : PendingEvent :=
   let channelFields := before.channelId?.toList.flatMap fun id =>
     [("stream_id", toJson id), ("stream_name", toJson ((state.channel? id).map (·.name) |>.getD "")),
       ("orig_subject", toJson before.topic)]
@@ -748,7 +800,7 @@ private def editEvent (state : ChatState) (before after : Message) (userId edito
     [("new_stream_id", toJson after.channelId?)]
   { data := Json.mkObj ([
        ("type", toJson "update_message"), ("user_id", toJson editorId), ("message_id", toJson after.id),
-       ("message_ids", toJson messageIds), ("flags", toJson (sharedFlags after userId)),
+       ("message_ids", toJson #[after.id]), ("flags", toJson (sharedFlags after userId)),
        ("edit_timestamp", toJson timestamp), ("rendering_only", toJson false), ("propagate_mode", toJson mode)] ++
       channelFields ++ contentFields ++ topicFields ++ movedFields)
     audience := some #[userId] }
@@ -767,31 +819,40 @@ private def edit (req : Request) (store : Store) (authenticated : User) (id : Na
     let mode := (req.param "propagate_mode").getD "change_one"
     unless ["change_one", "change_later", "change_all"].contains mode do
       return .error (ApiError.badRequest "Invalid propagate_mode")
-    let mut recipient := old.recipient
     if (req.param "content").isSome then
       unless old.senderId == user.id do
         return .error (ApiError.forbidden "You do not have permission to edit this message")
       if let .error err := contentValid content then return .error err
+      if let .error err := ← validateNewUploadsInDb db state req content old.content then return .error err
+    let mut recipient := old.recipient
+    let mut affected := #[old]
     if let some channelId := old.channelId? then
       let some channel := state.channel? channelId | return .error (ApiError.badRequest "Invalid channel")
-      if let some target := req.param "stream_id" then
-        let some destId := target.toNat? | return .error (ApiError.badRequest "Invalid channel")
-        let some destination := state.channel? destId | return .error (ApiError.badRequest "Invalid channel")
+      let destination ← if let some target := req.param "stream_id" then
+        let some destination := target.toNat?.bind state.channel?
+          | return .error (ApiError.badRequest "Invalid channel")
         if let .error err := canPost state user destination timestamp then return .error err
+        pure destination
+      else pure channel
+      recipient := .channel destination.id
+      if topic != old.topic || destination.id != channelId then
         if let .error err := topicValid state destination topic then return .error err
         if let .error err := ← canCreateTopicInDb db state user destination topic then return .error err
-        if destId != channel.id then
-          unless groupPermission user channel.settings "can_move_messages_out_of_channel_group"
-              (user.isModerator || old.senderId == user.id) &&
-            groupPermission user destination.settings "can_move_messages_within_channel_group" (!user.isGuest) do
-            return .error (ApiError.forbidden "You do not have permission to move messages between channels")
-        recipient := .channel destId
-      if topic != old.topic then
-        if recipient == old.recipient then
-          if let .error err := topicValid state channel topic then return .error err
-          if let .error err := ← canCreateTopicInDb db state user channel topic then return .error err
-        unless groupPermission user channel.settings "can_move_messages_within_channel_group" (!user.isGuest) do
-          return .error (ApiError.forbidden "You do not have permission to move messages in this channel")
+        if mode != "change_one" then
+          let topicMsgs ← Db.listMessagesByChannelTopic db channelId old.topic
+          affected := topicMsgs.filter fun message =>
+            state.canReadMessage user.id message && conversation old message &&
+              (mode == "change_all" || message.id >= id)
+        -- Authorize the entire move before writing any part of it.
+        for message in affected do
+          if destination.id != channelId then
+            unless groupPermission user channel.settings "can_move_messages_out_of_channel_group"
+                (user.isModerator || message.senderId == user.id) &&
+              groupPermission user destination.settings "can_move_messages_within_channel_group" (!user.isGuest) do
+              return .error (ApiError.forbidden "You do not have permission to move messages between channels")
+          if topic != message.topic then
+            unless groupPermission user channel.settings "can_move_messages_within_channel_group" (!user.isGuest) do
+              return .error (ApiError.forbidden "You do not have permission to move messages in this channel")
     else
       unless (req.param "stream_id").isNone && topic.isEmpty do
         return .error (ApiError.badRequest "Cannot move a direct message")
@@ -803,35 +864,20 @@ private def edit (req : Request) (store : Store) (authenticated : User) (id : Na
       cid?.bind state.channel? |>.any (fun c => c.isPrivate && !c.historyPublicToSubscribers)
     if needsAllSubs then
       state := { state with subscriptions := ← Db.listSubscriptions db }
-    let affected ←
-      if moving && mode != "change_one" then
-        match old.channelId? with
-        | some cid =>
-          let topicMsgs ← Db.listMessagesByChannelTopic db cid old.topic
-          pure (topicMsgs.filter fun message =>
-            message.id == id ||
-              (state.canReadMessage user.id message && conversation old message &&
-                (mode == "change_all" || (mode == "change_later" && message.id >= id))))
-        | none => pure #[old]
-      else pure #[old]
-    if affected.isEmpty then return .ok (ok [], #[])
-    let affectedIds := affected.map (·.id)
-    let updated := affected.map fun message =>
+    let mut events := #[]
+    for message in affected do
       let content := if message.id == id then content else message.content
-      withEditedMessage state message recipient topic content timestamp user.id
-    for m in updated do
-      Db.upsertMessage db m
-    let anchor := (updated.find? (·.id == id)).getD old
-    let oldAudience := state.messageAudience old
-    let newAudience := state.messageAudience anchor
-    let shared := oldAudience.filter newAudience.contains
-    let removed := oldAudience.filter (!newAudience.contains ·)
-    let added := newAudience.filter (!oldAudience.contains ·)
-    let mut events := shared.map fun userId => editEvent state old anchor userId user.id timestamp affectedIds mode
-    if !removed.isEmpty then
-      events := events ++ affected.map (deletionEvent · removed)
-    for userId in added do
-      events := events ++ updated.map (deliveryEvent state · userId)
+      let updated := withEditedMessage state message recipient topic content timestamp user.id
+      Db.upsertMessage db updated
+      let oldAudience := state.messageAudience message
+      let newAudience := state.messageAudience updated
+      let removed := oldAudience.filter (!newAudience.contains ·)
+      if !removed.isEmpty then
+        events := events.push (deletionEvent message removed)
+      for userId in newAudience do
+        events := events.push <| if oldAudience.contains userId then
+          editEvent state message updated userId user.id timestamp mode
+        else deliveryEvent state updated userId
     return .ok (ok [], events)
 
 private def delete (store : Store) (authenticated : User) (id : Nat) : IO ApiResult :=

@@ -80,17 +80,17 @@ private def create (req : Request) (store : Store) (user : User) : IO ApiResult 
     let id ← Db.allocScheduledMessageId db
     let item : ScheduledMessage := {
       id, userId := user.id, recipient, topic, content, deliveryAt := dueTime
-      client := req.client, readBySender := req.bool "read_by_sender"
+      client := req.client, origin := req.origin, readBySender := req.bool "read_by_sender"
     }
     Db.upsertScheduledMessage db item
     let notice := event scheduledType "add" user.id [(scheduledType, Json.arr #[scheduledJson ctx item])]
     return .ok (ok [("scheduled_message_id", toJson item.id)], #[notice])
 
-private def requestFor (item : ScheduledMessage) : Request :=
+private def requestFor (item : ScheduledMessage) (origin : Option String) : Request :=
   let params := recipientFields item.recipient item.topic item.userId |>.map fun (key, value) =>
     (key, value.getStr?.toOption.getD value.compress)
   { method := "POST", path := ["messages"], params := (("content", item.content) :: params).toArray,
-    client := item.client }
+    client := item.client, origin := origin <|> item.origin }
 
 private def update (req : Request) (store : Store) (user : User) (id : Nat) : IO ApiResult := do
   let now ← unixSeconds
@@ -112,10 +112,13 @@ private def update (req : Request) (store : Store) (user : User) (id : Nat) : IO
         match future req now with
         | .ok t => pure t | .error err => return .error err
       else pure item.deliveryAt
-    let merged := { requestFor item with params := (requestFor item).params ++ req.params }
-    let (_, recipient, topic, content) ← match ← Messages.validateSubmissionInDb db ctx merged user.id now with
+    let contentChanged := (req.param "content").any (· != item.content)
+    let original := requestFor item (if contentChanged then req.origin else none)
+    let merged := { original with params := original.params ++ req.params }
+    let (_, recipient, topic, content) ←
+      match ← Messages.validateSubmissionInDb db ctx merged user.id now item.content with
       | .ok v => pure v | .error err => return .error err
-    let updated := { item with recipient, topic, content, deliveryAt, failed := false }
+    let updated := { item with recipient, topic, content, origin := merged.origin, deliveryAt, failed := false }
     Db.upsertScheduledMessage db updated
     return .ok (ok [], #[updateScheduledEvent ctx updated])
 
@@ -179,7 +182,7 @@ private def ensureNotificationBotInDb (db : DbConn) (now : Nat) :
     }
     return (bot, #[announcement])
 
-private def deliverReminderInDb (db : DbConn) (reminder : Reminder) (now : Nat) :
+private def deliverReminderInDb (db : DbConn) (reminder : Reminder) (now : Nat) (origin : Option String) :
     Async (Except ApiError (Array PendingEvent)) := do
   let ctx ← Db.loadCoreContext db reminder.userId
   unless (ctx.user? reminder.userId).any (·.active) do return .error ApiError.unauthorized
@@ -191,6 +194,7 @@ private def deliverReminderInDb (db : DbConn) (reminder : Reminder) (now : Nat) 
     method := "POST"
     path := ["messages"]
     client := "Lip"
+    origin
     params := #[("type", "private"), ("to", (toJson #[reminder.userId]).compress), ("content", content)]
   }
   match ← Messages.submitInDb db req bot.id now with
@@ -200,7 +204,7 @@ private def deliverReminderInDb (db : DbConn) (reminder : Reminder) (now : Nat) 
     return .ok (announcements ++ sent ++ #[removeReminderEvent reminder])
 
 /-- Deliver due scheduled messages and reminders using indexed PostgreSQL queries. -/
-def runDue (store : Store) : IO Unit := do
+def runDue (store : Store) (origin : Option String := none) : IO Unit := do
   let now ← unixSeconds
   let hasDue ← store.withReadIO fun db => do
     let dueSched ← Db.listDueScheduledMessages db now
@@ -213,7 +217,7 @@ def runDue (store : Store) : IO Unit := do
     let scheduled ← Db.listDueScheduledMessages db now
     for item in scheduled do
       let sent ← if now <= item.deliveryAt + 600 then
-          Messages.submitInDb db (requestFor item) item.userId now item.readBySender
+          Messages.submitInDb db (requestFor item origin) item.userId now item.readBySender
         else pure (.error (ApiError.badRequest "Message could not be sent at the scheduled time"))
       match sent with
       | .ok (_, published) =>
@@ -226,7 +230,7 @@ def runDue (store : Store) : IO Unit := do
         events := events.push (updateScheduledEvent ctx failedItem)
     let reminders ← Db.listDueReminders db now
     for reminder in reminders do
-      match ← deliverReminderInDb db reminder now with
+      match ← deliverReminderInDb db reminder now origin with
       | .ok published =>
         events := events ++ published
       | .error _ =>

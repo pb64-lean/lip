@@ -86,26 +86,30 @@ def parseForm (body : String) : Except ApiError (Array (String × String)) := do
     fields := fields.push (key, value)
   return fields
 
-def incoming (request : Std.Http.Request Std.Http.Body.Stream) : Except ApiError Incoming := do
-  let target := request.line.uri
+/-- Decode and validate path segments identically for incoming requests and local links. -/
+def routePath (target : Std.Http.RequestTarget) : Except ApiError (List String) := do
   match target with
   | .originForm .. | .absoluteForm .. => pure ()
   | _ => throw (ApiError.badRequest "Unsupported request target")
-  let segments := target.path.segments.toList
-  let navigation := match segments.map (·.decode) |>.filter (· != some "") with
+  let segments := target.path.segments.toList.map (·.decode) |>.filter (· != some "")
+  let navigation := match segments with
     | some "json" :: some "navigation_views" :: _
     | some "api" :: some "v1" :: some "navigation_views" :: _ => true
     | _ => false
-  let path ← segments.mapM fun segment => do
-    let some segment := segment.decode | throw (ApiError.badRequest "Invalid URL path encoding")
+  segments.mapM fun segment => do
+    let some segment := segment | throw (ApiError.badRequest "Invalid URL path encoding")
     if (!navigation && segment.contains '/') || segment.contains '\\' || segment.contains '\x00' ||
         segment == "." || segment == ".." then
       throw (ApiError.badRequest "Invalid path segment")
     return segment
+
+def incoming (request : Std.Http.Request Std.Http.Body.Stream) : Except ApiError Incoming := do
+  let target := request.line.uri
+  let path ← routePath target
   let out := toString target
   let query ← parseForm (String.intercalate "?" ((out.splitOn "?").drop 1))
   return {
-    method := toString request.line.method, path := path.filter (!·.isEmpty), query
+    method := toString request.line.method, path, query
     headers := request.line.headers, body := request.body
   }
 

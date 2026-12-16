@@ -34,11 +34,6 @@ def pollClient : Web.Http.Client := {
   timeoutMs := 45000
 }
 
-def manualRedirectClient : Web.Http.Client := {
-  apiClient with
-  redirect := .manual
-}
-
 inductive ApiFailure where
   | unauthorized
   | badEventQueue
@@ -66,7 +61,7 @@ private def parseJsonResponse (resp : Web.Http.Response) : Except ApiFailure Jso
     | .error err =>
       if resp.status >= 400 then throw (.message s!"HTTP {resp.status}")
       else throw (.message s!"Invalid JSON: {err}")
-  if resp.status >= 400 || JsonCodec.getStr json "result" == "error" then
+  if resp.status < 200 || resp.status >= 300 || JsonCodec.getStr json "result" == "error" then
     let code := JsonCodec.getStr json "code"
     if code == "BAD_EVENT_QUEUE_ID" then throw .badEventQueue
     throw (.message (JsonCodec.getStr json "msg" s!"Request failed ({resp.status})"))
@@ -305,8 +300,18 @@ def deleteDraft (csrf : String) (draftId : Nat) : Task AppEffects (Except ApiFai
   (sendJson apiClient "DELETE" s!"/json/drafts/{draftId}" csrf).bind fun res =>
     .pure <| res.map (fun _ => ())
 
-def createScheduledMessage (csrf msgType : String) (toJsonVal : Json) (topic content : String) (deliverAt : Nat) :
-    Task AppEffects (Except ApiFailure Unit) :=
+/-- Read the server clock at submission time, independently of bootstrap and presence updates. -/
+private def withDeliveryTime (delayMinutes : Nat)
+    (submit : Nat → Task AppEffects (Except ApiFailure Unit)) : Task AppEffects (Except ApiFailure Unit) := do
+  match ← sendJson apiClient "GET" "/json/realm/presence" "" with
+  | .error err => return .error err
+  | .ok data =>
+    let some now := (JsonCodec.getOptNat data "server_timestamp").filter (· > 0)
+      | return .error (.message "Could not get the current server time. Please try again.")
+    submit (now + max 1 delayMinutes * 60)
+
+def createScheduledMessage (csrf msgType : String) (toJsonVal : Json) (topic content : String) (delayMinutes : Nat) :
+    Task AppEffects (Except ApiFailure Unit) := withDeliveryTime delayMinutes fun deliverAt =>
   let params := [
     ("type", msgType),
     ("to", toJsonVal.compress),
@@ -321,7 +326,8 @@ def deleteScheduledMessage (csrf : String) (schedId : Nat) : Task AppEffects (Ex
   (sendJson apiClient "DELETE" s!"/json/scheduled_messages/{schedId}" csrf).bind fun res =>
     .pure <| res.map (fun _ => ())
 
-def createReminder (csrf : String) (msgId deliverAt : Nat) : Task AppEffects (Except ApiFailure Unit) :=
+def createReminder (csrf : String) (msgId delayMinutes : Nat) : Task AppEffects (Except ApiFailure Unit) :=
+  withDeliveryTime delayMinutes fun deliverAt =>
   let params := [
     ("message_id", toString msgId),
     ("scheduled_delivery_timestamp", toString deliverAt)
@@ -375,17 +381,31 @@ def revokeGoogleGrant (csrf : String) : Task AppEffects (Except ApiFailure Unit)
   (sendJson apiClient "POST" "/json/oauth/google/revoke" csrf).bind fun res =>
     .pure <| res.map (fun _ => ())
 
-def logout (csrf : String) : Task AppEffects Unit :=
+def linkGoogleAccount (csrf : String) : Task AppEffects (Except ApiFailure String) :=
+  (sendJson apiClient "POST" "/json/oauth/google/link" csrf).bind fun res =>
+    .pure <| res.bind fun j =>
+      let url := JsonCodec.getStr j "authorize_url"
+      if url.startsWith "https://accounts.google.com/" then .ok url
+      else .error (.message "Invalid Google authorization URL.")
+
+def logout (csrf : String) : Task AppEffects (Except ApiFailure Unit) :=
   let req : HttpLean.Request := {
     method := "POST"
     url := "/accounts/logout/"
     headers := #[
+      ("Accept", "application/json"),
       ("X-CSRFToken", csrf),
       ("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
     ]
     body := (Util.encodeForm [("csrfmiddlewaretoken", csrf)]).toUTF8
   }
-  liftHttp <| (manualRedirectClient.send req).bind fun _ => .pure ()
+  liftHttp <| (apiClient.send req).bind fun result =>
+    .pure <| match result with
+      | .error fail => .error (transportError fail)
+      | .ok resp =>
+        if resp.responseType.filtered || resp.status < 200 || resp.status >= 300 then
+          .error (.message s!"HTTP {resp.status}")
+        else .ok ()
 
 /-- Read a browser FileHandle in chunks (up to 16 MiB) and release it. -/
 private def readBrowserFile (handle : LeanWasm.Browser.Handle) :

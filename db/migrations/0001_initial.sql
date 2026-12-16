@@ -60,6 +60,12 @@ CREATE TABLE IF NOT EXISTS lip.external_identities (
   PRIMARY KEY (issuer, subject)
 );
 CREATE INDEX IF NOT EXISTS external_identities_user_id_idx ON lip.external_identities(user_id);
+-- Apply to existing installations too. Conflicting legacy links require review,
+-- never choose a winning identity automatically.
+CREATE UNIQUE INDEX IF NOT EXISTS external_identities_provider_user_idx
+  ON lip.external_identities(provider, user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS external_identities_provider_subject_idx
+  ON lip.external_identities(provider, subject);
 
 CREATE TABLE IF NOT EXISTS lip.oauth_grants (
   provider TEXT NOT NULL,

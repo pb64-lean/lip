@@ -41,7 +41,7 @@ structure OAuthService where
   refreshManager : RefreshManager
   policy : Auth.OAuthProvisionPolicy := {}
   tokenKey? : Option ByteArray := none
-  private pending : Std.Mutex (Std.HashMap String AuthTransaction)
+  private pending : Std.Mutex (Std.HashMap String (AuthTransaction × Option String))
   close : IO Unit := pure ()
 
 namespace OAuthService
@@ -69,7 +69,8 @@ def createManaged (config : ProviderConfig) (policy : Auth.OAuthProvisionPolicy 
 
 /-- Initiate an OAuth 2.0 Authorization Code + PKCE flow. Returns `(cookieTxId, authorizeUrl)`. -/
 def start (svc : OAuthService) (returnTo? : Option String := none)
-    (extraScopes : Array String := #[]) (loginHint? : Option String := none) :
+    (extraScopes : Array String := #[]) (loginHint? : Option String := none)
+    (linkSession? : Option String := none) :
     IO (Except ApiError (String × String)) := do
   match ← svc.client.startAuthorization 600 extraScopes returnTo? loginHint? with
   | .error err => return .error (mapOAuthError err)
@@ -78,21 +79,20 @@ def start (svc : OAuthService) (returnTo? : Option String := none)
     let now ← svc.client.nowSeconds
     let stored ← svc.pending.atomically do
       let map ← get
-      let mut pruned : Std.HashMap String AuthTransaction := {}
+      let mut pruned := map
       for (k, v) in map.toArray do
-        if now < v.expiresAt then pruned := pruned.insert k v
+        if now ≥ v.1.expiresAt then pruned := pruned.erase k
       if pruned.size ≥ maxPendingTransactions then
         set pruned
         return false
-      set (pruned.insert txId tx)
+      set (pruned.insert txId (tx, linkSession?))
       return true
     unless stored do
       return .error { status := 429, code := "RATE_LIMIT_HIT", msg := "Too many pending sign-ins; please try again" }
     return .ok (txId, url)
 
-private def persistTokens (svc : OAuthService) (store : Store) (userId : Nat)
-    (issuer subject : String) (tokens : TokenSet) : IO Unit := do
-  let some key := svc.tokenKey? | return
+private def encryptGrant (svc : OAuthService) (key : ByteArray) (userId : Nat)
+    (issuer subject : String) (tokens : TokenSet) : IO (Except ApiError OAuthGrant) := do
   let payload : StoredTokenPayload := {
     accessToken := tokens.accessToken
     tokenType := tokens.tokenType
@@ -101,17 +101,35 @@ private def persistTokens (svc : OAuthService) (store : Store) (userId : Nat)
   }
   let aad := grantAad svc.providerName issuer subject userId
   match ← TokenCipher.encrypt key aad (toJson payload).compress with
-  | .error _ => pure ()
+  | .error _ => return .error { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Could not encrypt OAuth grant" }
   | .ok envelope =>
-    let scopes := parseScopeList tokens.scope?
-    let _ ← Auth.saveOAuthGrant store svc.providerName issuer subject userId scopes envelope tokens.expiresAt?
-    pure ()
+    return .ok {
+      provider := svc.providerName, issuer, subject, userId, scopes := parseScopeList tokens.scope?
+      encryptedToken := envelope, expiresAt := tokens.expiresAt?, updatedAt := ← unixSeconds
+    }
+
+-- The user ID is authenticated by the cipher. This lookup only prepares the
+-- envelope. The write transaction resolves and authorizes the account again.
+private def prepareGrant (svc : OAuthService) (store : Store) (claims : OidcClaims)
+    (tokens : TokenSet) : IO (Except ApiError (Option OAuthGrant)) := do
+  let some key := svc.tokenKey? | return .ok none
+  let userId ← store.withReadIO fun db => do
+    if let some identity ← Db.getExternalIdentity db claims.issuer claims.subject then
+      return identity.userId
+    if let some email := claims.email? then
+      if let some user ← Db.getUserByEmail db email then return user.id
+    return (← Db.getRealm db).nextUserId
+  return (← svc.encryptGrant key userId claims.issuer claims.subject tokens).map some
+
+inductive Completion where
+  | signedIn (user : User) (returnTo : String)
+  | linked
 
 /-- Consume the single-use pending transaction `txId`, complete the OAuth code exchange
 and OIDC ID-token verification, provision/link the Lip user, and optionally persist
 encrypted OAuth tokens for in-app use. -/
-def complete (svc : OAuthService) (store : Store) (txId : String) (params : CallbackParams) :
-    IO (Except ApiError (User × String)) := do
+def complete (svc : OAuthService) (store : Store) (txId : String) (params : CallbackParams)
+    (sessionToken? : Option String := none) : IO (Except ApiError Completion) := do
   if txId.isEmpty then
     return .error (ApiError.badRequest "Missing sign-in session cookie; please try again")
   let tx? ← svc.pending.atomically do
@@ -121,29 +139,41 @@ def complete (svc : OAuthService) (store : Store) (txId : String) (params : Call
       set (map.erase txId)
       return some tx
     | none => return none
-  let some tx := tx? | return .error (ApiError.badRequest "Sign-in session expired or already used; please try again")
+  let some (tx, linkSession?) := tx? | return .error (ApiError.badRequest "Sign-in session expired or already used; please try again")
+  if let some token := linkSession? then
+    unless sessionToken?.any (Auth.equal token) do
+      return .error (ApiError.forbidden "Google linking requires the original signed-in session")
   match ← svc.client.completeAuthorization tx params with
   | .error err => return .error (mapOAuthError err)
   | .ok (tokens, claims) =>
-    match ← Auth.findOrProvisionOAuthUser store svc.providerName claims svc.policy with
+    let grant? ← match ← svc.prepareGrant store claims tokens with
+      | .error err => return .error err
+      | .ok grant? => pure grant?
+    match ← Auth.findOrProvisionOAuthUser store svc.providerName claims svc.policy linkSession? grant? with
     | .error err => return .error err
     | .ok user =>
-      persistTokens svc store user.id claims.issuer claims.subject tokens
-      return .ok (user, tx.returnTo)
+      if linkSession?.isSome then return .ok .linked
+      return .ok (.signedIn user tx.returnTo)
+
+private def decryptGrant (svc : OAuthService) (grant : OAuthGrant) :
+    Except ApiError StoredTokenPayload := do
+  let some key := svc.tokenKey?
+    | throw { status := 500, code := "OAUTH_VAULT_ERROR", msg := "OAuth token vault is not configured" }
+  let aad := grantAad grant.provider grant.issuer grant.subject grant.userId
+  let .ok raw := TokenCipher.decrypt key aad grant.encryptedToken
+    | throw { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Stored OAuth grant could not be decrypted" }
+  let .ok payload := Json.parse raw >>= fromJson? (α := StoredTokenPayload)
+    | throw { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Stored OAuth grant is malformed" }
+  return payload
 
 /-- Retrieve a valid OAuth access token for `userId`, transparently refreshing (coalesced
 per user) and re-encrypting the stored grant if it is expiring within 60 seconds. -/
 def getFreshAccessToken (svc : OAuthService) (store : Store) (userId : Nat) :
     IO (Except ApiError String) := do
-  let some key := svc.tokenKey? | return .error (ApiError.badRequest "OAuth token vault is not configured")
   let some grant ← store.withReadIO (Db.getOAuthGrant · svc.providerName userId)
     | return .error (ApiError.notFound "No connected OAuth grant for user")
-  let aad := grantAad grant.provider grant.issuer grant.subject userId
-  let raw ← match TokenCipher.decrypt key aad grant.encryptedToken with
-    | .error _ => return .error { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Stored OAuth grant could not be decrypted" }
-    | .ok text => pure text
-  let payload ← match Json.parse raw >>= fromJson? (α := StoredTokenPayload) with
-    | .error _ => return .error { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Stored OAuth grant is malformed" }
+  let payload ← match svc.decryptGrant grant with
+    | .error err => return .error err
     | .ok p => pure p
   let now ← svc.client.nowSeconds
   let stillFresh := match grant.expiresAt with
@@ -153,31 +183,42 @@ def getFreshAccessToken (svc : OAuthService) (store : Store) (userId : Nat) :
     return .ok payload.accessToken
   let some rt := payload.refreshToken?
     | return .error (ApiError.unauthorized "OAuth access token expired and no refresh token is stored")
-  let grantKey := s!"{svc.providerName}:{userId}"
-  match ← svc.refreshManager.coalesce grantKey (svc.client.refreshToken rt) with
-  | .error err => return .error (mapOAuthError err)
-  | .ok refreshed =>
+  -- Coalesce the write as well as the exchange. Only callers holding this
+  -- exact grant may share its refreshed token.
+  let refresh : IO (Except OAuthError TokenSet) := do
+    let refreshed ← match ← svc.client.refreshToken rt with
+      | .error err => return .error err
+      | .ok tokens => pure tokens
     let merged : TokenSet := {
       refreshed with
       scope? := refreshed.scope?.or payload.scope?
       refreshToken? := refreshed.refreshToken?.or (some rt)
     }
-    persistTokens svc store userId grant.issuer grant.subject merged
-    return .ok merged.accessToken
+    let some key := svc.tokenKey? | return .error .unavailable
+    let .ok next ← svc.encryptGrant key userId grant.issuer grant.subject merged | return .error .unavailable
+    if let .error _ ← Auth.saveRefreshedOAuthGrant store grant next then
+      return .error .unavailable
+    return .ok merged
+  match ← svc.refreshManager.coalesce grant.encryptedToken refresh with
+  | .error err => return .error (mapOAuthError err)
+  | .ok refreshed => return .ok refreshed.accessToken
 
 /-- Revoke and remove any stored OAuth grant for `userId`. -/
 def revokeUserGrant (svc : OAuthService) (store : Store) (userId : Nat) :
     IO (Except ApiError Unit) := do
-  let grant? ← store.withReadIO (Db.getOAuthGrant · svc.providerName userId)
-  if let (some key, some grant) := (svc.tokenKey?, grant?) then
-    let aad := grantAad grant.provider grant.issuer grant.subject userId
-    if let .ok raw := TokenCipher.decrypt key aad grant.encryptedToken then
-      if let .ok (payload : StoredTokenPayload) := Json.parse raw >>= fromJson? then
-        if let some rt := payload.refreshToken? then
-          let _ ← svc.client.revokeToken rt (some "refresh_token")
-        else if !payload.accessToken.isEmpty then
-          let _ ← svc.client.revokeToken payload.accessToken (some "access_token")
-  Auth.deleteOAuthGrant store svc.providerName userId
+  let some grant ← store.withReadIO (Db.getOAuthGrant · svc.providerName userId) | return .ok ()
+  let payload ← match svc.decryptGrant grant with
+    | .error err => return .error err
+    | .ok p => pure p
+  let (token, hint) := match payload.refreshToken? with
+    | some rt => (rt, "refresh_token")
+    | none => (payload.accessToken, "access_token")
+  if token.isEmpty then
+    return .error { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Stored OAuth grant is malformed" }
+  match ← svc.client.revokeToken token (some hint) with
+  | .error _ =>
+    return .error { status := 502, code := "OAUTH_UPSTREAM_ERROR", msg := "Google did not confirm revocation. Please retry." }
+  | .ok () => Auth.deleteRevokedOAuthGrant store grant
 
 /-- Safe non-secret JSON summary of a user's linked external identities and granted OAuth scopes. -/
 def statusJsonFrom (identities : Array ExternalIdentity) (grants : Array OAuthGrant)

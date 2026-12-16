@@ -45,15 +45,15 @@ inductive Msg where
   | insertMention (target : String) (user : UserProfile)
   | insertEmoji (target : String) (emojiName : String)
   | toggleComposerPreview
-  | previewRendered (result : Except Api.ApiFailure String)
+  | previewRendered (route : ViewRoute) (result : Except Api.ApiFailure String)
   | triggerUpload (target : String)
   | composerFilesInput (input : Forms.Input)
   | threadFilesInput (input : Forms.Input)
-  | uploadDone (target : String) (result : Except Api.ApiFailure String)
+  | uploadDone (target : ComposerSubmission) (result : Except Api.ApiFailure String)
   | sendMainMessage
-  | mainMessageSent (result : Except Api.ApiFailure Nat)
+  | mainMessageSent (submitted : ComposerSubmission) (result : Except Api.ApiFailure Nat)
   | saveCurrentDraft
-  | draftSaved (result : Except Api.ApiFailure Unit)
+  | draftSaved (submitted : ComposerSubmission) (result : Except Api.ApiFailure Unit)
   -- New Message "To:" Screen
   | openNewMessage
   | closeNewMessage
@@ -75,7 +75,7 @@ inductive Msg where
   | threadComposerFormat (kind : String)
   | toggleAlsoSendToChannel
   | sendThreadReply
-  | threadReplySent (alsoChannel : Bool) (streamId : Nat) (content : String) (result : Except Api.ApiFailure Nat)
+  | threadReplySent (submitted : ComposerSubmission) (alsoChannel : Bool) (result : Except Api.ApiFailure Nat)
   -- Message Actions (Main Feed & Thread)
   | toggleActionMenu (msgId : Nat) (inThread : Bool)
   | toggleReaction (msgId : Nat) (emojiName emojiCode reactionType : String)
@@ -109,6 +109,7 @@ inductive Msg where
   | openScheduleModal (inThread : Bool)
   | scheduleDelay (minutes : Nat)
   | submitScheduledMessage
+  | messageScheduled (submitted : ComposerSubmission) (delayMinutes : Nat) (result : Except Api.ApiFailure Unit)
   | restoreDraft (draft : Draft)
   | deleteDraft (draftId : Nat)
   | deleteScheduled (schedId : Nat)
@@ -140,11 +141,13 @@ inductive Msg where
   | closeModal
   | copySelfEmail
   | startGoogleAuth (returnPath : String) (loginHint : Option String)
+  | linkGoogleAccount
+  | googleLinkStarted (result : Except Api.ApiFailure String)
   | revokeGoogleGrant
   | googleGrantRevoked (result : Except Api.ApiFailure Unit)
   | oauthStatusLoaded (result : Except Api.ApiFailure OAuthStatus)
   | signOut
-  | signOutDone
+  | signOutDone (result : Except Api.ApiFailure Unit)
   -- Generic action completion
   | apiDone (successBanner : Option String) (result : Except Api.ApiFailure Unit)
 

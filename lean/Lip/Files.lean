@@ -144,8 +144,9 @@ private def referencesInDb (db : DbConn) (userId : Nat) (path : String) : Async 
   let ctx ← Db.loadCoreContext db userId
   return (msgs.filter (ctx.canReadMessage userId)).map (·.id)
 
-private def metadata (file : Upload) (messageIds : Array Nat) : Json := Json.mkObj [
-  ("id", toJson file.id), ("name", toJson file.fileName), ("path_id", toJson (pathId file)),
+private def metadata (file : Upload) (messageIds : Array Nat) (deletionPending : Bool := false) : Json := Json.mkObj [
+  ("id", toJson file.id), ("name", toJson file.fileName),
+  if deletionPending then ("deletion_pending", toJson true) else ("path_id", toJson (pathId file)),
   ("size", toJson file.size), ("create_time", toJson (file.timestamp * 1000)),
   ("message_ids", toJson messageIds)
 ]
@@ -186,10 +187,10 @@ private def save (store : Store) (blobs : BlobStore) (user : User) (file : FormF
       return .ok (ok [("uri", toJson path), ("url", toJson path), ("filename", toJson filename)],
         #[attachmentEvent upload #[] used "add"])
   catch error =>
-    let _ ← (blobs.delete key).toBaseIO
+    blobs.delete key
     throw error
   if let .error _ := result then
-    let _ ← (blobs.delete key).toBaseIO
+    blobs.delete key
   return result
 
 def upload (request : Http.Incoming) (store : Store) (blobs : BlobStore) (user : User) :
@@ -227,25 +228,32 @@ def attachmentList (store : Store) (user : User) : IO Json :=
   store.withReadIO fun db => do
     let uploads ← Db.listUserUploads db user.id
     let used ← Db.totalUploadBytes db
-    let items ← uploads.mapM fun file => do
-      let refs ← referencesInDb db user.id file.path
-      return metadata file refs
+    let items ← uploads.mapM fun (file, deletionPending) => do
+      -- The owner can retry by ID without exposing a pending file or linking new messages.
+      let refs ← if deletionPending then pure #[] else referencesInDb db user.id file.path
+      return metadata file refs deletionPending
     return ok [("attachments", toJson items), ("upload_space_used", toJson used)]
 
 def removeAttachment (store : Store) (blobs : BlobStore) (user : User) (id : Nat) :
     IO ApiResult := do
-  let result ← store.withEventTx fun db => do
+  let pending ← store.withTx fun db => do
     unless (← Db.getUserById db user.id).any (·.active) do return .error ApiError.unauthorized
     let some file ← Db.getUploadById db id | return .error (ApiError.notFound "Attachment not found")
     unless file.ownerId == user.id do return .error (ApiError.notFound "Attachment not found")
-    Db.deleteUpload db id
+    Db.markUploadForDeletion db id
+    return .ok file
+  let file ← match pending with
+    | .error err => return .error err
+    | .ok file => pure file
+  try blobs.delete (file.path.splitOn "/").getLast! catch _ =>
+    return .error {
+      status := 503, code := "ATTACHMENT_DELETE_FAILED"
+      msg := "Could not delete attachment from storage. Please retry."
+    }
+  store.withEventTx fun db => do
+    -- A concurrent retry may already have removed this row and published its event.
+    unless ← Db.deleteUpload db file do return .ok (ok [], #[])
     let used ← Db.totalUploadBytes db
-    return .ok (file, #[attachmentEvent file #[] used "remove"])
-  match result with
-  | .error error => return .error error
-  | .ok file =>
-    let key := (file.path.splitOn "/").getLast!
-    let _ ← (blobs.delete key).toBaseIO
-    return .ok (ok [])
+    return .ok (ok [], #[attachmentEvent file #[] used "remove"])
 
 end Lip.Files

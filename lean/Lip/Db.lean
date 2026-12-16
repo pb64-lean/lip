@@ -28,7 +28,15 @@ structure RealmMeta where
 
 namespace Db
 
-def toInt64 (n : Nat) : Int64 := Int64.ofNat n
+/-- PostgreSQL BIGINT is signed. Int64.ofNat alone wraps modulo 2^64,
+so an oversized request ID could otherwise select a different account. -/
+def toInt64? (n : Nat) : Option Int64 :=
+  if n ≤ Int64.maxValue.toInt.toNat then some (Int64.ofNat n) else none
+
+def toInt64 (n : Nat) : Async Int64 := do
+  let some value := toInt64? n
+    | throw (IO.Error.invalidArgument none 0 "Value out of range for PostgreSQL BIGINT")
+  return value
 
 def fromInt64 (n : Int64) : Nat := n.toInt.toNat
 
@@ -36,8 +44,8 @@ def toInt32 (n : Nat) : Int32 := Int32.ofNat n
 
 def fromInt32 (n : Int32) : Nat := n.toInt.toNat
 
-def toPgInt8Array (arr : Array Nat) : LipDb.Types.PgCatalogInt8 :=
-  arr.map (fun n => some (toInt64 n))
+def toPgInt8Array (arr : Array Nat) : Async LipDb.Types.PgCatalogInt8 :=
+  arr.mapM fun n => some <$> toInt64 n
 
 def fromPgInt8Array (arr : LipDb.Types.PgCatalogInt8) : Array Nat :=
   arr.filterMap (fun o => o.map fromInt64)
@@ -49,9 +57,9 @@ def fromPgTextArray (arr : LipDb.Types.PgCatalogText) : Array String :=
   arr.filterMap id
 
 private def encodeRecipient : Recipient →
-    (LipDb.Types.LipRecipientKind × Option Int64 × LipDb.Types.PgCatalogInt8)
-  | .channel id => (.channel, some (toInt64 id), #[])
-  | .direct users => (.direct, none, toPgInt8Array users)
+    Async (LipDb.Types.LipRecipientKind × Option Int64 × LipDb.Types.PgCatalogInt8)
+  | .channel id => do return (.channel, some (← toInt64 id), #[])
+  | .direct users => do return (.direct, none, ← toPgInt8Array users)
 
 private def decodeRecipient (kind : LipDb.Types.LipRecipientKind)
     (channelId : Option Int64) (directUsers : LipDb.Types.PgCatalogInt8) :
@@ -167,7 +175,7 @@ private def mkDraft (id userId : Int64) (recipientKind : LipDb.Types.LipRecipien
 private def mkScheduled (id userId : Int64) (recipientKind : LipDb.Types.LipRecipientKind)
     (channelId : Option Int64) (directUserIds : LipDb.Types.PgCatalogInt8)
     (topic content : String) (deliveryAt : Int64) (client : String)
-    (readBySender failed : Bool) : IO ScheduledMessage := do
+    (readBySender failed : Bool) (origin : Option String) : IO ScheduledMessage := do
   let recipient ← IO.ofExcept ((decodeRecipient recipientKind channelId directUserIds).mapError IO.userError)
   return {
     id := fromInt64 id
@@ -177,6 +185,7 @@ private def mkScheduled (id userId : Int64) (recipientKind : LipDb.Types.LipReci
     content
     deliveryAt := fromInt64 deliveryAt
     client
+    origin
     readBySender
     failed
   }
@@ -217,23 +226,23 @@ def getRealm? (db : DbConn) : Async (Option RealmMeta) := do
 def getRealm (db : DbConn) : Async RealmMeta := do
   return (← getRealm? db).getD {}
 
-def upsertRealm (db : DbConn) (r : RealmMeta) : Async Unit :=
+def upsertRealm (db : DbConn) (r : RealmMeta) : Async Unit := do
   exec "upsert_realm" (LipDb.Queries.UpsertRealm.run db {
     realmName := r.realmName
     realmSettings := r.realmSettings.compress
-    defaultChannelIds := toPgInt8Array r.defaultChannelIds
-    nextUserId := toInt64 r.nextUserId
-    nextChannelId := toInt64 r.nextChannelId
-    nextMessageId := toInt64 r.nextMessageId
-    nextDraftId := toInt64 r.nextDraftId
-    nextScheduledMessageId := toInt64 r.nextScheduledMessageId
-    nextReminderId := toInt64 r.nextReminderId
-    nextUploadId := toInt64 r.nextUploadId
+    defaultChannelIds := ← toPgInt8Array r.defaultChannelIds
+    nextUserId := ← toInt64 r.nextUserId
+    nextChannelId := ← toInt64 r.nextChannelId
+    nextMessageId := ← toInt64 r.nextMessageId
+    nextDraftId := ← toInt64 r.nextDraftId
+    nextScheduledMessageId := ← toInt64 r.nextScheduledMessageId
+    nextReminderId := ← toInt64 r.nextReminderId
+    nextUploadId := ← toInt64 r.nextUploadId
   })
 
-def updateRealmDefaults (db : DbConn) (ids : Array Nat) : Async Unit :=
+def updateRealmDefaults (db : DbConn) (ids : Array Nat) : Async Unit := do
   exec "update_realm_defaults" (LipDb.Queries.UpdateRealmDefaults.run db {
-    defaultChannelIds := toPgInt8Array ids
+    defaultChannelIds := ← toPgInt8Array ids
   })
 
 def allocUserId (db : DbConn) : Async Nat := do
@@ -249,7 +258,7 @@ def allocMessageId (db : DbConn) : Async Nat := do
   requireId "alloc_message_id" row.val.id
 
 def allocDraftIds (db : DbConn) (count : Nat) : Async Nat := do
-  let row ← unwrap "alloc_draft_ids" (← LipDb.Queries.AllocDraftIds.run db { count := toInt64 count })
+  let row ← unwrap "alloc_draft_ids" (← LipDb.Queries.AllocDraftIds.run db { count := ← toInt64 count })
   requireId "alloc_draft_ids" row.val.startId
 
 def allocScheduledMessageId (db : DbConn) : Async Nat := do
@@ -267,7 +276,8 @@ def allocUploadId (db : DbConn) : Async Nat := do
 -- Users
 
 def getUserById (db : DbConn) (id : Nat) : Async (Option User) := do
-  match ← unwrap "get_user_by_id" (← LipDb.Queries.GetUserById.run db { id := toInt64 id }) with
+  let some id := toInt64? id | return none
+  match ← unwrap "get_user_by_id" (← LipDb.Queries.GetUserById.run db { id }) with
   | none => return none
   | some row =>
     let u := row.val
@@ -275,7 +285,8 @@ def getUserById (db : DbConn) (id : Nat) : Async (Option User) := do
       u.joinedAt u.avatarUrl u.isBot u.botOwnerId u.settings)
 
 def getUserForUpdate (db : DbConn) (id : Nat) : Async (Option User) := do
-  match ← unwrap "get_user_for_update" (← LipDb.Queries.GetUserForUpdate.run db { id := toInt64 id }) with
+  let some id := toInt64? id | return none
+  match ← unwrap "get_user_for_update" (← LipDb.Queries.GetUserForUpdate.run db { id }) with
   | none => return none
   | some row =>
     let u := row.val
@@ -302,19 +313,19 @@ def countUsers (db : DbConn) : Async Nat := do
   let row ← unwrap "count_users" (← LipDb.Queries.CountUsers.run db {})
   return row.val.count.map fromInt64 |>.getD 0
 
-def upsertUser (db : DbConn) (u : User) : Async Unit :=
+def upsertUser (db : DbConn) (u : User) : Async Unit := do
   exec "upsert_user" (LipDb.Queries.UpsertUser.run db {
-    id := toInt64 u.id
+    id := ← toInt64 u.id
     email := u.email
     fullName := u.fullName
     apiKey := u.apiKey
     passwordHash := u.passwordHash
     active := u.active
     role := toInt32 u.role
-    joinedAt := toInt64 u.joinedAt
+    joinedAt := ← toInt64 u.joinedAt
     avatarUrl := u.avatarUrl
     isBot := u.isBot
-    botOwnerId := u.botOwnerId.map toInt64
+    botOwnerId := ← u.botOwnerId.mapM toInt64
     settings := u.settings.compress
   })
 
@@ -322,7 +333,7 @@ def upsertUser (db : DbConn) (u : User) : Async Unit :=
 
 def getSessionByToken (db : DbConn) (token : String) (now : Nat) : Async (Option Session) := do
   match ← unwrap "get_session_by_token"
-      (← LipDb.Queries.GetSessionByToken.run db { token, now := toInt64 now }) with
+      (← LipDb.Queries.GetSessionByToken.run db { token, now := ← toInt64 now }) with
   | none => return none
   | some row =>
     let s := row.val
@@ -334,23 +345,23 @@ def listSessions (db : DbConn) : Async (Array Session) := do
     let s := row.val
     { token := s.token, csrf := s.csrf, userId := fromInt64 s.userId, expiresAt := fromInt64 s.expiresAt }
 
-def upsertSession (db : DbConn) (s : Session) : Async Unit :=
+def upsertSession (db : DbConn) (s : Session) : Async Unit := do
   exec "upsert_session" (LipDb.Queries.UpsertSession.run db {
-    token := s.token, csrf := s.csrf, userId := toInt64 s.userId, expiresAt := toInt64 s.expiresAt
+    token := s.token, csrf := s.csrf, userId := ← toInt64 s.userId, expiresAt := ← toInt64 s.expiresAt
   })
 
 def deleteSession (db : DbConn) (token : String) : Async Unit :=
   exec "delete_session" (LipDb.Queries.DeleteSession.run db { token })
 
-def deleteExpiredSessions (db : DbConn) (now : Nat) : Async Unit :=
-  exec "delete_expired_sessions" (LipDb.Queries.DeleteExpiredSessions.run db { now := toInt64 now })
+def deleteExpiredSessions (db : DbConn) (now : Nat) : Async Unit := do
+  exec "delete_expired_sessions" (LipDb.Queries.DeleteExpiredSessions.run db { now := ← toInt64 now })
 
-def deleteUserSessions (db : DbConn) (userId : Nat) : Async Unit :=
-  exec "delete_user_sessions" (LipDb.Queries.DeleteUserSessions.run db { userId := toInt64 userId })
+def deleteUserSessions (db : DbConn) (userId : Nat) : Async Unit := do
+  exec "delete_user_sessions" (LipDb.Queries.DeleteUserSessions.run db { userId := ← toInt64 userId })
 
-def deleteUserSessionsExcept (db : DbConn) (userId : Nat) (keepToken : String) : Async Unit :=
+def deleteUserSessionsExcept (db : DbConn) (userId : Nat) (keepToken : String) : Async Unit := do
   exec "delete_user_sessions_except" (LipDb.Queries.DeleteUserSessionsExcept.run db {
-    userId := toInt64 userId, keepToken
+    userId := ← toInt64 userId, keepToken
   })
 
 -- External Identities & OAuth Grants
@@ -367,7 +378,7 @@ def getExternalIdentity (db : DbConn) (issuer subject : String) : Async (Option 
 
 def listUserExternalIdentities (db : DbConn) (userId : Nat) : Async (Array ExternalIdentity) := do
   let rows ← unwrap "list_user_external_identities"
-    (← LipDb.Queries.ListUserExternalIdentities.run db { userId := toInt64 userId })
+    (← LipDb.Queries.ListUserExternalIdentities.run db { userId := ← toInt64 userId })
   return rows.map fun row =>
     let e := row.val
     { provider := e.provider, issuer := e.issuer, subject := e.subject
@@ -380,15 +391,20 @@ def listExternalIdentities (db : DbConn) : Async (Array ExternalIdentity) := do
     { provider := e.provider, issuer := e.issuer, subject := e.subject
       email := e.email, userId := fromInt64 e.userId, linkedAt := fromInt64 e.linkedAt }
 
-def upsertExternalIdentity (db : DbConn) (e : ExternalIdentity) : Async Unit :=
-  exec "upsert_external_identity" (LipDb.Queries.UpsertExternalIdentity.run db {
+def upsertExternalIdentity (db : DbConn) (e : ExternalIdentity) : Async Unit := do
+  let _ ← unwrap "upsert_external_identity" (← LipDb.Queries.UpsertExternalIdentity.run db {
     issuer := e.issuer, subject := e.subject, provider := e.provider
-    email := e.email, userId := toInt64 e.userId, linkedAt := toInt64 e.linkedAt
+    email := e.email, userId := ← toInt64 e.userId, linkedAt := ← toInt64 e.linkedAt
+  })
+
+def deleteExternalIdentity (db : DbConn) (e : ExternalIdentity) : Async Unit :=
+  exec "delete_external_identity" (LipDb.Queries.DeleteExternalIdentity.run db {
+    issuer := e.issuer, subject := e.subject
   })
 
 def getOAuthGrant (db : DbConn) (provider : String) (userId : Nat) : Async (Option OAuthGrant) := do
   match ← unwrap "get_oauth_grant"
-      (← LipDb.Queries.GetOauthGrant.run db { provider, userId := toInt64 userId }) with
+      (← LipDb.Queries.GetOauthGrant.run db { provider, userId := ← toInt64 userId }) with
   | none => return none
   | some row =>
     let g := row.val
@@ -401,7 +417,7 @@ def getOAuthGrant (db : DbConn) (provider : String) (userId : Nat) : Async (Opti
 
 def listUserOAuthGrants (db : DbConn) (userId : Nat) : Async (Array OAuthGrant) := do
   let rows ← unwrap "list_user_oauth_grants"
-    (← LipDb.Queries.ListUserOauthGrants.run db { userId := toInt64 userId })
+    (← LipDb.Queries.ListUserOauthGrants.run db { userId := ← toInt64 userId })
   return rows.map fun row =>
     let g := row.val
     { provider := g.provider, issuer := g.issuer, subject := g.subject
@@ -418,23 +434,24 @@ def listOAuthGrants (db : DbConn) : Async (Array OAuthGrant) := do
       encryptedToken := g.encryptedToken, expiresAt := g.expiresAt.map fromInt64
       updatedAt := fromInt64 g.updatedAt }
 
-def upsertOAuthGrant (db : DbConn) (g : OAuthGrant) : Async Unit :=
+def upsertOAuthGrant (db : DbConn) (g : OAuthGrant) : Async Unit := do
   exec "upsert_oauth_grant" (LipDb.Queries.UpsertOauthGrant.run db {
-    provider := g.provider, userId := toInt64 g.userId, issuer := g.issuer
+    provider := g.provider, userId := ← toInt64 g.userId, issuer := g.issuer
     subject := g.subject, scopes := toPgTextArray g.scopes
-    encryptedToken := g.encryptedToken, expiresAt := g.expiresAt.map toInt64
-    updatedAt := toInt64 g.updatedAt
+    encryptedToken := g.encryptedToken, expiresAt := ← g.expiresAt.mapM toInt64
+    updatedAt := ← toInt64 g.updatedAt
   })
 
-def deleteOAuthGrant (db : DbConn) (provider : String) (userId : Nat) : Async Unit :=
+def deleteOAuthGrant (db : DbConn) (provider : String) (userId : Nat) : Async Unit := do
   exec "delete_oauth_grant" (LipDb.Queries.DeleteOauthGrant.run db {
-    provider, userId := toInt64 userId
+    provider, userId := ← toInt64 userId
   })
 
 -- User Statuses
 
 def getUserStatus (db : DbConn) (userId : Nat) : Async (Option UserStatus) := do
-  match ← unwrap "get_user_status" (← LipDb.Queries.GetUserStatus.run db { userId := toInt64 userId }) with
+  let some userId := toInt64? userId | return none
+  match ← unwrap "get_user_status" (← LipDb.Queries.GetUserStatus.run db { userId }) with
   | none => return none
   | some row =>
     let s := row.val
@@ -450,19 +467,20 @@ def listUserStatuses (db : DbConn) : Async (Array UserStatus) := do
     { userId := fromInt64 s.userId, text := s.text, emojiName := s.emojiName
       emojiCode := s.emojiCode, reactionType := s.reactionType }
 
-def upsertUserStatus (db : DbConn) (s : UserStatus) : Async Unit :=
+def upsertUserStatus (db : DbConn) (s : UserStatus) : Async Unit := do
   exec "upsert_user_status" (LipDb.Queries.UpsertUserStatus.run db {
-    userId := toInt64 s.userId, text := s.text, emojiName := s.emojiName
+    userId := ← toInt64 s.userId, text := s.text, emojiName := s.emojiName
     emojiCode := s.emojiCode, reactionType := s.reactionType
   })
 
-def deleteUserStatus (db : DbConn) (userId : Nat) : Async Unit :=
-  exec "delete_user_status" (LipDb.Queries.DeleteUserStatus.run db { userId := toInt64 userId })
+def deleteUserStatus (db : DbConn) (userId : Nat) : Async Unit := do
+  exec "delete_user_status" (LipDb.Queries.DeleteUserStatus.run db { userId := ← toInt64 userId })
 
 -- Channels, Folders, Subscriptions, Topic Preferences
 
 def getChannelById (db : DbConn) (id : Nat) : Async (Option Channel) := do
-  match ← unwrap "get_channel_by_id" (← LipDb.Queries.GetChannelById.run db { id := toInt64 id }) with
+  let some id := toInt64? id | return none
+  match ← unwrap "get_channel_by_id" (← LipDb.Queries.GetChannelById.run db { id }) with
   | none => return none
   | some row =>
     let c := row.val
@@ -470,7 +488,8 @@ def getChannelById (db : DbConn) (id : Nat) : Async (Option Channel) := do
       c.historyPublicToSubscribers c.subscribers c.creatorId c.createdAt c.settings)
 
 def getChannelForUpdate (db : DbConn) (id : Nat) : Async (Option Channel) := do
-  match ← unwrap "get_channel_for_update" (← LipDb.Queries.GetChannelForUpdate.run db { id := toInt64 id }) with
+  let some id := toInt64? id | return none
+  match ← unwrap "get_channel_for_update" (← LipDb.Queries.GetChannelForUpdate.run db { id }) with
   | none => return none
   | some row =>
     let c := row.val
@@ -492,17 +511,18 @@ def listChannels (db : DbConn) : Async (Array Channel) := do
     mkChannel c.id c.name c.description c.isPrivate c.isArchived c.isWebPublic
       c.historyPublicToSubscribers c.subscribers c.creatorId c.createdAt c.settings
 
-def upsertChannel (db : DbConn) (c : Channel) : Async Unit :=
+def upsertChannel (db : DbConn) (c : Channel) : Async Unit := do
   exec "upsert_channel" (LipDb.Queries.UpsertChannel.run db {
-    id := toInt64 c.id, name := c.name, description := c.description
+    id := ← toInt64 c.id, name := c.name, description := c.description
     isPrivate := c.isPrivate, isArchived := c.isArchived, isWebPublic := c.isWebPublic
     historyPublicToSubscribers := c.historyPublicToSubscribers
-    subscribers := toPgInt8Array c.subscribers, creatorId := toInt64 c.creatorId
-    createdAt := toInt64 c.createdAt, settings := c.settings.compress
+    subscribers := ← toPgInt8Array c.subscribers, creatorId := ← toInt64 c.creatorId
+    createdAt := ← toInt64 c.createdAt, settings := c.settings.compress
   })
 
 def getChannelFolder (db : DbConn) (id : Nat) : Async (Option ChannelFolder) := do
-  match ← unwrap "get_channel_folder" (← LipDb.Queries.GetChannelFolder.run db { id := toInt64 id }) with
+  let some id := toInt64? id | return none
+  match ← unwrap "get_channel_folder" (← LipDb.Queries.GetChannelFolder.run db { id }) with
   | none => return none
   | some row =>
     let f := row.val
@@ -520,16 +540,16 @@ def listChannelFolders (db : DbConn) : Async (Array ChannelFolder) := do
       creatorId := fromInt64 f.creatorId, createdAt := fromInt64 f.createdAt
       order := fromInt32 f.sortOrder, isArchived := f.isArchived }
 
-def upsertChannelFolder (db : DbConn) (f : ChannelFolder) : Async Unit :=
+def upsertChannelFolder (db : DbConn) (f : ChannelFolder) : Async Unit := do
   exec "upsert_channel_folder" (LipDb.Queries.UpsertChannelFolder.run db {
-    id := toInt64 f.id, name := f.name, description := f.description
-    creatorId := toInt64 f.creatorId, createdAt := toInt64 f.createdAt
+    id := ← toInt64 f.id, name := f.name, description := f.description
+    creatorId := ← toInt64 f.creatorId, createdAt := ← toInt64 f.createdAt
     sortOrder := toInt32 f.order, isArchived := f.isArchived
   })
 
 def getSubscription (db : DbConn) (userId channelId : Nat) : Async (Option Subscription) := do
   match ← unwrap "get_subscription"
-      (← LipDb.Queries.GetSubscription.run db { userId := toInt64 userId, channelId := toInt64 channelId }) with
+      (← LipDb.Queries.GetSubscription.run db { userId := ← toInt64 userId, channelId := ← toInt64 channelId }) with
   | none => return none
   | some row =>
     let s := row.val
@@ -537,7 +557,7 @@ def getSubscription (db : DbConn) (userId channelId : Nat) : Async (Option Subsc
 
 def listUserSubscriptions (db : DbConn) (userId : Nat) : Async (Array Subscription) := do
   let rows ← unwrap "list_user_subscriptions"
-    (← LipDb.Queries.ListUserSubscriptions.run db { userId := toInt64 userId })
+    (← LipDb.Queries.ListUserSubscriptions.run db { userId := ← toInt64 userId })
   rows.mapM fun row =>
     let s := row.val
     mkSubscription s.userId s.channelId s.historyStartId s.settings
@@ -548,15 +568,15 @@ def listSubscriptions (db : DbConn) : Async (Array Subscription) := do
     let s := row.val
     mkSubscription s.userId s.channelId s.historyStartId s.settings
 
-def upsertSubscription (db : DbConn) (s : Subscription) : Async Unit :=
+def upsertSubscription (db : DbConn) (s : Subscription) : Async Unit := do
   exec "upsert_subscription" (LipDb.Queries.UpsertSubscription.run db {
-    userId := toInt64 s.userId, channelId := toInt64 s.channelId
-    historyStartId := toInt64 s.historyStartId, settings := s.settings.compress
+    userId := ← toInt64 s.userId, channelId := ← toInt64 s.channelId
+    historyStartId := ← toInt64 s.historyStartId, settings := s.settings.compress
   })
 
 def listUserTopicPrefs (db : DbConn) (userId : Nat) : Async (Array TopicPreference) := do
   let rows ← unwrap "list_user_topic_prefs"
-    (← LipDb.Queries.ListUserTopicPrefs.run db { userId := toInt64 userId })
+    (← LipDb.Queries.ListUserTopicPrefs.run db { userId := ← toInt64 userId })
   return rows.map fun row =>
     let p := row.val
     { userId := fromInt64 p.userId, channelId := fromInt64 p.channelId, topic := p.topic
@@ -564,7 +584,7 @@ def listUserTopicPrefs (db : DbConn) (userId : Nat) : Async (Array TopicPreferen
 
 def listChannelTopicPrefs (db : DbConn) (channelId : Nat) (topic : String) : Async (Array TopicPreference) := do
   let rows ← unwrap "list_channel_topic_prefs"
-    (← LipDb.Queries.ListChannelTopicPrefs.run db { channelId := toInt64 channelId, topic })
+    (← LipDb.Queries.ListChannelTopicPrefs.run db { channelId := ← toInt64 channelId, topic })
   return rows.map fun row =>
     let p := row.val
     { userId := fromInt64 p.userId, channelId := fromInt64 p.channelId, topic := p.topic
@@ -577,15 +597,15 @@ def listTopicPrefs (db : DbConn) : Async (Array TopicPreference) := do
     { userId := fromInt64 p.userId, channelId := fromInt64 p.channelId, topic := p.topic
       visibilityPolicy := fromInt32 p.visibilityPolicy, lastUpdated := fromInt64 p.lastUpdated }
 
-def upsertTopicPref (db : DbConn) (p : TopicPreference) : Async Unit :=
+def upsertTopicPref (db : DbConn) (p : TopicPreference) : Async Unit := do
   exec "upsert_topic_pref" (LipDb.Queries.UpsertTopicPref.run db {
-    userId := toInt64 p.userId, channelId := toInt64 p.channelId, topic := p.topic
-    visibilityPolicy := toInt32 p.visibilityPolicy, lastUpdated := toInt64 p.lastUpdated
+    userId := ← toInt64 p.userId, channelId := ← toInt64 p.channelId, topic := p.topic
+    visibilityPolicy := toInt32 p.visibilityPolicy, lastUpdated := ← toInt64 p.lastUpdated
   })
 
-def deleteTopicPrefCi (db : DbConn) (userId channelId : Nat) (topic : String) : Async Unit :=
+def deleteTopicPrefCi (db : DbConn) (userId channelId : Nat) (topic : String) : Async Unit := do
   exec "delete_topic_pref_ci" (LipDb.Queries.DeleteTopicPrefCi.run db {
-    userId := toInt64 userId, channelId := toInt64 channelId, topic
+    userId := ← toInt64 userId, channelId := ← toInt64 channelId, topic
   })
 
 -- Channel message summaries & topic aggregates
@@ -600,35 +620,32 @@ def listChannelFirstMessages (db : DbConn) : Async (Std.HashMap Nat Nat) := do
 
 def getChannelFirstMessage (db : DbConn) (channelId : Nat) : Async (Option Nat) := do
   match ← unwrap "get_channel_first_message"
-      (← LipDb.Queries.GetChannelFirstMessage.run db { channelId := toInt64 channelId }) with
+      (← LipDb.Queries.GetChannelFirstMessage.run db { channelId := ← toInt64 channelId }) with
   | none => return none
   | some row => return some (fromInt64 row.val.firstMessageId)
 
 def listChannelTopics (db : DbConn) (channelId : Nat) (fullHistory : Bool)
     (userId : Nat) (historyStartId : Option Nat) : Async (Array (String × Nat)) := do
-  let startId : Int64 := match historyStartId with
-    | some n => toInt64 n
-    | none => 9223372036854775807
+  let startId ← toInt64 (historyStartId.getD Int64.maxValue.toInt.toNat)
   let rows ← unwrap "list_channel_topics" (← LipDb.Queries.ListChannelTopics.run db {
-    channelId := toInt64 channelId, fullHistory, userId := toInt64 userId, historyStartId := startId
+    channelId := ← toInt64 channelId, fullHistory, userId := ← toInt64 userId, historyStartId := startId
   })
   return rows.filterMap fun row =>
     row.val.maxId.map fun maxId => (row.val.topic, fromInt64 maxId)
 
 def checkTopicExists (db : DbConn) (channelId : Nat) (topic : String) (fullHistory : Bool)
     (userId : Nat) (historyStartId : Option Nat) : Async Bool := do
-  let startId : Int64 := match historyStartId with
-    | some n => toInt64 n
-    | none => 9223372036854775807
+  let startId ← toInt64 (historyStartId.getD Int64.maxValue.toInt.toNat)
   let row? ← unwrap "check_topic_exists" (← LipDb.Queries.CheckTopicExists.run db {
-    channelId := toInt64 channelId, topic, fullHistory, userId := toInt64 userId, historyStartId := startId
+    channelId := ← toInt64 channelId, topic, fullHistory, userId := ← toInt64 userId, historyStartId := startId
   })
   return row?.isSome
 
 -- Messages
 
 def getMessageById (db : DbConn) (id : Nat) : Async (Option Message) := do
-  match ← unwrap "get_message_by_id" (← LipDb.Queries.GetMessageById.run db { id := toInt64 id }) with
+  let some id := toInt64? id | return none
+  match ← unwrap "get_message_by_id" (← LipDb.Queries.GetMessageById.run db { id }) with
   | none => return none
   | some row =>
     let m := row.val
@@ -636,7 +653,8 @@ def getMessageById (db : DbConn) (id : Nat) : Async (Option Message) := do
       m.content m.renderedContent m.timestamp m.client m.deliveredTo m.metadata)
 
 def getMessageForUpdate (db : DbConn) (id : Nat) : Async (Option Message) := do
-  match ← unwrap "get_message_for_update" (← LipDb.Queries.GetMessageForUpdate.run db { id := toInt64 id }) with
+  let some id := toInt64? id | return none
+  match ← unwrap "get_message_for_update" (← LipDb.Queries.GetMessageForUpdate.run db { id }) with
   | none => return none
   | some row =>
     let m := row.val
@@ -653,7 +671,7 @@ def listMessages (db : DbConn) : Async (Array Message) := do
 def listMessagesByIds (db : DbConn) (ids : Array Nat) : Async (Array Message) := do
   if ids.isEmpty then return #[]
   let rows ← unwrap "list_messages_by_ids"
-    (← LipDb.Queries.ListMessagesByIds.run db { ids := toPgInt8Array ids })
+    (← LipDb.Queries.ListMessagesByIds.run db { ids := ← toPgInt8Array ids })
   rows.mapM fun row =>
     let m := row.val
     mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
@@ -661,7 +679,7 @@ def listMessagesByIds (db : DbConn) (ids : Array Nat) : Async (Array Message) :=
 
 def listMessagesByChannel (db : DbConn) (channelId : Nat) : Async (Array Message) := do
   let rows ← unwrap "list_messages_by_channel"
-    (← LipDb.Queries.ListMessagesByChannel.run db { channelId := toInt64 channelId })
+    (← LipDb.Queries.ListMessagesByChannel.run db { channelId := ← toInt64 channelId })
   rows.mapM fun row =>
     let m := row.val
     mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
@@ -669,7 +687,7 @@ def listMessagesByChannel (db : DbConn) (channelId : Nat) : Async (Array Message
 
 def listMessagesByChannelTopic (db : DbConn) (channelId : Nat) (topic : String) : Async (Array Message) := do
   let rows ← unwrap "list_messages_by_channel_topic"
-    (← LipDb.Queries.ListMessagesByChannelTopic.run db { channelId := toInt64 channelId, topic })
+    (← LipDb.Queries.ListMessagesByChannelTopic.run db { channelId := ← toInt64 channelId, topic })
   rows.mapM fun row =>
     let m := row.val
     mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
@@ -678,7 +696,7 @@ def listMessagesByChannelTopic (db : DbConn) (channelId : Nat) (topic : String) 
 def listMessagesByChannelIds (db : DbConn) (channelIds : Array Nat) : Async (Array Message) := do
   if channelIds.isEmpty then return #[]
   let rows ← unwrap "list_messages_by_channel_ids"
-    (← LipDb.Queries.ListMessagesByChannelIds.run db { channelIds := toPgInt8Array channelIds })
+    (← LipDb.Queries.ListMessagesByChannelIds.run db { channelIds := ← toPgInt8Array channelIds })
   rows.mapM fun row =>
     let m := row.val
     mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
@@ -686,7 +704,7 @@ def listMessagesByChannelIds (db : DbConn) (channelIds : Array Nat) : Async (Arr
 
 def listMessagesDirectForUser (db : DbConn) (userId : Nat) : Async (Array Message) := do
   let rows ← unwrap "list_messages_direct_for_user"
-    (← LipDb.Queries.ListMessagesDirectForUser.run db { userId := toInt64 userId })
+    (← LipDb.Queries.ListMessagesDirectForUser.run db { userId := ← toInt64 userId })
   rows.mapM fun row =>
     let m := row.val
     mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
@@ -694,7 +712,7 @@ def listMessagesDirectForUser (db : DbConn) (userId : Nat) : Async (Array Messag
 
 def listMessagesForUser (db : DbConn) (userId : Nat) : Async (Array Message) := do
   let rows ← unwrap "list_messages_for_user"
-    (← LipDb.Queries.ListMessagesForUser.run db { userId := toInt64 userId })
+    (← LipDb.Queries.ListMessagesForUser.run db { userId := ← toInt64 userId })
   rows.mapM fun row =>
     let m := row.val
     mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
@@ -710,7 +728,7 @@ def listMessagesSearch (db : DbConn) (query : String) : Async (Array Message) :=
 
 def listMessagesSearchChannel (db : DbConn) (channelId : Nat) (query : String) : Async (Array Message) := do
   let rows ← unwrap "list_messages_search_channel"
-    (← LipDb.Queries.ListMessagesSearchChannel.run db { channelId := toInt64 channelId, query })
+    (← LipDb.Queries.ListMessagesSearchChannel.run db { channelId := ← toInt64 channelId, query })
   rows.mapM fun row =>
     let m := row.val
     mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
@@ -718,7 +736,7 @@ def listMessagesSearchChannel (db : DbConn) (channelId : Nat) (query : String) :
 
 def listMessagesBySender (db : DbConn) (senderId : Nat) : Async (Array Message) := do
   let rows ← unwrap "list_messages_by_sender"
-    (← LipDb.Queries.ListMessagesBySender.run db { senderId := toInt64 senderId })
+    (← LipDb.Queries.ListMessagesBySender.run db { senderId := ← toInt64 senderId })
   rows.mapM fun row =>
     let m := row.val
     mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
@@ -726,7 +744,7 @@ def listMessagesBySender (db : DbConn) (senderId : Nat) : Async (Array Message) 
 
 def listMessagesByTimeRange (db : DbConn) (startTs endTs : Nat) : Async (Array Message) := do
   let rows ← unwrap "list_messages_by_time_range"
-    (← LipDb.Queries.ListMessagesByTimeRange.run db { startTs := toInt64 startTs, endTs := toInt64 endTs })
+    (← LipDb.Queries.ListMessagesByTimeRange.run db { startTs := ← toInt64 startTs, endTs := ← toInt64 endTs })
   rows.mapM fun row =>
     let m := row.val
     mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
@@ -752,43 +770,43 @@ def listUnrenderedMessages (db : DbConn) : Async (Array (Nat × String)) := do
   let rows ← unwrap "list_unrendered_messages" (← LipDb.Queries.ListUnrenderedMessages.run db {})
   return rows.map fun row => (fromInt64 row.val.id, row.val.content)
 
-def upsertMessage (db : DbConn) (m : Message) : Async Unit :=
-  let (recipientKind, channelId, directUserIds) := encodeRecipient m.recipient
+def upsertMessage (db : DbConn) (m : Message) : Async Unit := do
+  let (recipientKind, channelId, directUserIds) ← encodeRecipient m.recipient
   exec "upsert_message" (LipDb.Queries.UpsertMessage.run db {
-    id := toInt64 m.id
-    senderId := toInt64 m.senderId
+    id := ← toInt64 m.id
+    senderId := ← toInt64 m.senderId
     recipientKind
     channelId
     directUserIds
     topic := m.topic
     content := m.content
     renderedContent := m.renderedContent
-    timestamp := toInt64 m.timestamp
+    timestamp := ← toInt64 m.timestamp
     client := m.client
-    deliveredTo := toPgInt8Array m.deliveredTo
-    lastEditTimestamp := m.lastEditTimestamp.map toInt64
-    lastMovedTimestamp := m.lastMovedTimestamp.map toInt64
+    deliveredTo := ← toPgInt8Array m.deliveredTo
+    lastEditTimestamp := ← m.lastEditTimestamp.mapM toInt64
+    lastMovedTimestamp := ← m.lastMovedTimestamp.mapM toInt64
     editHistory := (toJson m.editHistory).compress
     reactions := (toJson m.reactions).compress
     flags := (toJson m.flags).compress
   })
 
-def updateMessageRenderedContent (db : DbConn) (id : Nat) (renderedContent : String) : Async Unit :=
+def updateMessageRenderedContent (db : DbConn) (id : Nat) (renderedContent : String) : Async Unit := do
   exec "update_message_rendered_content" (LipDb.Queries.UpdateMessageRenderedContent.run db {
-    id := toInt64 id, renderedContent
+    id := ← toInt64 id, renderedContent
   })
 
-def deleteMessage (db : DbConn) (id : Nat) : Async Unit :=
-  exec "delete_message" (LipDb.Queries.DeleteMessage.run db { id := toInt64 id })
+def deleteMessage (db : DbConn) (id : Nat) : Async Unit := do
+  exec "delete_message" (LipDb.Queries.DeleteMessage.run db { id := ← toInt64 id })
 
 def deleteMessagesByIds (db : DbConn) (ids : Array Nat) : Async Unit := do
   unless ids.isEmpty do
-    exec "delete_messages_by_ids" (LipDb.Queries.DeleteMessagesByIds.run db { ids := toPgInt8Array ids })
+    exec "delete_messages_by_ids" (LipDb.Queries.DeleteMessagesByIds.run db { ids := ← toPgInt8Array ids })
 
 -- Drafts
 
 def listUserDrafts (db : DbConn) (userId : Nat) : Async (Array Draft) := do
-  let rows ← unwrap "list_user_drafts" (← LipDb.Queries.ListUserDrafts.run db { userId := toInt64 userId })
+  let rows ← unwrap "list_user_drafts" (← LipDb.Queries.ListUserDrafts.run db { userId := ← toInt64 userId })
   rows.mapM fun row =>
     let d := row.val
     mkDraft d.id d.userId d.recipientKind d.channelId d.directUserIds d.topic d.content d.timestamp
@@ -800,77 +818,79 @@ def listDrafts (db : DbConn) : Async (Array Draft) := do
     mkDraft d.id d.userId d.recipientKind d.channelId d.directUserIds d.topic d.content d.timestamp
 
 def getDraftById (db : DbConn) (id : Nat) : Async (Option Draft) := do
-  match ← unwrap "get_draft_by_id" (← LipDb.Queries.GetDraftById.run db { id := toInt64 id }) with
+  let some id := toInt64? id | return none
+  match ← unwrap "get_draft_by_id" (← LipDb.Queries.GetDraftById.run db { id }) with
   | none => return none
   | some row =>
     let d := row.val
     return some (← mkDraft d.id d.userId d.recipientKind d.channelId d.directUserIds d.topic d.content d.timestamp)
 
-def upsertDraft (db : DbConn) (d : Draft) : Async Unit :=
-  let (recipientKind, channelId, directUserIds) := encodeRecipient d.recipient
+def upsertDraft (db : DbConn) (d : Draft) : Async Unit := do
+  let (recipientKind, channelId, directUserIds) ← encodeRecipient d.recipient
   exec "upsert_draft" (LipDb.Queries.UpsertDraft.run db {
-    id := toInt64 d.id, userId := toInt64 d.userId, recipientKind, channelId, directUserIds
-    topic := d.topic, content := d.content, timestamp := toInt64 d.timestamp
+    id := ← toInt64 d.id, userId := ← toInt64 d.userId, recipientKind, channelId, directUserIds
+    topic := d.topic, content := d.content, timestamp := ← toInt64 d.timestamp
   })
 
-def deleteDraft (db : DbConn) (id : Nat) : Async Unit :=
-  exec "delete_draft" (LipDb.Queries.DeleteDraft.run db { id := toInt64 id })
+def deleteDraft (db : DbConn) (id : Nat) : Async Unit := do
+  exec "delete_draft" (LipDb.Queries.DeleteDraft.run db { id := ← toInt64 id })
 
 -- Scheduled Messages & Reminders
 
 def listUserScheduledMessages (db : DbConn) (userId : Nat) : Async (Array ScheduledMessage) := do
   let rows ← unwrap "list_user_scheduled_messages"
-    (← LipDb.Queries.ListUserScheduledMessages.run db { userId := toInt64 userId })
+    (← LipDb.Queries.ListUserScheduledMessages.run db { userId := ← toInt64 userId })
   rows.mapM fun row =>
     let s := row.val
     mkScheduled s.id s.userId s.recipientKind s.channelId s.directUserIds s.topic s.content
-      s.deliveryAt s.client s.readBySender s.failed
+      s.deliveryAt s.client s.readBySender s.failed s.origin
 
 def listDueScheduledMessages (db : DbConn) (now : Nat) : Async (Array ScheduledMessage) := do
   let rows ← unwrap "list_due_scheduled_messages"
-    (← LipDb.Queries.ListDueScheduledMessages.run db { now := toInt64 now })
+    (← LipDb.Queries.ListDueScheduledMessages.run db { now := ← toInt64 now })
   rows.mapM fun row =>
     let s := row.val
     mkScheduled s.id s.userId s.recipientKind s.channelId s.directUserIds s.topic s.content
-      s.deliveryAt s.client s.readBySender s.failed
+      s.deliveryAt s.client s.readBySender s.failed s.origin
 
 def listScheduledMessages (db : DbConn) : Async (Array ScheduledMessage) := do
   let rows ← unwrap "list_scheduled_messages" (← LipDb.Queries.ListScheduledMessages.run db {})
   rows.mapM fun row =>
     let s := row.val
     mkScheduled s.id s.userId s.recipientKind s.channelId s.directUserIds s.topic s.content
-      s.deliveryAt s.client s.readBySender s.failed
+      s.deliveryAt s.client s.readBySender s.failed s.origin
 
 def getScheduledMessageById (db : DbConn) (id : Nat) : Async (Option ScheduledMessage) := do
+  let some id := toInt64? id | return none
   match ← unwrap "get_scheduled_message_by_id"
-      (← LipDb.Queries.GetScheduledMessageById.run db { id := toInt64 id }) with
+      (← LipDb.Queries.GetScheduledMessageById.run db { id }) with
   | none => return none
   | some row =>
     let s := row.val
     return some (← mkScheduled s.id s.userId s.recipientKind s.channelId s.directUserIds s.topic
-      s.content s.deliveryAt s.client s.readBySender s.failed)
+      s.content s.deliveryAt s.client s.readBySender s.failed s.origin)
 
-def upsertScheduledMessage (db : DbConn) (s : ScheduledMessage) : Async Unit :=
-  let (recipientKind, channelId, directUserIds) := encodeRecipient s.recipient
+def upsertScheduledMessage (db : DbConn) (s : ScheduledMessage) : Async Unit := do
+  let (recipientKind, channelId, directUserIds) ← encodeRecipient s.recipient
   exec "upsert_scheduled_message" (LipDb.Queries.UpsertScheduledMessage.run db {
-    id := toInt64 s.id, userId := toInt64 s.userId, recipientKind, channelId, directUserIds
-    topic := s.topic, content := s.content, deliveryAt := toInt64 s.deliveryAt
-    client := s.client, readBySender := s.readBySender, failed := s.failed
+    id := ← toInt64 s.id, userId := ← toInt64 s.userId, recipientKind, channelId, directUserIds
+    topic := s.topic, content := s.content, deliveryAt := ← toInt64 s.deliveryAt
+    client := s.client, readBySender := s.readBySender, failed := s.failed, origin := s.origin
   })
 
-def deleteScheduledMessage (db : DbConn) (id : Nat) : Async Unit :=
-  exec "delete_scheduled_message" (LipDb.Queries.DeleteScheduledMessage.run db { id := toInt64 id })
+def deleteScheduledMessage (db : DbConn) (id : Nat) : Async Unit := do
+  exec "delete_scheduled_message" (LipDb.Queries.DeleteScheduledMessage.run db { id := ← toInt64 id })
 
 def listUserReminders (db : DbConn) (userId : Nat) : Async (Array Reminder) := do
   let rows ← unwrap "list_user_reminders"
-    (← LipDb.Queries.ListUserReminders.run db { userId := toInt64 userId })
+    (← LipDb.Queries.ListUserReminders.run db { userId := ← toInt64 userId })
   return rows.map fun row =>
     let r := row.val
     { id := fromInt64 r.id, userId := fromInt64 r.userId, messageId := fromInt64 r.messageId
       scheduledAt := fromInt64 r.scheduledAt, note := r.note, failed := r.failed }
 
 def listDueReminders (db : DbConn) (now : Nat) : Async (Array Reminder) := do
-  let rows ← unwrap "list_due_reminders" (← LipDb.Queries.ListDueReminders.run db { now := toInt64 now })
+  let rows ← unwrap "list_due_reminders" (← LipDb.Queries.ListDueReminders.run db { now := ← toInt64 now })
   return rows.map fun row =>
     let r := row.val
     { id := fromInt64 r.id, userId := fromInt64 r.userId, messageId := fromInt64 r.messageId
@@ -884,7 +904,8 @@ def listReminders (db : DbConn) : Async (Array Reminder) := do
       scheduledAt := fromInt64 r.scheduledAt, note := r.note, failed := r.failed }
 
 def getReminderById (db : DbConn) (id : Nat) : Async (Option Reminder) := do
-  match ← unwrap "get_reminder_by_id" (← LipDb.Queries.GetReminderById.run db { id := toInt64 id }) with
+  let some id := toInt64? id | return none
+  match ← unwrap "get_reminder_by_id" (← LipDb.Queries.GetReminderById.run db { id }) with
   | none => return none
   | some row =>
     let r := row.val
@@ -893,19 +914,20 @@ def getReminderById (db : DbConn) (id : Nat) : Async (Option Reminder) := do
       scheduledAt := fromInt64 r.scheduledAt, note := r.note, failed := r.failed
     }
 
-def upsertReminder (db : DbConn) (r : Reminder) : Async Unit :=
+def upsertReminder (db : DbConn) (r : Reminder) : Async Unit := do
   exec "upsert_reminder" (LipDb.Queries.UpsertReminder.run db {
-    id := toInt64 r.id, userId := toInt64 r.userId, messageId := toInt64 r.messageId
-    scheduledAt := toInt64 r.scheduledAt, note := r.note, failed := r.failed
+    id := ← toInt64 r.id, userId := ← toInt64 r.userId, messageId := ← toInt64 r.messageId
+    scheduledAt := ← toInt64 r.scheduledAt, note := r.note, failed := r.failed
   })
 
-def deleteReminder (db : DbConn) (id : Nat) : Async Unit :=
-  exec "delete_reminder" (LipDb.Queries.DeleteReminder.run db { id := toInt64 id })
+def deleteReminder (db : DbConn) (id : Nat) : Async Unit := do
+  exec "delete_reminder" (LipDb.Queries.DeleteReminder.run db { id := ← toInt64 id })
 
 -- Uploads
 
 def getUploadById (db : DbConn) (id : Nat) : Async (Option Upload) := do
-  match ← unwrap "get_upload_by_id" (← LipDb.Queries.GetUploadById.run db { id := toInt64 id }) with
+  let some id := toInt64? id | return none
+  match ← unwrap "get_upload_by_id" (← LipDb.Queries.GetUploadById.run db { id }) with
   | none => return none
   | some row =>
     let u := row.val
@@ -926,14 +948,17 @@ def getUploadByPath (db : DbConn) (path : String) : Async (Option Upload) := do
       timestamp := fromInt64 u.timestamp
     }
 
-def listUserUploads (db : DbConn) (ownerId : Nat) : Async (Array Upload) := do
+def listUserUploads (db : DbConn) (ownerId : Nat) : Async (Array (Upload × Bool)) := do
   let rows ← unwrap "list_user_uploads"
-    (← LipDb.Queries.ListUserUploads.run db { ownerId := toInt64 ownerId })
+    (← LipDb.Queries.ListUserUploads.run db { ownerId := ← toInt64 ownerId })
   return rows.map fun row =>
     let u := row.val
-    { id := fromInt64 u.id, ownerId := fromInt64 u.ownerId, path := u.path
+    let file : Upload := {
+      id := fromInt64 u.id, ownerId := fromInt64 u.ownerId, path := u.path
       fileName := u.fileName, contentType := u.contentType, size := fromInt64 u.size
-      timestamp := fromInt64 u.timestamp }
+      timestamp := fromInt64 u.timestamp
+    }
+    (file, u.deletionPending)
 
 def listUploads (db : DbConn) : Async (Array Upload) := do
   let rows ← unwrap "list_uploads" (← LipDb.Queries.ListUploads.run db {})
@@ -947,15 +972,20 @@ def totalUploadBytes (db : DbConn) : Async Nat := do
   let row ← unwrap "total_upload_bytes" (← LipDb.Queries.TotalUploadBytes.run db {})
   return row.val.total.map fromInt64 |>.getD 0
 
-def upsertUpload (db : DbConn) (u : Upload) : Async Unit :=
+def upsertUpload (db : DbConn) (u : Upload) : Async Unit := do
   exec "upsert_upload" (LipDb.Queries.UpsertUpload.run db {
-    id := toInt64 u.id, ownerId := toInt64 u.ownerId, path := u.path
+    id := ← toInt64 u.id, ownerId := ← toInt64 u.ownerId, path := u.path
     fileName := u.fileName, contentType := u.contentType
-    size := toInt64 u.size, timestamp := toInt64 u.timestamp
+    size := ← toInt64 u.size, timestamp := ← toInt64 u.timestamp
   })
 
-def deleteUpload (db : DbConn) (id : Nat) : Async Unit :=
-  exec "delete_upload" (LipDb.Queries.DeleteUpload.run db { id := toInt64 id })
+def markUploadForDeletion (db : DbConn) (id : Nat) : Async Unit := do
+  exec "mark_upload_for_deletion" (LipDb.Queries.MarkUploadForDeletion.run db { id := ← toInt64 id })
+
+def deleteUpload (db : DbConn) (file : Upload) : Async Bool := do
+  let row ← unwrap "delete_upload"
+    (← LipDb.Queries.DeleteUpload.run db { id := ← toInt64 file.id, path := file.path })
+  return row.isSome
 
 -- Full snapshot & initial seeding (used only by tests, CLI tools, and empty-DB bootstrap)
 

@@ -103,7 +103,7 @@ lean_test(
     size = "small",
     srcs = ["LipWeb/StateTest.lean"],
     strip_module_prefix = "web",
-    deps = [":Json", ":Model", ":State", ":Util"],
+    deps = [":Json", ":Model", ":State", ":Update", ":Util"],
 )
 
 lean_library(

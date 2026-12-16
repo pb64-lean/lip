@@ -64,14 +64,11 @@ def localFs (root : FilePath) : BlobStore := {
     unless (← realTarget.metadata).type == .file do return none
     return some (← IO.FS.readBinFile realTarget)
   delete := fun key => do
-    unless isSafeKey key do return
-    if !(← root.pathExists) then return
-    let realRoot ← IO.FS.realPath root
-    let target := realRoot / key
-    if !(← target.pathExists) then return
-    let realTarget ← IO.FS.realPath target
-    unless isWithinRoot realRoot realTarget do return
-    let _ ← (IO.FS.removeFile realTarget).toBaseIO
+    unless isSafeKey key do throw (IO.userError "Invalid attachment storage key")
+    -- A safe key is one path component. Unlink it without following a final symlink.
+    try IO.FS.removeFile (root / key) catch
+      | .noFileOrDirectory .. => pure ()
+      | err => throw err
 }
 
 structure S3Config where
@@ -136,25 +133,25 @@ def signV4 (cfg : S3Config) (method host canonicalPath : String) (payload : Byte
   | some ct => out.push ("content-type", ct)
   | none => out
 
+/-- Validate the endpoint before signing. The host used for signing and the
+request URL must describe the same origin, including any explicit port. -/
+def S3Config.authority (cfg : S3Config) : Except String String := do
+  let .ok uri := HttpLean.Url.parseOrigin cfg.endpoint
+    | throw "S3 endpoint must be a bare HTTPS origin"
+  unless uri.scheme == .https do throw "S3 endpoint must be a bare HTTPS origin"
+  unless !cfg.bucket.isEmpty && cfg.bucket.toList.all (fun c => c.isAlphanum || ".-_".contains c) &&
+      cfg.bucket != "." && cfg.bucket != ".." do
+    throw "Invalid S3 bucket"
+  if cfg.pathStyle then return uri.authority
+  let .ok vhost := HttpLean.Url.parseOrigin s!"https://{cfg.bucket}.{uri.authority}"
+    | throw "Invalid S3 virtual host"
+  return vhost.authority
+
 private def s3Target (cfg : S3Config) (key : String) : Except String (String × String × String) := do
-  let trimmed := if cfg.endpoint.endsWith "/" then (cfg.endpoint.dropEnd 1).toString else cfg.endpoint
-  let uri ← (HttpLean.Url.parseInitial trimmed).mapError fun _ => "Invalid S3 endpoint URL"
-  let baseHost := match uri.host with
-    | .name n => toString n
-    | .ipv4 ip => toString ip
-    | .ipv6 ip => s!"[{ip}]"
-  let hostWithPort := match uri.explicitPort with
-    | some port => s!"{baseHost}:{port}"
-    | none => baseHost
+  let host ← cfg.authority
   let objKey := if cfg.keyPrefix.isEmpty then key else s!"{cfg.keyPrefix}/{key}"
-  if cfg.pathStyle then
-    let path := s!"/{cfg.bucket}/{objKey}"
-    return (hostWithPort, path, trimmed ++ encodeS3Path path)
-  else
-    let scheme := match uri.scheme with | .https => "https" | .http => "http"
-    let vhost := s!"{cfg.bucket}.{hostWithPort}"
-    let path := s!"/{objKey}"
-    return (vhost, path, s!"{scheme}://{vhost}" ++ encodeS3Path path)
+  let path := if cfg.pathStyle then s!"/{cfg.bucket}/{objKey}" else s!"/{objKey}"
+  return (host, path, s!"https://{host}" ++ encodeS3Path path)
 
 /-- Optional S3-compatible HTTPS blob store backed by `HttpLean.Client` + HACL* SigV4. -/
 def s3 (http : HttpLean.Client) (cfg : S3Config) : BlobStore := {
@@ -180,11 +177,16 @@ def s3 (http : HttpLean.Client) (cfg : S3Config) : BlobStore := {
       else throw (IO.userError s!"S3 GET failed with status {resp.status}")
     | .error err => throw (IO.userError s!"S3 GET transport error: {err}")
   delete := fun key => do
-    unless isSafeKey key do return
+    unless isSafeKey key do throw (IO.userError "Invalid attachment storage key")
     let (host, path, url) ← IO.ofExcept ((s3Target cfg key).mapError IO.userError)
     let (dateStamp, amzDate) ← utcDateTimeStrings
     let headers := signV4 cfg "DELETE" host path ByteArray.empty dateStamp amzDate
-    let _ ← http.send { method := "DELETE", url, headers }
+    match ← http.send { method := "DELETE", url, headers } with
+    | .ok resp =>
+      -- 202 only acknowledges the request. Keep the row until deletion is confirmed.
+      unless resp.status == 204 || resp.status == 200 do
+        throw (IO.userError s!"S3 DELETE was not confirmed (status {resp.status})")
+    | .error err => throw (IO.userError s!"S3 DELETE transport error: {err}")
 }
 
 end BlobStore

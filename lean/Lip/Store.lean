@@ -389,13 +389,12 @@ end EventBus
 
 structure Store where
   private pool : CheckedPool
-  private lockConn : Std.Mutex (Option Pg.Connection)
+  private writer : Option DbConn
   private eventBus : EventBus
-  private eventGate : AsyncLock
+  private writeGate : AsyncLock
 
 namespace Store
 
-private def lipBootstrapLockKey : Int64 := 76697020
 private def lipAdvisoryLockKey : Int64 := 76697021
 
 private def formatTxFailure (context : String) (failure : Pg.Transaction.Failure) : String :=
@@ -409,32 +408,30 @@ private def resolveMentionFromUsers (users : Array User) (value : String) : Opti
     | none => users.find? (fun u => u.fullName == value)
   return (user.id, user.fullName)
 
-private def bootstrapAndAttach (config : Pg.ConnectConfig) (exclusiveLock : Bool) :
+private def bootstrapAndAttach (config : Pg.ConnectConfig) :
     Async DbConn := do
   let raw ← Pg.connect config
   try
-    -- Apply idempotent schema migrations serialized across concurrent startups.
+    -- The schema may not exist yet. Take the session lock before any DDL,
+    -- then migrate and attach on this same writer connection.
+    match ← raw.executeCached LipDb.Queries.AcquireLock.spec.sql #[Pg.PgEncode.encode lipAdvisoryLockKey] with
+    | .error err => throw (IO.userError s!"Could not acquire Lip database lock: {err}")
+    | .ok rows =>
+      match rows.get (α := Bool) 0 0 with
+      | .ok true => pure ()
+      | .ok false => throw (IO.userError "The Lip database is already open by another process")
+      | .error err => throw (IO.userError s!"Could not decode Lip database lock: {err}")
     match ← raw.withTransaction {} fun conn => do
-      match ← conn.exec s!"SELECT pg_advisory_xact_lock({lipBootstrapLockKey})" with
-      | .error err => return .error err
-      | .ok _ =>
-        for sql in LipDb.Migrations.allSql do
-          if let .error err := ← conn.exec sql then
-            return .error err
-        return .ok ()
+      for sql in LipDb.Migrations.allSql do
+        if let .error err := ← conn.exec sql then
+          return .error err
+      return .ok ()
     with
     | .ok () => pure ()
     | .error failure => throw (IO.userError (formatTxFailure "Could not initialize Lip schema" failure))
-    let db ← match ← LipDb.attach raw with
-      | .ok checked => pure checked
-      | .error err => throw (IO.userError s!"Could not attach Lip schema: {err}")
-    if exclusiveLock then
-      match ← LipDb.Queries.AcquireLock.run db { lockKey := lipAdvisoryLockKey } with
-      | .error err => throw (IO.userError s!"Could not acquire Lip database lock: {err}")
-      | .ok row =>
-        unless row.val.acquired == some true do
-          throw (IO.userError "The Lip database is already open by another process")
-    return db
+    match ← LipDb.attach raw with
+    | .ok checked => pure checked
+    | .error err => throw (IO.userError s!"Could not attach Lip schema: {err}")
   catch error =>
     try raw.close catch _ => pure ()
     throw error
@@ -453,9 +450,8 @@ private def backfillRenderedContent (db : DbConn) : Async Unit := do
   | .ok () => pure ()
   | .error failure => throw (IO.userError (formatTxFailure "Could not backfill rendered_content" failure))
 
-/-- Connect to PostgreSQL, apply idempotent migrations, verify the `lip` schema via
-`lean-pgx`, optionally acquire the session advisory lock, seed if empty, backfill
-`rendered_content`, and initialize a bounded `CheckedPool` and decoupled `EventBus`. -/
+/-- The writer owns the advisory lock for its entire lifetime. Read-only CLI
+instances attach to an existing schema without migrating, seeding or backfilling. -/
 def «open» (databaseUrl : String) (initial : ChatState := {})
     (exclusiveLock : Bool := true) (seedIfEmpty : Bool := true) (poolSize : Nat := 8) :
     IO Store := do
@@ -463,7 +459,8 @@ def «open» (databaseUrl : String) (initial : ChatState := {})
     | .ok cfg => pure cfg
     | .error err => throw (IO.userError s!"Invalid PostgreSQL database URL: {err}")
   let bootstrapDb ← Async.block do
-    let db ← bootstrapAndAttach config exclusiveLock
+    unless exclusiveLock do return ← CheckedPool.openChecked config
+    let db ← bootstrapAndAttach config
     try
       if (← Db.getRealm? db).isNone && seedIfEmpty then
         let users := initial.users
@@ -487,28 +484,19 @@ def «open» (databaseUrl : String) (initial : ChatState := {})
     catch error =>
       try db.raw.close catch _ => pure ()
       throw error
-  let (pool, lockConn?) ←
-    if exclusiveLock then
-      -- Keep bootstrapDb.raw solely to hold the session advisory lock until Store.close.
-      pure (← CheckedPool.create config poolSize [], some bootstrapDb.raw)
-    else
-      pure (← CheckedPool.create config poolSize [bootstrapDb], none)
   return {
-    pool
-    lockConn := ← Std.Mutex.new lockConn?
+    pool := ← CheckedPool.create config poolSize (if exclusiveLock then [] else [bootstrapDb])
+    writer := if exclusiveLock then some bootstrapDb else none
     eventBus := ← EventBus.create
-    eventGate := ← AsyncLock.new
+    writeGate := ← AsyncLock.new
   }
 
-def close (store : Store) : IO Unit := do
-  store.eventBus.close
-  store.pool.close.block
-  let lockConn? ← store.lockConn.atomically do
-    let c ← get
-    set (none : Option Pg.Connection)
-    return c
-  if let some conn := lockConn? then
-    try conn.close.block catch _ => pure ()
+def close (store : Store) : IO Unit := Async.block do
+  store.writeGate.withLock do
+    if let some db := store.writer then
+      try db.raw.close catch _ => pure ()
+    store.pool.close
+    store.eventBus.close
 
 def poolStats (store : Store) : IO PoolStats :=
   store.pool.stats
@@ -518,89 +506,67 @@ private def isConnectionLostError : Pg.Error → Bool
   | _ => true
 
 private def runRollback (db : DbConn) : Async Unit := do
-  try
-    let _ ← db.raw.exec "ROLLBACK"
-    pure ()
-  catch _ => pure ()
+  if let .error err ← db.raw.exec "ROLLBACK" then
+    db.raw.close
+    throw (IO.userError s!"Could not roll back Lip transaction: {err}")
 
-/-- Execute a direct read-only query block on a pooled `DbConn` (100% concurrent, no global lock). -/
-def withReadIO (store : Store) (action : DbConn → Async α) : IO α :=
-  (store.pool.withConnection action).block
+/-- Keep authorization checks and their data on the same snapshot. Independent
+pooled readers can progress while a write transaction is in flight. -/
+def withReadIO (store : Store) (action : DbConn → Async α) : IO α := Async.block do
+  store.pool.withConnection fun db => do
+    match ← db.raw.withTransaction { isolation := .repeatableRead, readOnly := true }
+        (fun _ => .ok <$> action db) with
+    | .ok value => return value
+    | .error failure => throw (IO.userError (formatTxFailure "Could not read Lip database" failure))
 
-/-- Execute a fallible read-only query block on a pooled `DbConn` (100% concurrent, no global lock). -/
+private def checkArguments (action : Async (Except ApiError α)) : Async (Except ApiError α) := do
+  try action catch
+    | .invalidArgument none 0 _ => return .error (ApiError.badRequest "Database value out of range")
+    | err => throw err
+
 def withRead (store : Store) (action : DbConn → Async (Except ApiError α)) :
     IO (Except ApiError α) :=
-  (store.pool.withConnection action).block
+  store.withReadIO fun db => checkArguments (action db)
 
-private def runTxOnce (store : Store) (publishEvents : Bool)
-    (action : DbConn → Async (Except ApiError (α × Array PendingEvent))) :
-    Async (Except Bool (Except ApiError α)) := do
-  store.pool.withConnection fun db => do
-    match ← db.raw.exec (Pg.Transaction.beginSql {}) with
-    | .error err =>
-      if isConnectionLostError err then
-        try db.raw.close catch _ => pure ()
-        return .error true
-      throw (IO.userError s!"Could not begin Lip transaction: {err}")
-    | .ok _ =>
-      let res : Except IO.Error (Except ApiError (α × Array PendingEvent)) ←
-        try pure (.ok (← action db))
-        catch err => pure (.error err)
-      match res with
-      | .error exc =>
-        runRollback db
-        throw exc
-      | .ok (.error apiErr) =>
-        runRollback db
-        return .ok (.error apiErr)
-      | .ok (.ok (value, events)) =>
-        let commitAction : Async Unit := do
-          match ← db.raw.exec "COMMIT" with
-          | .ok _ =>
-            if publishEvents && !events.isEmpty then
-              store.eventBus.publish events
-          | .error err =>
-            try db.raw.close catch _ => pure ()
-            throw (IO.userError s!"Could not commit Lip transaction: {err}")
-        if publishEvents && !events.isEmpty then
-          store.eventGate.withLock commitAction
-        else
-          commitAction
-        return .ok (.ok value)
-
-/-- Execute a direct PostgreSQL write transaction with automatic retry if an idle pooled
-connection dropped before `BEGIN`. Does not acquire `eventGate`. -/
-def withTx (store : Store) (action : DbConn → Async (Except ApiError α)) :
-    IO (Except ApiError α) := Async.block do
-  let wrapped : DbConn → Async (Except ApiError (α × Array PendingEvent)) := fun db => do
-    return (← action db).map (·, #[])
-  match ← runTxOnce store false wrapped with
-  | .ok result => return result
-  | .error _ =>
-    match ← runTxOnce store false wrapped with
-    | .ok result => return result
-    | .error _ => throw (IO.userError "Could not begin Lip transaction after reconnect")
-
-/-- Execute a direct PostgreSQL write transaction that emits ordered `EventBus` events on
-commit. Commits and event publication are linearized via `eventGate` so concurrent commits
-always deliver events in PostgreSQL commit order and never publish rolled-back work. -/
+/-- Serialize the entire read-modify-write cycle and publish only after commit.
+Never replace this session or retry a write on a pool connection. Losing the
+session also releases the advisory lock, so further writes must fail. -/
 def withEventTx (store : Store)
     (action : DbConn → Async (Except ApiError (α × Array PendingEvent))) :
     IO (Except ApiError α) := Async.block do
-  match ← runTxOnce store true action with
-  | .ok result => return result
-  | .error _ =>
-    match ← runTxOnce store true action with
-    | .ok result => return result
-    | .error _ => throw (IO.userError "Could not begin Lip transaction after reconnect")
+  let some db := store.writer | throw (IO.userError "Lip database is open read-only")
+  store.writeGate.withLock do
+    if let .error err ← db.raw.exec (Pg.Transaction.beginSql {}) then
+      throw (IO.userError s!"Could not begin Lip transaction: {err}")
+    let result ← try checkArguments (action db) catch err =>
+      runRollback db
+      throw err
+    match result with
+    | .error err =>
+      runRollback db
+      return .error err
+    | .ok (value, events) =>
+      unless (← db.raw.quiescentTransactionStatus?) == some .inTransaction do
+        runRollback db
+        throw (IO.userError "Lip transaction aborted before commit")
+      if let .error err ← db.raw.exec "COMMIT" then
+        db.raw.close
+        throw (IO.userError s!"Could not commit Lip transaction: {err}")
+      store.eventBus.publish events
+      return .ok value
+
+def withTx (store : Store) (action : DbConn → Async (Except ApiError α)) :
+    IO (Except ApiError α) :=
+  store.withEventTx fun db => do
+    return (← action db).map (·, #[])
 
 /-- Install an event queue and capture a PostgreSQL `REPEATABLE READ` snapshot linearized
-at the exact same commit point via `eventGate`; all snapshot SELECTs then execute concurrently. -/
+at the exact same commit point via `writeGate`; all snapshot SELECTs then execute concurrently. -/
 def registerWith (store : Store) (userId : Nat) (queueId : String)
     (options : QueueOptions := {}) (load : DbConn → Async (Except ApiError α)) :
     IO (Except ApiError (α × Int)) := Async.block do
   let beginSnapshot (db : DbConn) : Async (Except Bool Unit) := do
-    store.eventGate.withLock do
+    store.writeGate.withLock do
       match ← db.raw.exec (Pg.Transaction.beginSql { isolation := .repeatableRead, readOnly := true }) with
       | .error err =>
         if isConnectionLostError err then
@@ -617,30 +583,30 @@ def registerWith (store : Store) (userId : Nat) (queueId : String)
           store.eventBus.install userId queueId options
           return .ok ()
 
+  let finishSnapshot (db : DbConn) : Async (Except ApiError (α × Int)) := do
+    let result ← try load db catch err =>
+      runRollback db
+      throw err
+    match result with
+    | .error err =>
+      runRollback db
+      return .error err
+    | .ok value =>
+      if let .error err ← db.raw.exec "COMMIT" then
+        try db.raw.close catch _ => pure ()
+        throw (IO.userError s!"Could not finish snapshot transaction: {err}")
+      return .ok (value, -1)
+
   let attempt : Async (Except Bool (Except ApiError (α × Int))) :=
     store.pool.withConnection fun db => do
       match ← beginSnapshot db with
       | .error retry => return .error retry
       | .ok () =>
-        let res : Except IO.Error (Except ApiError α) ←
-          try pure (.ok (← load db))
-          catch err => pure (.error err)
-        match res with
-        | .error exc =>
-          runRollback db
-          store.eventBus.remove queueId
-          throw exc
-        | .ok (.error apiErr) =>
-          runRollback db
-          store.eventBus.remove queueId
-          return .ok (.error apiErr)
-        | .ok (.ok value) =>
-          match ← db.raw.exec "COMMIT" with
-          | .ok _ => return .ok (.ok (value, -1))
-          | .error err =>
-            try db.raw.close catch _ => pure ()
-            store.eventBus.remove queueId
-            throw (IO.userError s!"Could not finish snapshot transaction: {err}")
+        -- Keep only committed registrations, even if rollback itself throws.
+        let (result, _) ← tryFinally' (finishSnapshot db) fun
+          | some (.ok _) => pure ()
+          | _ => store.eventBus.remove queueId
+        return .ok result
 
   match ← attempt with
   | .ok result => return result

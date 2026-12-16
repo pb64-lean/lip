@@ -104,6 +104,7 @@ private def normalizeApiRoute (pfx : String) : List String → String
   | ["reminders"] => pfx ++ "/reminders"
   | ["reminders", _] => pfx ++ "/reminders/:id"
   | ["oauth", "status"] => pfx ++ "/oauth/status"
+  | ["oauth", "google", "link"] => pfx ++ "/oauth/google/link"
   | ["oauth", "google", "revoke"] => pfx ++ "/oauth/google/revoke"
   | ["navigation_views"] | ["navigation_views", _] => pfx ++ "/navigation_views"
   | _ => pfx ++ "/_other"
@@ -180,25 +181,6 @@ def logError (t : Telemetry) (loggerName message : String) (traceId : String := 
     Loggers.runWith t.logRuntime.core <| Loggers.withLogger loggerName do
       log! .error "{message}" (fields := fields! ["trace_id" := traceId])
   catch _ => pure ()
-
-/-- Guard `GET /metrics` so proxied or non-loopback `Host` requests are rejected. -/
-def isLoopbackMetricsRequest (headers : Array (String × String)) : Bool :=
-  let hasProxyHeader := headers.any fun (k, _) =>
-    let lower := k.toLower
-    lower == "x-forwarded-for" || lower == "x-real-ip" ||
-      lower == "forwarded" || lower == "cf-connecting-ip"
-  if hasProxyHeader then false
-  else
-    match headers.find? (fun (k, _) => k.toLower == "host") with
-    | none => true
-    | some (_, rawHost) =>
-      let trimmed := rawHost.trimAscii.toString.toLower
-      if trimmed.startsWith "[::1]" then
-        let rest := (trimmed.drop 5).toString
-        rest.isEmpty || rest.startsWith ":"
-      else
-        let hostOnly := (trimmed.splitOn ":").headD ""
-        hostOnly == "127.0.0.1" || hostOnly == "localhost"
 
 /-- Refresh DB pool & cache gauges and render Prometheus text exposition 0.0.4. -/
 def prometheusMetrics (t : Telemetry) (stats : PoolStats) (avatarCacheSize : Nat) : IO String := do

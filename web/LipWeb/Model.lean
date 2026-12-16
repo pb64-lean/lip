@@ -209,6 +209,7 @@ def clearFiles (state : Forms.EditingState) : Forms.EditingState :=
   }
 
 structure ThreadPanelState where
+  panelId : Nat := 0
   streamId : Nat
   topic : String
   rootMessageId : Option Nat := none
@@ -231,12 +232,17 @@ structure MessageActionMenu where
   inThread : Bool := false
   deriving BEq, Repr
 
+structure ComposerSubmission where
+  panelId : Option Nat
+  route : ViewRoute
+  editor : Forms.EditingState
+
 inductive ModalState where
   | none
   | createChannel (name desc : Forms.EditingState) (isPrivate : Bool) (error : String)
   | channelSettings (streamId : Nat) (name desc : Forms.EditingState) (isMuted : Bool) (error : String)
   | moveMessage (messageId : Nat) (streamId : Nat) (topic : Forms.EditingState) (propagateMode : String) (error : String)
-  | scheduleMessage (inThread : Bool) (delayMinutes : Nat) (error : String)
+  | scheduleMessage (submitted : ComposerSubmission) (delayMinutes : Nat) (error : String)
   | reminder (messageId : Nat) (delayMinutes : Nat) (error : String)
   | readReceipts (messageId : Nat) (loading : Bool) (userIds : Array Nat)
   | emojiPicker (messageId : Nat) (inThread : Bool)
@@ -332,7 +338,7 @@ structure Model where
   sidebarFilter : Forms.EditingState := textEditing ""
   dmFilter : Forms.EditingState := textEditing ""
   searchInput : Forms.EditingState := textEditing ""
-  composer : Forms.EditingState := textEditing ""
+  composerDrafts : Array (ViewRoute × Forms.EditingState) := #[]
   composerFileInput : Forms.EditingState := filesEditing
   composerSending : Bool := false
   composerError : String := ""
@@ -362,5 +368,30 @@ structure Model where
   settingsNewPw : Forms.EditingState := textEditing ""
   settingsMessage : String := ""
   channelTopicsCache : Array (Nat × Array String) := #[]
+
+/-- All scroll positions within a conversation share a draft. -/
+def Model.composerRoute (model : Model) : ViewRoute :=
+  if model.newMessageActive then .dm model.newMessageRecipients
+  else match model.route with
+    | .channel sid _ => .channel sid
+    | .topic sid topic _ => .topic sid topic
+    | route => route
+
+def Model.composerAt (model : Model) (route : ViewRoute) : Forms.EditingState :=
+  (model.composerDrafts.find? (·.1 == route)).map Prod.snd |>.getD (textEditing "")
+
+def Model.composer (model : Model) : Forms.EditingState :=
+  model.composerAt model.composerRoute
+
+def Model.setComposerAt (model : Model) (route : ViewRoute) (editor : Forms.EditingState) : Model :=
+  -- Keep the mounted control's observation serial even when the editor is empty.
+  let active := model.composerRoute
+  let drafts := model.composerDrafts.filter fun (key, draft) =>
+    key != route && (key == active || !(editingText draft).isEmpty)
+  let drafts := if route == active || !(editingText editor).isEmpty then drafts.push (route, editor) else drafts
+  { model with composerDrafts := drafts }
+
+def Model.setComposer (model : Model) (editor : Forms.EditingState) : Model :=
+  model.setComposerAt model.composerRoute editor
 
 end LipWeb

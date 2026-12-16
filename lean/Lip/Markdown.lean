@@ -65,8 +65,12 @@ private def linkParts (input : List Char) : Option (String × String × List Cha
   let target := (String.ofList target).trimAscii.toString
   if safeLink target then some (String.ofList label, target, rest) else none
 
+private def renderTarget (target : String) : StateM (Array String) String := do
+  modify (·.push target)
+  return escapeHtml target
+
 private partial def renderInline (resolve : MentionResolver) (input : List Char) (level : Nat := 0) :
-    String := Id.run do
+    StateM (Array String) String := do
   if level >= 12 then
     return escapeHtml (String.ofList input)
   let mut output := ""
@@ -99,16 +103,17 @@ private partial def renderInline (resolve : MentionResolver) (input : List Char)
     let image := c == '!' && starts rest ['[']
     if c == '[' || image then
       if let some (label, target, tail) := linkParts (if image then rest.drop 1 else rest) then
-        let target := escapeHtml target
+        let target ← renderTarget target
+        let label ← if image then pure (escapeHtml label) else renderInline resolve label.toList (level + 1)
         output := output ++ if image then
-          s!"<div class=\"message_inline_image\"><a href=\"{target}\"><img src=\"{target}\" alt=\"{escapeHtml label}\"></a></div>"
-        else s!"<a href=\"{target}\">{renderInline resolve label.toList (level + 1)}</a>"
+          s!"<div class=\"message_inline_image\"><a href=\"{target}\"><img src=\"{target}\" alt=\"{label}\"></a></div>"
+        else s!"<a href=\"{target}\">{label}</a>"
         remaining := tail
         continue
     if (c == 'h' && (starts remaining "https://".toList || starts remaining "http://".toList)) then
       let (url, tail) := bareLink remaining
       if safeLink url then
-        let escaped := escapeHtml url
+        let escaped ← renderTarget url
         output := output ++ s!"<a href=\"{escaped}\">{escaped}</a>"
         remaining := tail
         continue
@@ -128,7 +133,7 @@ private partial def renderInline (resolve : MentionResolver) (input : List Char)
         if let some (value, tail) := delimited (remaining.drop marker.length) marker then
           if !value.isEmpty && !value.head?.any Char.isWhitespace && !value.getLast?.any Char.isWhitespace then
             let tag := if c == '~' then "del" else if repeated then "strong" else "em"
-            output := output ++ s!"<{tag}>{renderInline resolve value (level + 1)}</{tag}>"
+            output := output ++ s!"<{tag}>{← renderInline resolve value (level + 1)}</{tag}>"
             remaining := tail
             continue
     output := output ++ escapeChar c
@@ -154,7 +159,7 @@ private def startsBlock (line : String) : Bool :=
     (listMarker line).isSome || (heading line).isSome
 
 private partial def renderBlocks (resolve : MentionResolver) (input : List String) (depth : Nat := 0) :
-    List String := Id.run do
+    StateM (Array String) (List String) := do
   let mut output := []
   let mut remaining := input
   repeat
@@ -174,31 +179,40 @@ private partial def renderBlocks (resolve : MentionResolver) (input : List Strin
     if line.startsWith "> " && depth < 12 then
       let lines := rest.takeWhile (·.startsWith "> ")
       let quoted := (line :: lines).map (fun next => (next.drop 2).toString)
-      let inner := String.intercalate "\n" (renderBlocks resolve quoted (depth + 1))
+      let inner := String.intercalate "\n" (← renderBlocks resolve quoted (depth + 1))
       output := s!"<blockquote>{inner}</blockquote>" :: output
       remaining := rest.drop lines.length
       continue
     if let some (tag, item) := listMarker line then
       let lines := rest.takeWhile fun next => (listMarker next).any (·.1 == tag)
       let items := item :: lines.filterMap (fun next => (listMarker next).map Prod.snd)
-      let content := items.map (fun next => s!"<li>{renderInline resolve next.toList}</li>")
+      let content ← items.mapM (fun next => do return s!"<li>{← renderInline resolve next.toList}</li>")
       output := s!"<{tag}>\n{String.intercalate "\n" content}\n</{tag}>" :: output
       remaining := rest.drop lines.length
       continue
     if let some (size, content) := heading line then
-      output := s!"<h{size}>{renderInline resolve content.toList}</h{size}>" :: output
+      output := s!"<h{size}>{← renderInline resolve content.toList}</h{size}>" :: output
       continue
     let lines := rest.takeWhile (fun next => !startsBlock next)
-    let content := (line :: lines).map (fun next => renderInline resolve next.toList)
+    let content ← (line :: lines).mapM (fun next => renderInline resolve next.toList)
     output := s!"<p>{String.intercalate "<br>\n" content}</p>" :: output
     remaining := rest.drop lines.length
   return output.reverse
 
-def render (value : String) (resolve : MentionResolver := fun _ => none) : String :=
+private def renderWithLinks (value : String) (resolve : MentionResolver) : String × Array String :=
   let value := (value.replace "\r\n" "\n").replace "\r" "\n"
-  String.intercalate "\n" (renderBlocks resolve (value.splitOn "\n"))
+  let (blocks, links) := (renderBlocks resolve (value.splitOn "\n")).run #[]
+  (String.intercalate "\n" blocks, links)
+
+def render (value : String) (resolve : MentionResolver := fun _ => none) : String :=
+  (renderWithLinks value resolve).1
+
+/-- Return the HTML and the unescaped targets of the links and images emitted by the renderer. -/
+def renderMessageWithLinks (content : String) (resolve : MentionResolver := fun _ => none) :
+    String × Array String :=
+  renderWithLinks (if content.startsWith "/me " then (content.drop 4).toString else content) resolve
 
 def renderMessage (content : String) (resolve : MentionResolver := fun _ => none) : String :=
-  render (if content.startsWith "/me " then (content.drop 4).toString else content) resolve
+  (renderMessageWithLinks content resolve).1
 
 end Lip.Markdown

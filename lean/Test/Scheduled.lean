@@ -10,20 +10,62 @@ private def bob : User := { id := 2, email := "bob@example.test", fullName := "B
 private def base : ChatState := {
   users := #[alice, bob]
   nextUserId := 3
+  uploads := #[{
+    id := 1, ownerId := 1, path := "/user_uploads/1/report.pdf", fileName := "report.pdf"
+    contentType := "application/pdf", size := 42, timestamp := 1 }]
+  nextUploadId := 2
   channels := #[{ id := 1, name := "General", subscribers := #[1,2], creatorId := 1 }]
 }
 private def check (condition : Bool) (label : String) : IO Unit :=
   unless condition do throw (IO.userError label)
 
 private def call (store : Store) (user : User) (method : String) (path : List String)
-    (params : Array (String × String) := #[]) : IO Json := do
-  match ← Scheduled.dispatch { method, path, params } store user with
+    (params : Array (String × String) := #[]) (origin : Option String := none) : IO Json := do
+  match ← Scheduled.dispatch { method, path, params, origin } store user with
   | some (.ok answer) => return answer
   | some (.error error) => throw (IO.userError s!"{error.msg}: {method} {path}")
   | none => throw (IO.userError s!"Missing route: {method} {path}")
 
 private def arrayFor (value : Json) (key : String) : Array Json :=
   (jget value key).getD #[]
+
+private def verifyScheduledUpload (store : Store) : IO Unit := do
+  let now ← unixSeconds
+  let link := "[report](/user_uploads/1/report.pdf)"
+  let origin := "https://chat.example.test"
+  let encoded := "[report](/user%5Fuploads//1/%72eport%2Epdf/?download=1#page)"
+  let absolute := s!"[report]({origin}/user_uploads/1/report.pdf?download=1#page)"
+  let parenthesized := s!"({origin}/user_uploads/1/report.pdf)"
+  let dot := "[report](/user_uploads/1/%2e/report.pdf)"
+  let dotDot := "[report](/user_uploads/1/a/%2e%2e/report.pdf)"
+  let mut expected := #[]
+  for target in [link, encoded, absolute, parenthesized, dot, dotDot] do
+    let sent ← call store alice "POST" ["scheduled_messages"] #[
+      ("type", "stream"), ("to", "1"), ("topic", "Reports"), ("content", target),
+      ("scheduled_delivery_timestamp", toString (now + 60))] (some origin)
+    let some (id : Nat) := jget sent "scheduled_message_id" | throw (IO.userError "missing scheduled ID")
+    expected := expected.push (id, "Edited " ++ target)
+  let .ok () ← store.withTx (fun db => do
+    Db.markUploadForDeletion db 1
+    return .ok ()) | throw (IO.userError "could not mark report for deletion")
+  let otherOrigin := some "https://other.example.test"
+  for (id, retained) in expected do
+    let path := ["scheduled_messages", toString id]
+    let _ ← call store alice "PATCH" path #[("content", retained)]
+    let _ ← call store alice "PATCH" path #[("content", retained)] otherOrigin
+    let _ ← call store alice "PATCH" path #[("scheduled_delivery_timestamp", toString (now + 120))] otherOrigin
+  let before ← store.read
+  check (before.scheduledMessages.all fun item => item.origin == some origin && item.deliveryAt == now + 120)
+    "cross-host PATCH with unchanged content replaced the scheduling origin or failed to reschedule"
+  let .ok () ← store.withTx (fun db => do
+    for item in ← Db.listScheduledMessages db do
+      Db.upsertScheduledMessage db { item with deliveryAt := now }
+    return .ok ()) | throw (IO.userError "could not advance report delivery")
+  Scheduled.runDue store
+  let after ← store.read
+  check (after.messages == before.messages && expected.all fun (id, retained) =>
+    after.scheduledMessages.any fun item => item.id == id && item.failed && item.content == retained)
+    "delivery published a scheduled message with a now-unavailable upload"
 
 def main (args : List String) : IO Unit := do
   let databaseUrl ← Lip.Test.parseDatabaseUrl args
@@ -87,6 +129,7 @@ def main (args : List String) : IO Unit := do
     let state ← reloaded.read
     check (state.messages.size == 2 && state.scheduledMessages.isEmpty && state.reminders.isEmpty)
       "scheduled deliveries did not persist in PostgreSQL"
+    verifyScheduledUpload reloaded
   finally
     reloaded.close
   IO.println "Lip scheduling and reminders PostgreSQL smoke passed"

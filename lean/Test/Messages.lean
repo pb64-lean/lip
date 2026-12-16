@@ -16,6 +16,11 @@ private def carol : User := {
 }
 private def base : ChatState := {
   users := #[alice, bob, carol]
+  realmSettings := Json.mkObj [("realm_url", toJson "https://chat.example.test")]
+  uploads := #[{
+    id := 1, ownerId := 1, path := "/user_uploads/1/chart.png", fileName := "chart.png"
+    contentType := "image/png", size := 42, timestamp := 1 }]
+  nextUploadId := 2
   channels := #[
     { id := 1, name := "General", subscribers := #[1,2,3], creatorId := 1 },
     { id := 2, name := "Private", isPrivate := true, subscribers := #[1,2], creatorId := 1 }]
@@ -32,6 +37,119 @@ private def call (store : Store) (user : User) (method : String) (path : List St
 
 private def arrayFor (value : Json) (key : String) : Array Json :=
   (jget value key).getD #[]
+
+private def verifyUploadEdits (store : Store) : IO Unit := do
+  let link := "![chart](/user_uploads/1/chart.png)"
+  let sent ← call store alice "POST" ["messages"] #[
+    ("type", "stream"), ("to", "1"), ("topic", "Charts"),
+    ("content", link ++ " [external](https://example.test/user_uploads/1/other.png)")]
+  let some (id : Nat) := jget sent "id" | throw (IO.userError "missing message ID")
+  let path := ["messages", toString id]
+  let some (.error _) ← Messages.dispatch {
+    method := "PATCH", path, params := #[("content", "[other](/user_uploads/1/chart.png[extra])")]
+  } store alice | throw (IO.userError "edit accepted a missing path sharing a valid upload prefix")
+  let .ok () ← store.withTx (fun db => do
+    Db.markUploadForDeletion db 1
+    return .ok ()) | throw (IO.userError "could not mark chart for deletion")
+  let aliasLink := "![chart](https://chat.example.test/user%5Fuploads/1/c%68art.png?size=1#preview)"
+  let _ ← call store alice "PATCH" path #[("content", aliasLink)]
+  let retained := "Updated caption " ++ link
+  let _ ← call store alice "PATCH" path #[("content", retained)]
+  let some (.error err) ← Messages.dispatch {
+    method := "PATCH", path, params := #[("content", retained ++ " [extra](/user_uploads/1/missing.txt)")]
+  } store alice | throw (IO.userError "edit added a missing upload alongside a retained one")
+  check (err.status == 400 && ((← store.read).message? id).any (·.content == retained))
+    "failed to distinguish retained and newly added upload paths"
+  let _ ← call store alice "PATCH" path #[("content", "Removed chart")]
+  for target in [link, aliasLink] do
+    let some (.error _) ← Messages.dispatch { method := "PATCH", path, params := #[("content", target)] } store alice
+      | throw (IO.userError "edit restored a pending upload from message history")
+
+private def verifyThread (store : Store) : IO Unit := do
+  for narrow in ["[[\"search\",\"read\"]]", "[[\"channel\",1],[\"search\",\"rEaD\"]]",
+      "[[\"channel\",1],[\"topic\",\"Thread\"],[\"search\",\"read\"]]"] do
+    let result ← call store alice "GET" ["messages"] #[("narrow", narrow),
+      ("anchor", "newest"), ("num_before", "20"), ("num_after", "0")]
+    check ((arrayFor result "messages").filterMap (jget (α := Nat) · "id") == #[1, 2])
+      s!"substring search missed Thread for {narrow}"
+  let split ← call store alice "GET" ["messages"] #[("narrow", "[[\"search\",\"start read\"]]"),
+    ("anchor", "newest"), ("num_before", "20"), ("num_after", "0")]
+  check ((arrayFor split "messages").filterMap (jget (α := Nat) · "id") == #[1])
+    "words split across content and topic were not matched independently"
+
+  let _ ← store.register alice.id "mixed"
+  let before := (← store.read).messages
+  for mode in ["change_all", "change_later"] do
+    let some (.error error) ← Messages.dispatch {
+      method := "PATCH", path := ["messages", "1"]
+      params := #[("stream_id", "2"), ("propagate_mode", mode), ("content", "edited on move")]
+    } store alice | throw (IO.userError s!"{mode} moved another user's message")
+    check (error.status == 403 && error.msg == "You do not have permission to move messages between channels")
+      s!"wrong rejection for {mode}"
+    check ((← store.read).messages == before) s!"{mode} partly committed a rejected move"
+  let .ok events ← store.poll alice.id "mixed" (-1) | throw (IO.userError "mixed-author queue")
+  check events.isEmpty "rejected move published events"
+
+private def verifyRestrictedMove (databaseUrl : String) : IO Unit := do
+  Lip.Test.resetLipTables databaseUrl
+  let moderator := { alice with role := 300 }
+  let dave : User := { id := 4, email := "dave@example.test", fullName := "Dave" }
+  let eve : User := { id := 5, email := "eve@example.test", fullName := "Eve" }
+  -- Bob saw both messages at the source but joined the destination late. Carol joined
+  -- only the destination, Dave joined both late and Eve left the destination.
+  let store ← Store.open databaseUrl {
+    users := #[moderator, bob, carol, dave, eve]
+    channels := #[
+      { id := 1, name := "Source", creatorId := 1, isPrivate := true,
+        historyPublicToSubscribers := false, subscribers := #[1, 2, 4, 5] },
+      { id := 2, name := "Destination", creatorId := 1, isPrivate := true,
+        historyPublicToSubscribers := false, subscribers := #[1, 2, 3, 4] }]
+    subscriptions := #[
+      { userId := 1, channelId := 1 }, { userId := 1, channelId := 2 },
+      { userId := 2, channelId := 1 }, { userId := 2, channelId := 2, historyStartId := 2 },
+      { userId := 3, channelId := 2, historyStartId := 2 },
+      { userId := 4, channelId := 1, historyStartId := 2 }, { userId := 4, channelId := 2, historyStartId := 2 },
+      { userId := 5, channelId := 1, historyStartId := 2 }, { userId := 5, channelId := 2 }]
+    messages := #[
+      { id := 1, senderId := 2, timestamp := 1, recipient := .channel 1, topic := "Notes",
+        content := "private history", deliveredTo := #[1, 2] },
+      { id := 2, senderId := 5, timestamp := 2, recipient := .channel 1, topic := "Notes",
+        content := "visible", deliveredTo := #[1, 2, 4, 5] }]
+    nextMessageId := 3
+  }
+  try
+    for user in [bob, carol, dave, eve] do
+      let _ ← store.register user.id user.email
+    let _ ← call store moderator "PATCH" ["messages", "2"] #[("stream_id", "2"), ("propagate_mode", "change_all")]
+    let state ← store.read
+    check (state.messages.size == 2 && state.messages.all (·.recipient == .channel 2))
+      "authorized moderator failed to move both authors' messages"
+    -- A same-channel rename must not notify the pre-subscription author.
+    let _ ← call store moderator "PATCH" ["messages", "1"] #[("topic", "Hidden")]
+    let topics ← store.withReadIO fun db => Db.listChannelTopics db 2 false bob.id (some 2)
+    let existsHidden ← store.withReadIO fun db => Db.checkTopicExists db 2 "Hidden" false bob.id (some 2)
+    check (topics == #[("Notes", 2)] && !existsHidden) "topic queries leaked restricted history to the author"
+    for user in [bob, carol, dave] do
+      let visible ← call store user "GET" ["messages"] #[("message_ids", "[1,2]")]
+      check ((arrayFor visible "messages").filterMap (jget (α := Nat) · "id") == #[2])
+        s!"source delivery bypassed destination history for {user.email}"
+    let .ok added ← store.poll carol.id carol.email (-1) | throw (IO.userError "destination queue")
+    let some (delivered : Json) := added[0]?.bind (jget · "message") | throw (IO.userError "missing delivery")
+    check (added.size == 1 && jget delivered "id" == some 2 && jget delivered "stream_id" == some 2 &&
+      (arrayFor delivered "edit_history").isEmpty) "destination subscriber received private history"
+    let .ok shared ← store.poll dave.id dave.email (-1) | throw (IO.userError "shared queue")
+    check (shared.size == 1 && jget shared[0]! "type" == some "update_message" &&
+      jget shared[0]! "message_ids" == some #[2]) "update event leaked private message IDs"
+    let .ok both ← store.poll bob.id bob.email (-1) | throw (IO.userError "boundary queue")
+    check (both.size == 2 && jget both[0]! "type" == some "delete_message" &&
+      jget both[0]! "message_ids" == some #[1] && jget both[1]! "type" == some "update_message" &&
+      jget both[1]! "message_ids" == some #[2]) "history boundary did not change event kind"
+    let _ ← call store moderator "PATCH" ["messages", "2"] #[("topic", "Renamed")]
+    let .ok removed ← store.poll eve.id eve.email (-1) | throw (IO.userError "source queue")
+    check (removed.size == 1 && jget removed[0]! "type" == some "delete_message" &&
+      jget removed[0]! "message_ids" == some #[2]) "former subscriber received restricted IDs or updates"
+  finally
+    store.close
 
 def main (args : List String) : IO Unit := do
   let databaseUrl ← Lip.Test.parseDatabaseUrl args
@@ -74,16 +192,16 @@ def main (args : List String) : IO Unit := do
       ("anchor", "oldest"), ("num_before", "0"), ("num_after", "40"),
       ("narrow", "[[\"channel\",1],[\"topic\",\"Thread\"]]")]
     check ((arrayFor thread "messages").size == 2) "thread list"
-    -- Verify PostgreSQL GIN FTS search (global and channel-scoped)
+    verifyThread store
     let globalSearch ← call store alice "GET" ["messages"] #[
       ("anchor", "newest"), ("num_before", "20"), ("num_after", "0"),
       ("narrow", "[{\"operator\":\"search\",\"operand\":\"Thread\"}]")]
-    check ((arrayFor globalSearch "messages").size == 2) "global FTS search"
+    check ((arrayFor globalSearch "messages").size == 2) "global search"
     let chanSearch ← call store alice "GET" ["messages"] #[
       ("anchor", "newest"), ("num_before", "20"), ("num_after", "0"),
       ("narrow", "[[\"channel\",1],[\"search\",\"reply\"]]")]
     check ((arrayFor chanSearch "messages").size == 1 &&
-      jget (arrayFor chanSearch "messages")[0]! "id" == some 2) "channel FTS search"
+      jget (arrayFor chanSearch "messages")[0]! "id" == some 2) "channel search"
     -- Verify rendered_content is persisted directly in PostgreSQL
     let renderedRows ← Lip.Test.queryRawSql databaseUrl "SELECT rendered_content FROM lip.messages WHERE id = 2"
     let renderedHtml := renderedRows[0]?.bind (fun rs => (rs.get (α := String) 0 0).toOption) |>.getD ""
@@ -134,6 +252,8 @@ def main (args : List String) : IO Unit := do
     check ((state.message? 4).any (·.recipient == .channel 2)) "private channel message did not persist"
     let stats ← reloaded.poolStats
     check (stats.configuredSize == 8 && stats.active == 0) "pool stats idle after reads"
+    verifyUploadEdits reloaded
   finally
     reloaded.close
+  verifyRestrictedMove databaseUrl
   IO.println "Lip messaging PostgreSQL smoke passed"

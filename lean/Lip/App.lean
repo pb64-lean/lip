@@ -337,7 +337,7 @@ private def oauthCallback (app : App) (incoming : Http.Incoming) : ContextAsync 
     error? := queryParam incoming "error"
   }
   -- Run outbound TLS 1.3 code exchange / JWKS fetch on a bounded dedicated worker pool.
-  let result ← withOAuthWorker app (svc.complete app.store txId params)
+  let result ← withOAuthWorker app (svc.complete app.store txId params (incoming.cookie "sessionid"))
   match result with
   | .error error =>
     let realm ← app.store.withReadIO Db.getRealm
@@ -347,7 +347,10 @@ private def oauthCallback (app : App) (incoming : Http.Incoming) : ContextAsync 
       clearOAuth,
       ("set-cookie", cookie secure "lip_login" csrf 600 true)
     ] }
-  | .ok (user, returnTo) =>
+  | .ok .linked =>
+    let reply := Http.redirect "/#settings" 303
+    return { reply with headers := reply.headers.push clearOAuth }
+  | .ok (.signedIn user returnTo) =>
     match ← Auth.createSession app.store user with
     | .error error =>
       let realm ← app.store.withReadIO Db.getRealm
@@ -367,7 +370,9 @@ private def oauthCallback (app : App) (incoming : Http.Incoming) : ContextAsync 
 
 private def logout (app : App) (request : Http.Incoming) : ContextAsync Http.Reply := do
   unless request.method == "POST" do return Http.failure { status := 405, msg := "Method not allowed" }
-  let some (_, session) ← browserSession app.store request | return Http.redirect "/login/" 303
+  let wantsJson := request.header "accept" == some "application/json"
+  let some (_, session) ← browserSession app.store request |
+    return if wantsJson then Http.failure ApiError.unauthorized else Http.redirect "/login/" 303
   let params ← Http.formParams request
   let .ok params := params | return Http.failure (ApiError.badRequest "Invalid form")
   let supplied := (request.header "x-csrftoken").or ((params.find? (·.1 == "csrfmiddlewaretoken")).map Prod.snd)
@@ -377,7 +382,7 @@ private def logout (app : App) (request : Http.Incoming) : ContextAsync Http.Rep
     Db.deleteSession db session.token
     return .ok ()
   if let .error error := result then return Http.failure error
-  let reply := Http.redirect "/login/" 303
+  let reply := if wantsJson then Http.json (ok []) else Http.redirect "/login/" 303
   let cleared := cookie ((app.baseUrl request).startsWith "https://") "sessionid" "" 0 true
   return { reply with headers := reply.headers.push ("set-cookie", cleared) }
 
@@ -413,6 +418,16 @@ private def apiRoutes (app : App) (incoming : Http.Incoming) (path : List String
       return Http.failure { status := 403, code := "CSRF_FAILED", msg := "Invalid CSRF token" }
   if browser && incoming.method == "GET" && path == ["oauth", "status"] then
     return Http.json (← OAuthService.statusJsonForUser app.store user.id app.oauth.isSome)
+  if browser && incoming.method == "POST" && path == ["oauth", "google", "link"] then
+    let some session := session | return Http.failure (ApiError.unauthorized "Browser session required")
+    let some svc := app.oauth | return Http.failure (ApiError.notFound "Google OAuth is not configured")
+    match ← svc.start (loginHint? := some user.email) (linkSession? := some session.token) with
+    | .error err => return Http.failure err
+    | .ok (txId, url) =>
+      let reply := Http.json (ok [("authorize_url", toJson url)])
+      let secure := (app.baseUrl incoming).startsWith "https://"
+      let oauthCookie := cookie secure "lip_oauth" txId 600 true "/auth/google"
+      return { reply with headers := reply.headers.push ("set-cookie", oauthCookie) }
   if browser && incoming.method == "POST" && path == ["oauth", "google", "revoke"] then
     let some svc := app.oauth | return Http.failure (ApiError.notFound "Google OAuth is not configured")
     let result ← withOAuthWorker app (svc.revokeUserGrant app.store user.id)
@@ -444,7 +459,8 @@ private def apiRoutes (app : App) (incoming : Http.Incoming) (path : List String
     | .error error => error
     | .ok _ => ApiError.badRequest "Invalid request")
   let client := (incoming.header "x-zulip-client").getD (if browser then "website" else "API")
-  let req : Request := { method := incoming.method, path, params, client, browser }
+  let origin := app.baseUrl incoming
+  let req : Request := { method := incoming.method, path, params, client, browser, origin := some origin }
   if browser && incoming.method == "POST" && path == ["fetch_api_key"] then
     let result ← withPasswordWorker app do
       let some current ← Auth.verify (some user) (req.string "password")
@@ -457,7 +473,7 @@ private def apiRoutes (app : App) (incoming : Http.Incoming) (path : List String
       (req.string "old_password") (req.string "new_password")))
   if path == ["users", "me", "api_key", "regenerate"] && session.isSome then
     return Http.failure (ApiError.unauthorized "HTTP Basic API credentials required")
-  if let some reply ← Realm.dispatch req app.store app.presence (app.baseUrl incoming) user then
+  if let some reply ← Realm.dispatch req app.store app.presence origin user then
     return Http.api reply
   if let some reply ← Channels.dispatch req app.store user then return Http.api reply
   if let some reply ← Messages.dispatch req app.store user then return Http.api reply
@@ -569,9 +585,9 @@ private def dispatch (app : App) (req : Http.Incoming) : ContextAsync Http.Reply
   match req.method, req.path with
   | "GET", ["healthz"] => return Http.json (Json.mkObj [("status", toJson "ok")])
   | "GET", ["metrics"] =>
-    let rawHeaders := req.headers.toArray.map fun h => (toString h.1, toString h.2)
-    unless Telemetry.isLoopbackMetricsRequest rawHeaders do
-      return Http.failure (ApiError.forbidden "Metrics endpoint is loopback-only")
+    let some (user, _) ← credentials app.store req | return Http.failure ApiError.unauthorized
+    unless user.isAdministrator do
+      return Http.failure (ApiError.forbidden "Organization administrator access required")
     let some tel := app.telemetry
       | return Http.failure (ApiError.notFound "Metrics unavailable")
     let stats ← app.store.poolStats

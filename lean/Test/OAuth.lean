@@ -13,6 +13,29 @@ open Lean (Json toJson)
 private def ensure (condition : Bool) (msg : String) : IO Unit := do
   unless condition do throw (IO.userError msg)
 
+-- Send the exact Host header (or omit it) without an HTTP client's normalization.
+private def checkUnauthenticatedMetrics (addr : Std.Net.SocketAddress) (host : String) : IO Unit := do
+  let socket ← Std.Async.TCP.Socket.Client.mk
+  (socket.connect addr).block
+  try
+    (socket.send s!"GET /metrics HTTP/1.1\r\n{host}Connection: close\r\n\r\n".toUTF8).block
+    let mut response := ByteArray.empty
+    while response.size < 128 do
+      let some part ← (socket.recv? 1024).block | break
+      response := response ++ part
+      if response.data.contains 10 then break
+    let status := (((String.fromUTF8? response).getD "").splitOn " ")[1]?
+    -- A missing Host may be rejected by the HTTP parser before routing.
+    ensure (status == some "401" || (host.isEmpty && status == some "400"))
+      s!"unauthenticated /metrics with {repr host} returned {status}"
+  finally
+    try socket.shutdown.block catch _ => pure ()
+
+private def expectError (result : Except ApiError α) (expected : ApiError) : IO Unit := do
+  let .error err := result | throw (IO.userError s!"Expected rejection: {expected.msg}")
+  ensure (err.status == expected.status && err.code == expected.code && err.msg == expected.msg)
+    s!"Expected {reprStr expected}, got {reprStr err}"
+
 private def seed : ByteArray :=
   HaclStar.Hex.decode! "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
 
@@ -65,12 +88,188 @@ private def mkConfig : ProviderConfig := {
   clockSkewSeconds := 0
 }
 
+private structure LoginFixture where
+  subject : String
+  email : String
+  name : String
+  verified : Bool := true
+  picture? : Option String := none
+  nonce : String := ""
+
+private def loginAs (store : Store) (next : Std.Mutex LoginFixture)
+    (svc : OAuthService) (fixture : LoginFixture) (wrongState : Bool := false)
+    (linkSession? : Option String := none) : IO (Except ApiError OAuthService.Completion) := do
+  let .ok (tx, url) ← svc.start (linkSession? := linkSession?) | throw (IO.userError "start Google sign-in")
+  let some state := queryParamOfUrl url "state" | throw (IO.userError "missing state")
+  let some nonce := queryParamOfUrl url "nonce" | throw (IO.userError "missing nonce")
+  next.atomically (set { fixture with nonce })
+  svc.complete store tx {
+    code? := some "test-code"
+    state? := some (if wrongState then "wrong-state" else state)
+  } linkSession?
+
+private def checkLinkConstraints (databaseUrl : String) (alice carol : User) : IO Unit := do
+  -- Both rows would be valid under just the (issuer, subject) primary key.
+  -- Carol has no links yet, so the second row only conflicts by provider and subject.
+  let results ← Lip.Test.queryRawSql databaseUrl
+    s!"INSERT INTO lip.external_identities (issuer, subject, provider, email, user_id)
+     VALUES ('https://accounts.google.com', 'other-alice', 'google', 'alice@example.com', {alice.id}),
+            ('https://other.example.com', 'sub-alice', 'google', 'carol@softshell.ai', {carol.id})
+     ON CONFLICT DO NOTHING RETURNING user_id"
+  let some rs := results[0]? | throw (IO.userError "missing identity constraint result")
+  ensure rs.rows.isEmpty "provider/user and provider/subject uniqueness enforced by PostgreSQL"
+
+private def verifyLinkRoute (http : HttpLean.Client) (base : String) (store : Store)
+    (session : Session) (next : Std.Mutex LoginFixture) (fixture : LoginFixture)
+    (revokeStatus : Std.Mutex Nat) : IO Unit := do
+  let linkUrl := base ++ "/json/oauth/google/link"
+  let cookie := "sessionid=" ++ session.token
+  let headers := #[("cookie", cookie), ("x-csrftoken", session.csrf)]
+  let .ok anon ← http.send { method := "POST", url := linkUrl }
+    | throw (IO.userError "anonymous link request")
+  ensure (anon.status == 401) "link requires authentication"
+  let .ok noCsrf ← http.send { method := "POST", url := linkUrl, headers := #[("cookie", cookie)] }
+    | throw (IO.userError "link request without CSRF")
+  ensure (noCsrf.status == 403) "link requires CSRF"
+  let revoke : HttpLean.Request := { method := "POST", url := base ++ "/json/oauth/google/revoke", headers }
+  revokeStatus.atomically (set 503)
+  let .ok failed ← http.send revoke | throw (IO.userError "failed revoke request")
+  ensure (failed.status == 502 && ((← store.read).oauthGrant? "google" session.userId).isSome)
+    "revoke route returns provider failure and keeps grant"
+  revokeStatus.atomically (set 200)
+  let .ok revoked ← http.send revoke | throw (IO.userError "retry revoke request")
+  ensure (revoked.status == 200 && ((← store.read).oauthGrant? "google" session.userId).isNone)
+    "revoke route succeeds on retry"
+  for includeSession in [false, true] do
+    let .ok link ← http.send { method := "POST", url := linkUrl, headers }
+      | throw (IO.userError "POST Google link")
+    let .ok json := Json.parse ((String.fromUTF8? link.body).getD "") | throw (IO.userError "link JSON")
+    let .ok url := json.getObjValAs? String "authorize_url" | throw (IO.userError "link URL")
+    let some state := queryParamOfUrl url "state" | throw (IO.userError "link state")
+    let some nonce := queryParamOfUrl url "nonce" | throw (IO.userError "link nonce")
+    let some oauthCookie := link.headers.get? "set-cookie" | throw (IO.userError "link cookie")
+    let cookies := (oauthCookie.splitOn ";").headD "" ++ (if includeSession then "; " ++ cookie else "")
+    next.atomically (set { fixture with nonce })
+    let .ok reply ← http.send {
+      url := s!"{base}/auth/google/callback?code=replace&state={state}"
+      headers := #[("cookie", cookies)]
+    } | throw (IO.userError "link callback")
+    let saved ← store.read
+    let linked := saved.externalIdentitiesForUser session.userId
+    if includeSession then
+      ensure (reply.status == 303 && reply.headers.get? "location" == some "/#settings" &&
+          linked.map (·.subject) == #[fixture.subject] &&
+          (saved.oauthGrant? "google" session.userId).any (·.subject == fixture.subject))
+        "authenticated link replaces only the signed-in user's Google identity"
+    else
+      ensure (reply.status == 403 && linked.map (·.subject) == #["sub-carol"])
+        "link callback without the original session leaves the old identity intact"
+
+private def verifyGrantLifecycle (databaseUrl : String) (store : Store) (svc : OAuthService)
+    (alice : User) (nowRef revokeStatus : Std.Mutex Nat)
+    (revocations : Std.Mutex (Array String)) : IO Unit := do
+  -- 2. Encrypted token vault: fresh access token, then auto-refresh after expiry, then revoke
+  let .ok tok1 ← svc.getFreshAccessToken store alice.id | throw (IO.userError "getFreshAccessToken 1")
+  ensure (tok1 == "at-sub-alice-1") "initial access token returned"
+  -- Verify encrypted token persisted in PostgreSQL does NOT contain plaintext access/refresh tokens
+  let grantResultSets ← Lip.Test.queryRawSql databaseUrl "SELECT encrypted_token FROM lip.oauth_grants"
+  let some rs := grantResultSets[0]? | throw (IO.userError "missing oauth_grants result set")
+  ensure (rs.rows.size == 1) "expected 1 oauth_grants row in PostgreSQL"
+  let encryptedCell : String := match rs.get (α := String) 0 0 with
+    | .ok s => s
+    | .error _ => ""
+  ensure (!encryptedCell.isEmpty && !encryptedCell.contains "at-sub-alice-1" && !encryptedCell.contains "rt-sub-alice")
+    "tokens encrypted at rest in PostgreSQL"
+  let some beforeRefresh := (← store.read).oauthGrant? "google" alice.id
+    | throw (IO.userError "missing initial grant")
+  -- Advance clock past expiry and verify automatic refresh
+  nowRef.atomically (set 1500)
+  let .ok tok2 ← svc.getFreshAccessToken store alice.id | throw (IO.userError "getFreshAccessToken refresh")
+  ensure (tok2 == "at-refreshed-2") "expired access token refreshed"
+  -- Status JSON exposes metadata without any tokens
+  let statusStr := (OAuthService.statusJson (← store.read) alice.id true).compress
+  ensure (statusStr.contains "alice@example.com" && !statusStr.contains "at-refreshed-2" && !statusStr.contains "rt-sub-alice")
+    "statusJson hides tokens"
+  let some refreshed := (← store.read).oauthGrant? "google" alice.id
+    | throw (IO.userError "missing refreshed grant")
+  expectError (← Auth.deleteRevokedOAuthGrant store beforeRefresh)
+    { status := 409, code := "OAUTH_GRANT_CHANGED", msg := "Google grant changed. Retry revocation." }
+  let wrongKeySvc ← OAuthService.create svc.client {} (some seed)
+  expectError (← wrongKeySvc.revokeUserGrant store alice.id)
+    { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Stored OAuth grant could not be decrypted" }
+  let noKeySvc ← OAuthService.create svc.client
+  expectError (← noKeySvc.revokeUserGrant store alice.id)
+    { status := 500, code := "OAUTH_VAULT_ERROR", msg := "OAuth token vault is not configured" }
+  ensure (← revocations.atomically get).isEmpty "decryption errors skip the provider"
+  expectError (← svc.revokeUserGrant store alice.id)
+    { status := 502, code := "OAUTH_UPSTREAM_ERROR", msg := "Google did not confirm revocation. Please retry." }
+  ensure ((← store.read).oauthGrant? "google" alice.id == some refreshed)
+    "failed revocation retains the encrypted grant unchanged"
+  revokeStatus.atomically (set 200)
+  let .ok () ← svc.revokeUserGrant store alice.id | throw (IO.userError "retry revocation")
+  let calls ← revocations.atomically get
+  ensure (calls.size == 2 && calls.all (·.contains "token=rt-sub-alice")) "retry revokes the same refresh token"
+  expectError (← Auth.saveRefreshedOAuthGrant store refreshed refreshed)
+    (ApiError.forbidden "The Google grant changed during refresh")
+  ensure ((← store.read).oauthGrant? "google" alice.id |>.isNone) "local grant deleted"
+
+private def verifyReplacementRollback (databaseUrl : String) (store : Store) (svc : OAuthService)
+    (next : Std.Mutex LoginFixture) (session : Session) : IO Unit := do
+  let replacement : LoginFixture := {
+    subject := "rejected-replacement", email := "alice@example.com", name := "Alice"
+  }
+  let before ← store.read
+  let original := before.externalIdentitiesForUser session.userId
+  ensure (original.map (·.subject) == #["sub-alice"] && (before.oauthGrant? "google" session.userId).isNone)
+    "replacement requires the original identity with its grant revoked"
+  let verifyUnchanged : IO Unit := do
+    let saved ← store.read
+    ensure (saved.externalIdentitiesForUser session.userId == original &&
+        (saved.oauthGrant? "google" session.userId).isNone)
+      "failed replacement must preserve the original identity without a new grant"
+  let badKey ← OAuthService.create svc.client svc.policy (some ByteArray.empty)
+  expectError (← loginAs store next badKey replacement (linkSession? := some session.token))
+    { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Could not encrypt OAuth grant" }
+  verifyUnchanged
+
+  -- Force the grant insert to fail after the replacement identity was written.
+  discard <| Lip.Test.queryRawSql databaseUrl
+    "ALTER TABLE lip.oauth_grants ADD CONSTRAINT reject_replacement CHECK (subject <> 'rejected-replacement')"
+  try
+    let .error err ← (loginAs store next svc replacement (linkSession? := some session.token)).toBaseIO
+      | throw (IO.userError "expected the grant insert to violate the check constraint")
+    ensure (err.toString.contains "upsert_oauth_grant: server error 23514" && err.toString.contains "reject_replacement")
+      s!"unexpected grant insert error: {err}"
+    verifyUnchanged
+  finally
+    discard <| Lip.Test.queryRawSql databaseUrl
+      "ALTER TABLE lip.oauth_grants DROP CONSTRAINT reject_replacement"
+
+private def verifyStaleGrantTarget (store : Store) (alreadyAllocated : Nat) : IO Unit := do
+  let before ← store.read
+  let issuer := mkConfig.issuer
+  let subject := "concurrent-signup"
+  let claims : OidcClaims := {
+    issuer, subject, nonce := "n", email? := some "signup@example.com", emailVerified := true
+    identity := { issuer, subject, audience := #[mkConfig.clientId], issuedAt := 1000, expiresAt := 2000, claims := .null }
+  }
+  let stale : OAuthGrant := { provider := "google", issuer, subject, userId := alreadyAllocated, encryptedToken := "stale" }
+  expectError (← Auth.findOrProvisionOAuthUser store "google" claims (grant? := some stale))
+    { status := 409, code := "OAUTH_ACCOUNT_CHANGED", msg := "Account changed. Retry sign-in." }
+  let saved ← store.read
+  ensure (saved.users == before.users && saved.nextUserId == before.nextUserId &&
+      saved.externalIdentities == before.externalIdentities && saved.oauthGrants == before.oauthGrants)
+    "stale grant target must roll back signup, identity, and grant"
+
 private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
   let nowRef ← Std.Mutex.new (1000 : Nat)
-  let nextSub ← Std.Mutex.new ("sub-alice", "alice@example.com", "Alice", true)
-  let nextPic ← Std.Mutex.new (some "https://lh3.googleusercontent.com/a/alice-v1")
-  let nextNonce ← Std.Mutex.new ""
-  let revoked ← Std.Mutex.new false
+  let aliceFixture : LoginFixture := {
+    subject := "sub-alice", email := "alice@example.com", name := "Alice"
+    picture? := some "https://lh3.googleusercontent.com/a/alice-v1"
+  }
+  let next ← Std.Mutex.new aliceFixture
+  let revokeStatus ← Std.Mutex.new (503 : Nat)
+  let revocations ← Std.Mutex.new (#[] : Array String)
   let cfg := mkConfig
 
   let transport : OAuthTransport := {
@@ -78,10 +277,10 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       let now ← nowRef.atomically get
       if url == cfg.tokenEndpoint then
         if body.contains "grant_type=authorization_code" then
-          let (sub, email, name, verified) ← nextSub.atomically get
-          let pic? ← nextPic.atomically get
-          let nonce ← nextNonce.atomically get
-          let idt := signIdToken cfg.issuer cfg.clientId sub nonce email verified name now (now + 600) pic?
+          let fixture ← next.atomically get
+          let sub := fixture.subject
+          let idt := signIdToken cfg.issuer cfg.clientId sub fixture.nonce fixture.email
+            fixture.verified fixture.name now (now + 600) fixture.picture?
           let resp := Json.mkObj [
             ("access_token", .str s!"at-{sub}-1"), ("token_type", .str "Bearer"),
             ("expires_in", toJson (300 : Nat)), ("refresh_token", .str s!"rt-{sub}"),
@@ -97,8 +296,8 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
         else
           return .ok (400, "{}")
       else if some url == cfg.revocationEndpoint? then
-        revoked.atomically (set true)
-        return .ok (200, "")
+        revocations.atomically (modify (·.push body))
+        return .ok (← revokeStatus.atomically get, "")
       else
         return .error .transportError
   }
@@ -123,8 +322,8 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     let .ok (tx1, url1) ← svc.start (some "/#narrow/channel/general") | throw (IO.userError "start 1")
     let some st1 := queryParamOfUrl url1 "state" | throw (IO.userError "state 1")
     let some n1 := queryParamOfUrl url1 "nonce" | throw (IO.userError "nonce 1")
-    nextNonce.atomically (set n1)
-    let .ok (alice, ret1) ← svc.complete store tx1 { code? := some "c1", state? := some st1 }
+    next.atomically (set { aliceFixture with nonce := n1 })
+    let .ok (.signedIn alice ret1) ← svc.complete store tx1 { code? := some "c1", state? := some st1 }
       | throw (IO.userError "complete 1 failed")
     ensure (alice.role == 100 && alice.email == "alice@example.com" && alice.fullName == "Alice" && alice.passwordHash.isEmpty)
       "first Google user is passwordless owner"
@@ -147,57 +346,27 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     let .ok sess ← Auth.createSession store alice | throw (IO.userError "createSession for OAuth user")
     ensure (!sess.token.isEmpty) "session created"
     -- Single-use replay must fail
-    ensure (!(← svc.complete store tx1 { code? := some "c1", state? := some st1 }).isOk) "transaction replay rejected"
+    expectError (← svc.complete store tx1 { code? := some "c1", state? := some st1 })
+      (ApiError.badRequest "Sign-in session expired or already used; please try again")
 
-    -- 2. Encrypted token vault: fresh access token, then auto-refresh after expiry, then revoke
-    let .ok tok1 ← svc.getFreshAccessToken store alice.id | throw (IO.userError "getFreshAccessToken 1")
-    ensure (tok1 == "at-sub-alice-1") "initial access token returned"
-    -- Verify encrypted token persisted in PostgreSQL does NOT contain plaintext access/refresh tokens
-    let grantResultSets ← Lip.Test.queryRawSql databaseUrl "SELECT encrypted_token FROM lip.oauth_grants"
-    let some rs := grantResultSets[0]? | throw (IO.userError "missing oauth_grants result set")
-    ensure (rs.rows.size == 1) "expected 1 oauth_grants row in PostgreSQL"
-    let encryptedCell : String := match rs.get (α := String) 0 0 with
-      | .ok s => s
-      | .error _ => ""
-    ensure (!encryptedCell.isEmpty && !encryptedCell.contains "at-sub-alice-1" && !encryptedCell.contains "rt-sub-alice")
-      "tokens encrypted at rest in PostgreSQL"
-    -- Advance clock past expiry and verify automatic refresh
-    nowRef.atomically (set 1500)
-    let .ok tok2 ← svc.getFreshAccessToken store alice.id | throw (IO.userError "getFreshAccessToken refresh")
-    ensure (tok2 == "at-refreshed-2") "expired access token refreshed"
-    -- Status JSON exposes metadata without any tokens
-    let statusStr := (OAuthService.statusJson (← store.read) alice.id true).compress
-    ensure (statusStr.contains "alice@example.com" && !statusStr.contains "at-refreshed-2" && !statusStr.contains "rt-sub-alice")
-      "statusJson hides tokens"
-    let .ok () ← svc.revokeUserGrant store alice.id | throw (IO.userError "revokeUserGrant")
-    ensure (← revoked.atomically get) "upstream revocation called"
-    ensure ((← store.read).oauthGrant? "google" alice.id |>.isNone) "local grant deleted"
+    verifyGrantLifecycle databaseUrl store svc alice nowRef revokeStatus revocations
+    verifyReplacementRollback databaseUrl store svc next sess
+    verifyStaleGrantTarget store alice.id
 
-    -- 3. Second user becomes regular member (role 400); unverified email rejected; CSRF state mismatch rejected
-    let .ok (tx2, url2) ← svc.start | throw (IO.userError "start 2")
-    let some st2 := queryParamOfUrl url2 "state" | throw (IO.userError "state 2")
-    let some n2 := queryParamOfUrl url2 "nonce" | throw (IO.userError "nonce 2")
-    nextNonce.atomically (set n2)
-    nextSub.atomically (set ("sub-unverified", "unv@example.com", "Unv", false))
-    ensure (!(← svc.complete store tx2 { code? := some "c2", state? := some st2 }).isOk) "unverified email rejected"
-
-    let .ok (tx3, url3) ← svc.start | throw (IO.userError "start 3")
-    let some n3 := queryParamOfUrl url3 "nonce" | throw (IO.userError "nonce 3")
-    nextNonce.atomically (set n3)
-    ensure (!(← svc.complete store tx3 { code? := some "c3", state? := some "wrong-state" }).isOk) "CSRF state mismatch rejected"
-
-    let .ok (tx4, url4) ← svc.start | throw (IO.userError "start 4")
-    let some st4 := queryParamOfUrl url4 "state" | throw (IO.userError "state 4")
-    let some n4 := queryParamOfUrl url4 "nonce" | throw (IO.userError "nonce 4")
-    nextNonce.atomically (set n4)
-    nextSub.atomically (set ("sub-bob", "bob@example.com", "Bob", true))
-    let .ok (bob, _) ← svc.complete store tx4 { code? := some "c4", state? := some st4 }
-      | throw (IO.userError "complete 4 failed")
+    -- 3. Each rejection gets a fresh transaction and independent identity claims.
+    expectError (← loginAs store next svc {
+      subject := "sub-unverified", email := "unv@example.com", name := "Unv", verified := false
+    }) (ApiError.forbidden "A verified email address is required to sign in with Google")
+    let bobFixture : LoginFixture := { subject := "sub-bob", email := "bob@example.com", name := "Bob" }
+    expectError (← loginAs store next svc bobFixture (wrongState := true))
+      (ApiError.forbidden "Invalid sign-in state; please try again")
+    let .ok (.signedIn bob _) ← loginAs store next svc bobFixture | throw (IO.userError "valid state rejected")
     ensure (bob.role == 400 && bob.id != alice.id) "second Google user is member"
 
     -- 4. Existing local user auto-linked by verified Google email (plus OpenSSL PBKDF2 hash compatibility)
     let .ok localUser ← Auth.addUser store none "carol@softshell.ai" "Carol Local" "carol-secret-pw"
       | throw (IO.userError "addUser carol")
+    checkLinkConstraints databaseUrl alice localUser
     ensure ((← Auth.verify (some localUser) "carol-secret-pw").isSome) "HACL* PBKDF2 verifies newly hashed password"
     ensure ((← Auth.verify (some localUser) "wrong-password-1").isNone) "HACL* PBKDF2 rejects wrong password"
     let legacyOpenSslUser : User := {
@@ -209,35 +378,44 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     let badSaltUser : User := { localUser with passwordHash := "pbkdf2-sha256-600000$not-hex$abcd" }
     ensure ((← Auth.verify (some badSaltUser) "alice-password-123").isNone)
       "malformed stored salt fails closed without throwing"
-    let .ok (tx5, url5) ← svc.start | throw (IO.userError "start 5")
-    let some st5 := queryParamOfUrl url5 "state" | throw (IO.userError "state 5")
-    let some n5 := queryParamOfUrl url5 "nonce" | throw (IO.userError "nonce 5")
-    nextNonce.atomically (set n5)
-    nextSub.atomically (set ("sub-carol", "carol@softshell.ai", "Carol Google", true))
-    let .ok (carol, _) ← svc.complete store tx5 { code? := some "c5", state? := some st5 }
-      | throw (IO.userError "complete 5 failed")
+    let carolFixture : LoginFixture := {
+      subject := "sub-carol", email := "carol@softshell.ai", name := "Carol Google"
+    }
+    let .ok (.signedIn carol _) ← loginAs store next svc carolFixture | throw (IO.userError "link local account")
     ensure (carol.id == localUser.id) "existing local user auto-linked by verified email"
-    -- Re-login with same (iss, sub) even after email changes resolves to same account
-    let .ok (tx6, url6) ← svc.start | throw (IO.userError "start 6")
-    let some st6 := queryParamOfUrl url6 "state" | throw (IO.userError "state 6")
-    let some n6 := queryParamOfUrl url6 "nonce" | throw (IO.userError "nonce 6")
-    nextNonce.atomically (set n6)
-    nextSub.atomically (set ("sub-carol", "carol-new@softshell.ai", "Carol Google", true))
-    let .ok (carolAgain, _) ← svc.complete store tx6 { code? := some "c6", state? := some st6 }
-      | throw (IO.userError "complete 6 failed")
+    let .ok (.signedIn carolAgain _) ← loginAs store next svc { carolFixture with email := "carol-new@softshell.ai" }
+      | throw (IO.userError "re-login after email change")
     ensure (carolAgain.id == localUser.id) "immutable (iss, sub) survives email change"
 
-    -- 5. Domain allowlist & signup=existing policy enforcement
-    let restrictedSvc ← OAuthService.create client {
-      allowSignup := true, linkByVerifiedEmail := true, allowedDomains := #["softshell.ai"]
-    }
-    let .ok (tx7, url7) ← restrictedSvc.start | throw (IO.userError "start 7")
-    let some st7 := queryParamOfUrl url7 "state" | throw (IO.userError "state 7")
-    let some n7 := queryParamOfUrl url7 "nonce" | throw (IO.userError "nonce 7")
-    nextNonce.atomically (set n7)
-    nextSub.atomically (set ("sub-outsider", "outsider@gmail.com", "Outsider", true))
-    ensure (!(← restrictedSvc.complete store tx7 { code? := some "c7", state? := some st7 }).isOk)
-      "disallowed domain rejected"
+    -- A new Google subject now controls Carol's original (still local) address.
+    let reassigned := { carolFixture with subject := "sub-reassigned", name := "Other user" }
+    let before ← store.read
+    expectError (← loginAs store next svc reassigned)
+      (ApiError.forbidden "Sign in to your existing account to replace its Google identity")
+    let after ← store.read
+    ensure (after.externalIdentities == before.externalIdentities && after.oauthGrants == before.oauthGrants &&
+        (after.userByExternalIdentity? cfg.issuer reassigned.subject).isNone)
+      "reassigned Google address cannot change any identity or grant"
+    let .ok carolSession ← Auth.createSession store carol | throw (IO.userError "Carol session")
+    expectError (← loginAs store next svc reassigned (linkSession? := some carolSession.token))
+      (ApiError.forbidden "Revoke the existing Google grant before replacing its identity")
+    expectError (← loginAs store next svc reassigned (linkSession? := some sess.token))
+      (ApiError.forbidden "Use the Google email address for your signed-in account")
+    expectError (← loginAs store next svc reassigned (linkSession? := some "revoked-session"))
+      (ApiError.unauthorized "Sign in again to link Google")
+
+    -- 5. Test domain and signup restrictions independently.
+    let restrictedSvc ← OAuthService.create client { allowedDomains := #["softshell.ai"] }
+    expectError (← loginAs store next restrictedSvc {
+      subject := "sub-outsider", email := "outsider@gmail.com", name := "Outsider"
+    }) (ApiError.forbidden "Email domain is not permitted for this organization")
+    let existingOnly ← OAuthService.create client { allowSignup := false }
+    expectError (← loginAs store next existingOnly {
+      subject := "sub-new", email := "new@softshell.ai", name := "New user"
+    }) (ApiError.forbidden "New account registration is disabled; contact an administrator")
+    let .ok (.signedIn existingBob _) ← loginAs store next existingOnly bobFixture
+      | throw (IO.userError "existing-only sign-in rejected an existing identity")
+    ensure (existingBob.id == bob.id) "existing-only policy accepts a linked identity"
 
     -- 6. Real HTTP route test via Lip.App + Std.Http.Server (including same-origin avatar proxy,
     --    strict /login/ CSP without inline onerror, singleflight LRU avatar cache, and static ETag/304)
@@ -280,6 +458,11 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     let port := match addr with | .v4 v => v.port | .v6 v => v.port
     let http ← HttpLean.Transport.create { client := { timeoutMs := 5000, redirects := .disabled } }
     try
+      verifyLinkRoute http s!"http://127.0.0.1:{port}" store carolSession next reassigned revokeStatus
+      let .ok token ← svc.getFreshAccessToken store carol.id | throw (IO.userError "decrypt replacement grant")
+      ensure (token == "at-sub-reassigned-1") "replacement grant belongs to the signed-in account"
+      expectError (← loginAs store next svc carolFixture)
+        (ApiError.forbidden "Sign in to your existing account to replace its Google identity")
       let .ok loginResp ← http.send { url := s!"http://127.0.0.1:{port}/login/" }
         | throw (IO.userError "GET /login/")
       let loginHtml := (String.fromUTF8? loginResp.body).getD ""
@@ -319,9 +502,11 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       let cookiePair := (setCookie.splitOn ";").headD ""
       let some stHttp := queryParamOfUrl loc "state" | throw (IO.userError "http state")
       let some nHttp := queryParamOfUrl loc "nonce" | throw (IO.userError "http nonce")
-      nextNonce.atomically (set nHttp)
-      nextSub.atomically (set ("sub-dave", "dave@softshell.ai", "Dave", true))
-      nextPic.atomically (set (some "https://lh3.googleusercontent.com/a/dave-v1"))
+      let dave : LoginFixture := {
+        subject := "sub-dave", email := "dave@softshell.ai", name := "Dave", nonce := nHttp
+        picture? := some "https://lh3.googleusercontent.com/a/dave-v1"
+      }
+      next.atomically (set dave)
 
       let .ok cbResp ← http.send {
         url := s!"http://127.0.0.1:{port}/auth/google/callback?code=http-code&state={stHttp}"
@@ -382,7 +567,7 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
           svgText.contains "http://www.w3.org/2000/svg" && svgText.contains ">AL</text>")
         "/avatar/1 falls back to lean-web rendered SVG when upstream fetch fails"
 
-      -- Unit-verify bounded LRU eviction, singleflight coalescing, Horspool multipart parser, BlobStore, and SigV4
+      -- Unit-verify bounded LRU eviction, singleflight coalescing, Horspool multipart parser, and BlobStore
       let smallLru ← AvatarCache.create 2 3600
       let sfCount ← Std.Mutex.new (0 : Nat)
       let gate ← IO.Promise.new
@@ -412,27 +597,13 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       ensure (parsedFile.name == "note.txt" && parsedFile.bytes == "hello-mp".toUTF8)
         "Horspool multipart parser extracted file cleanly"
 
-      -- BlobStore localFs atomic write + traversal rejection + S3 SigV4 signing
+      -- BlobStore localFs atomic write + traversal rejection
       let localBlobs := BlobStore.localFs (tmpBase / "blobs")
       localBlobs.put "item1.txt" "text/plain" "blob-data".toUTF8
       ensure ((← localBlobs.get "item1.txt") == some "blob-data".toUTF8) "BlobStore.localFs roundtrip"
       ensure ((← localBlobs.get "../secret.txt").isNone) "BlobStore.localFs rejects traversal key"
       localBlobs.delete "item1.txt"
       ensure ((← localBlobs.get "item1.txt").isNone) "BlobStore.localFs delete"
-
-      let s3Cfg : BlobStore.S3Config := {
-        endpoint := "https://s3.us-east-1.amazonaws.com"
-        bucket := "lip-test"
-        region := "us-east-1"
-        accessKeyId := "AKIAIOSFODNN7EXAMPLE"
-        secretAccessKey := "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-      }
-      let sigHeaders := BlobStore.signV4 s3Cfg "GET" "s3.us-east-1.amazonaws.com" "/lip-test/test.txt"
-        ByteArray.empty "20261209" "20261209T000000Z"
-      let authHdr := (sigHeaders.get? "authorization").getD ""
-      ensure (authHdr.startsWith "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261209/us-east-1/s3/aws4_request" &&
-          authHdr.contains "Signature=")
-        "S3 SigV4 authorization header formatted cleanly"
 
       -- Observability: W3C traceparent correlation into structured JSONL logs (never logging query params)
       let testTraceId := "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -451,9 +622,17 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
       ensure (!(capturedLogs.any (·.contains "super-secret-query")))
         "structured JSONL logs never leak query string secrets"
 
-      -- Loopback GET /metrics exposes Prometheus HTTP + DB PoolMetrics + avatar cache metrics
-      let .ok metricsResp ← http.send { url := s!"http://127.0.0.1:{port}/metrics" }
-        | throw (IO.userError "GET /metrics")
+      checkUnauthenticatedMetrics addr "Host: 127.0.0.1\r\n"
+      checkUnauthenticatedMetrics addr ""
+      let .ok memberMetrics ← http.send {
+        url := s!"http://127.0.0.1:{port}/metrics"
+        headers := #[("cookie", sessPair)]
+      } | throw (IO.userError "member GET /metrics")
+      ensure (memberMetrics.status == 403) "ordinary members cannot read metrics"
+      let .ok metricsResp ← http.send {
+        url := s!"http://127.0.0.1:{port}/metrics"
+        headers := #[("cookie", s!"sessionid={sess.token}"), ("x-forwarded-for", "203.0.113.5")]
+      } | throw (IO.userError "administrator GET /metrics")
       let metricsBody := (String.fromUTF8? metricsResp.body).getD ""
       ensure (metricsResp.status == 200 &&
           metricsResp.headers.get? "content-type" == some "text/plain; version=0.0.4; charset=utf-8" &&
@@ -465,14 +644,6 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
           metricsBody.contains "lip_avatar_cache_entries")
         "GET /metrics exposed Prometheus HTTP, DB pool, and avatar cache metrics"
 
-      -- Proxied GET /metrics rejected with 403
-      let .ok proxiedMetrics ← http.send {
-        url := s!"http://127.0.0.1:{port}/metrics"
-        headers := #[("x-forwarded-for", "203.0.113.5")]
-      } | throw (IO.userError "proxied GET /metrics")
-      ensure (proxiedMetrics.status == 403) "proxied GET /metrics rejected with 403"
-      ensure (!Telemetry.isLoopbackMetricsRequest #[("host", "lean.softshell.ai")])
-        "non-loopback Host rejected for /metrics"
       ensure (Telemetry.routeLabel ["json", "messages", "999", "reactions"] == "/json/messages/:id/reactions" &&
           Telemetry.routeLabel ["wp-admin", "secret"] == "/_other")
         "routeLabel normalizes dynamic IDs and collapses unknown paths"

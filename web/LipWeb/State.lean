@@ -409,22 +409,32 @@ def applyEvent (model : Model) (ev : Json) : Model :=
         let lastMovedTimestamp := if newTopic.isSome || newStreamId.isSome then editTs.or m.lastMovedTimestamp else m.lastMovedTimestamp
         { m with content, rawContent, subject, streamId, lastEditTimestamp, lastMovedTimestamp }
     let messages := model.messages.map updateMsg
+    let moved := newTopic.isSome || newStreamId.isSome
+    let changed := messages.filter (fun m => msgIds.contains m.id)
+    let feedMessageIds := match model.route with
+      | .channel .. | .topic .. =>
+        if moved then
+          Util.sortDedupNat (model.feedMessageIds.filter (!msgIds.contains ·) ++
+            (changed.filter (messageMatchesRoute model)).map (·.id))
+        else model.feedMessageIds
+      | _ => model.feedMessageIds
     let threadPanel := model.threadPanel.map fun tp =>
-      let origSubject := JsonCodec.getStr ev "orig_subject"
-      let updatedTopic :=
-        if newTopic.isSome && origSubject.toLower == tp.topic.toLower &&
-            JsonCodec.getOptNat ev "stream_id" == some tp.streamId then
-          newTopic.getD tp.topic
-        else tp.topic
-      let updatedStream :=
-        if newStreamId.isSome && origSubject.toLower == tp.topic.toLower &&
-            JsonCodec.getOptNat ev "stream_id" == some tp.streamId then
-          newStreamId.getD tp.streamId
-        else tp.streamId
-      let updatedMsgs := (tp.messages.map updateMsg).filter fun m =>
-        m.streamId == some updatedStream && m.subject.toLower == updatedTopic.toLower
-      { tp with streamId := updatedStream, topic := updatedTopic, messages := updatedMsgs }
-    { model with messages, threadPanel }
+      if !moved then { tp with messages := tp.messages.map updateMsg }
+      else
+        -- A single moved reply doesn't rename the thread. Never redirect an unsent draft.
+        let follow := JsonCodec.getStr ev "propagate_mode" == "change_all" &&
+          JsonCodec.getOptNat ev "stream_id" == some tp.streamId &&
+          (JsonCodec.getStr ev "orig_subject").toLower == tp.topic.toLower &&
+          !tp.messages.isEmpty && tp.messages.all (fun m => msgIds.contains m.id) &&
+          (editingText tp.composer).isEmpty && !tp.sending
+        let streamId := if follow then newStreamId.getD tp.streamId else tp.streamId
+        let topic := if follow then newTopic.getD tp.topic else tp.topic
+        let matchesThread (m : Message) := m.streamId == some streamId && m.subject.toLower == topic.toLower
+        let kept := (tp.messages.map updateMsg).filter matchesThread
+        let incoming := (if follow then messages else changed).filter matchesThread
+        let updated := mergeMessages kept incoming
+        { tp with streamId, topic, messages := updated, rootMessageId := updated[0]?.map (·.id) }
+    { model with messages, feedMessageIds, threadPanel }
   | "delete_message" =>
     let msgIds :=
       let arr := JsonCodec.getNatArr ev "message_ids"

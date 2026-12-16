@@ -6,7 +6,7 @@ Channel timelines use Zulip topics. Starting a Slack-style thread moves the sele
 
 ## Build and test
 
-Install Bazel 8.5 or newer with Nix (for the pinned Lean 4.35.0, `lean-wasm` Emscripten 6.0.9, and Playwright 1.63.0 browser toolchains) and a C toolchain. Password hashing uses HACL* SHA-256 PBKDF2 via `lean-auth` (with Vale SHA-NI hardware acceleration on x86_64 and no external `openssl` CLI dependency). Bazel is the primary build and test entry point.
+Install Bazel 8.5 or newer with Nix (for the pinned Lean 4.35.0, `lean-wasm` Emscripten 6.0.9, and Playwright 1.63.0 browser toolchains) and a C toolchain. Password hashing uses HACL* SHA-256 PBKDF2 via `lean-auth` (with Vale SHA-NI hardware acceleration on x86_64 and no external `openssl` CLI dependency). Bazel is the only supported build and test system. Lip does not support Lake.
 
 ```sh
 bazel build //...
@@ -14,7 +14,7 @@ bazel test //...
 bazel run //:lean_lsp
 ```
 
-The server executable is `bazel-bin/cmd/lip/lip`, and the self-contained Lean WebAssembly frontend (`lean-wasm` / `lean-web`) is built to `bazel-bin/web/site`. `bazel test //...` runs the PostgreSQL 17/18 schema compatibility test (`//db:lip_db_pg17_pg18_test`), the four server integration suites against live PostgreSQL 18 (`//lean/Test:*`), the frontend unit suite (`//web:state_test`), and the two-user Playwright Chromium end-to-end suite (`//web:browser_test`).
+The server executable is `bazel-bin/cmd/lip/lip`, and the self-contained Lean WebAssembly frontend (`lean-wasm` / `lean-web`) is built to `bazel-bin/web/site`. `bazel test //...` runs the PostgreSQL 17/18 schema compatibility test (`//db:lip_db_pg17_pg18_test`), six server integration suites against live PostgreSQL 18 (`//lean/Test:*`), protocol tests (`//proto:proto_test`), the frontend unit suite (`//web:state_test`), and the two-user Playwright Chromium end-to-end suite (`//web:browser_test`).
 
 ## Run
 
@@ -50,7 +50,15 @@ Or for local development:
 bazel-bin/cmd/lip/lip serve --google-oauth-json ~/client_secret_*.json --port 8080 --web-root bazel-bin/web/site
 ```
 
-Google sign-in uses `/auth/google/start` and `/auth/google/callback`, links external identities by immutable `(issuer, subject)`, auto-links matching verified Google emails to existing accounts (disable with `--google-no-email-link`), and provisions new verified Google users by default (`--google-signup existing` or repeatable `--google-allowed-domain DOMAIN` to restrict). Authenticated users can inspect linked identities and granted scopes at `GET /json/oauth/status`.
+Google sign-in uses `/auth/google/start` and `/auth/google/callback`. Lip recognizes a linked identity by its immutable `(issuer, subject)`. A matching verified email can establish the first Google link on a local account. Disable automatic linking with `--google-no-email-link`. New verified users can sign up by default. Use `--google-signup existing` to disable signup or repeat `--google-allowed-domain DOMAIN` to restrict email domains.
+
+To replace a Google identity, sign in to the local account and revoke any stored Google grant first. Start linking with `POST /json/oauth/google/link` using the session cookie and CSRF token, then open the returned `authorize_url` in the same browser session. The new Google account must have a verified email matching the signed-in account. Check links and grants at `GET /json/oauth/status`. If Google fails to confirm revocation, Lip keeps the encrypted grant for retry.
+
+Lip enforces one identity per provider and user and one user per provider and subject. If an existing installation has conflicting links, startup stops so an administrator can review and resolve them.
+
+### API and monitoring
+
+The Prometheus endpoint at `GET /metrics` requires an active administrator account. Use HTTP Basic authentication with the administrator’s email and API key or a signed-in administrator session.
 
 For API access, retrieve the API key with `lip api-key EMAIL`, or post the account's username and password to `/api/v1/fetch_api_key`. An authenticated request such as the following prompts for the API key.
 
@@ -61,7 +69,13 @@ curl --user alice@example.test \
   http://127.0.0.1:8080/api/v1/channels/create
 ```
 
-Pass `--uploads DIR` to choose the directory for uploaded attachment bytes. State changes commit incrementally inside PostgreSQL transactions, and a session advisory lock ensures one writer process owns the database at a time. Each process keeps its event queues and presence in memory. Clients register a new queue after a restart.
+### Storage and retention
+
+Lip does not expire messages automatically. It rejects finite channel retention periods.
+
+Pass `--uploads DIR` to choose the directory for uploaded attachment bytes. S3 storage requires a bare HTTPS origin such as `https://s3.us-east-1.amazonaws.com` for `--s3-endpoint`. If deletion fails, the attachment remains listed so its owner can retry.
+
+Lip serializes writes on the PostgreSQL connection that holds the session advisory lock. Reads use a separate connection pool. If the writer connection is lost, restart Lip to acquire the lock again. Each process keeps its event queues and presence in memory. Clients register a new queue after a restart.
 
 ## Lean Chat in Lean frontend (`lean-wasm`)
 

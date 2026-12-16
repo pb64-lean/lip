@@ -82,7 +82,7 @@ lean_library(
     name = "messages",
     srcs = ["Messages.lean"],
     strip_module_prefix = "lean",
-    deps = [":api", ":markdown", ":preferences", ":store", "//proto:lip_proto"],
+    deps = [":api", ":http", ":markdown", ":preferences", ":store", "//proto:lip_proto"],
 )
 
 lean_library(

@@ -239,7 +239,7 @@
   },
   "upsert_external_identity.sql": {
     "leanName": "UpsertExternalIdentity",
-    "cardinality": "execute",
+    "cardinality": "exactlyOne",
     "parameters": [
       {
         "position": 1,
@@ -699,6 +699,11 @@
         "position": 11,
         "name": "failed",
         "nullable": false
+      },
+      {
+        "position": 12,
+        "name": "origin",
+        "nullable": true
       }
     ]
   },
@@ -947,13 +952,29 @@
       }
     ]
   },
-  "delete_upload.sql": {
-    "leanName": "DeleteUpload",
+  "mark_upload_for_deletion.sql": {
+    "leanName": "MarkUploadForDeletion",
     "cardinality": "execute",
     "parameters": [
       {
         "position": 1,
         "name": "id",
+        "nullable": false
+      }
+    ]
+  },
+  "delete_upload.sql": {
+    "leanName": "DeleteUpload",
+    "cardinality": "zeroOrOne",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "path",
         "nullable": false
       }
     ]

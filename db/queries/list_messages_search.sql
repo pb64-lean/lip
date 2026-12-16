@@ -9,5 +9,5 @@ SELECT
     'flags', flags
   ) AS metadata
 FROM lip.messages
-WHERE to_tsvector('simple', topic || ' ' || content) @@ plainto_tsquery('simple', $1)
+WHERE strpos(lower((topic || ' ' || content) COLLATE "C"), lower($1::text COLLATE "C")) > 0
 ORDER BY id;

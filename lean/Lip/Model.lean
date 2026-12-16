@@ -245,6 +245,7 @@ structure ScheduledMessage where
   content : String
   deliveryAt : Nat
   client : String := "API"
+  origin : Option String := none
   readBySender : Bool := false
   failed : Bool := false
   deriving Inhabited, BEq, ToJson, FromJson

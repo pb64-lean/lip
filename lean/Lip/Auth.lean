@@ -191,17 +191,27 @@ private def sanitizeAvatarUrl (url? : Option String) : Option String := do
 /-- Resolve an authenticated OIDC identity to a Lip `User`:
 1. Existing `(issuer, subject)` binding takes precedence (even if email changed).
 2. Otherwise requires `email_verified == true` and optional domain allowlist.
-3. If `linkByVerifiedEmail` is enabled and a local account has that email, links it.
+3. A verified email can auto-link only the first identity for this provider.
+   A replacement requires a separate link flow bound to the user's current session.
 4. If `allowSignup` is enabled, provisions a new passwordless account (first user becomes owner). -/
 def findOrProvisionOAuthUser (store : Store) (provider : String)
-    (claims : LeanAuth.OAuth.OidcClaims) (policy : OAuthProvisionPolicy := {}) :
+    (claims : LeanAuth.OAuth.OidcClaims) (policy : OAuthProvisionPolicy := {})
+    (linkSession? : Option String := none) (grant? : Option OAuthGrant := none) :
     IO (Except ApiError User) := do
   let apiKey ← randomToken 16
   let now ← unixSeconds
   let picture? := sanitizeAvatarUrl claims.picture?
-  store.withEventTx fun db => do
+  let resolve (db : DbConn) : Async (Except ApiError (User × Array PendingEvent)) := do
+    let linkUserId? ← match linkSession? with
+      | none => pure none
+      | some token => do
+        let some session ← Db.getSessionByToken db token (← unixSeconds)
+          | return .error (ApiError.unauthorized "Sign in again to link Google")
+        pure (some session.userId)
     -- 1. Existing immutable (issuer, subject) link
     if let some existingLink ← Db.getExternalIdentity db claims.issuer claims.subject then
+      unless existingLink.provider == provider && linkUserId?.all (· == existingLink.userId) do
+        return .error (ApiError.forbidden "This identity is already linked to another account")
       let some user ← Db.getUserForUpdate db existingLink.userId
         | return .error (ApiError.unauthorized "Account not found")
       unless user.active do return .error (ApiError.forbidden "Account is deactivated")
@@ -235,11 +245,22 @@ def findOrProvisionOAuthUser (store : Store) (provider : String)
         return .error (ApiError.forbidden "Email domain is not permitted for this organization")
 
     -- 4. Link to existing account with matching verified email
-    if let some existing ← Db.getUserByEmail db email then
-      unless policy.linkByVerifiedEmail do
+    let existing? ← Db.getUserByEmail db email
+    if let some userId := linkUserId? then
+      unless existing?.any (·.id == userId) do
+        return .error (ApiError.forbidden "Use the Google email address for your signed-in account")
+    if let some existing := existing? then
+      unless linkUserId?.isSome || policy.linkByVerifiedEmail do
         return .error (ApiError.forbidden "An account with this email already exists")
       unless existing.active do
         return .error (ApiError.forbidden "Account is deactivated")
+      let identities ← Db.listUserExternalIdentities db existing.id
+      if let some previous := identities.find? (·.provider == provider) then
+        unless linkUserId? == some existing.id do
+          return .error (ApiError.forbidden "Sign in to your existing account to replace its Google identity")
+        if (← Db.getOAuthGrant db provider existing.id).isSome then
+          return .error (ApiError.forbidden "Revoke the existing Google grant before replacing its identity")
+        Db.deleteExternalIdentity db previous
       let link : ExternalIdentity := {
         provider, issuer := claims.issuer, subject := claims.subject,
         email, userId := existing.id, linkedAt := now
@@ -278,24 +299,40 @@ def findOrProvisionOAuthUser (store : Store) (provider : String)
     }
     return .ok (user, #[event])
 
-/-- Upsert an AEAD-encrypted OAuth token grant for `userId` and `provider`. -/
-def saveOAuthGrant (store : Store) (provider issuer subject : String) (userId : Nat)
-    (scopes : Array String) (encryptedToken : String) (expiresAt : Option Nat) :
-    IO (Except ApiError Unit) := do
-  let now ← unixSeconds
+  store.withEventTx fun db => do
+    match ← resolve db with
+    | .error err => return .error err
+    | .ok (user, events) =>
+      if let some grant := grant? then
+        -- The encrypted grant is bound to a specific user ID, which may have
+        -- changed since the read used to prepare it (e.g. a concurrent signup).
+        unless grant.userId == user.id && grant.provider == provider &&
+            grant.issuer == claims.issuer && grant.subject == claims.subject do
+          return .error { status := 409, code := "OAUTH_ACCOUNT_CHANGED", msg := "Account changed. Retry sign-in." }
+        Db.upsertOAuthGrant db grant
+      return .ok (user, events)
+
+/-- Only refresh the grant if it is still current after the provider round trip. -/
+def saveRefreshedOAuthGrant (store : Store) (previous grant : OAuthGrant) :
+    IO (Except ApiError Unit) :=
   store.withTx fun db => do
-    unless (← Db.getUserById db userId).any (·.active) do return .error ApiError.unauthorized
-    let grant : OAuthGrant := {
-      provider, issuer, subject, userId, scopes, encryptedToken, expiresAt, updatedAt := now
-    }
+    unless (← Db.getUserById db grant.userId).any (·.active) do return .error ApiError.unauthorized
+    unless (← Db.getExternalIdentity db grant.issuer grant.subject).any (fun e =>
+        e.provider == grant.provider && e.userId == grant.userId) do
+      return .error (ApiError.forbidden "The linked Google identity changed")
+    unless (← Db.getOAuthGrant db grant.provider grant.userId) == some previous do
+      return .error (ApiError.forbidden "The Google grant changed during refresh")
     Db.upsertOAuthGrant db grant
     return .ok ()
 
-/-- Remove a stored OAuth token grant for `userId` and `provider`. -/
-def deleteOAuthGrant (store : Store) (provider : String) (userId : Nat) :
+/-- A login or refresh during the provider round trip may have saved a different grant. -/
+def deleteRevokedOAuthGrant (store : Store) (revoked : OAuthGrant) :
     IO (Except ApiError Unit) :=
   store.withTx fun db => do
-    Db.deleteOAuthGrant db provider userId
+    let some current ← Db.getOAuthGrant db revoked.provider revoked.userId | return .ok ()
+    unless current == revoked do
+      return .error { status := 409, code := "OAUTH_GRANT_CHANGED", msg := "Google grant changed. Retry revocation." }
+    Db.deleteOAuthGrant db revoked.provider revoked.userId
     return .ok ()
 
 end Lip.Auth

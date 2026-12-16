@@ -77,7 +77,8 @@ def channelJson (state : ChatState) (channel : Channel)
       ("subscriber_count", toJson (subscribers state channel).size),
       ("default_push_notifications", field channel.settings "default_push_notifications" (toJson false)),
       ("folder_id", field channel.settings "folder_id" .null),
-      ("message_retention_days", field channel.settings "message_retention_days" .null),
+      -- Ignore legacy finite settings until the server can enforce them.
+      ("message_retention_days", toJson ((jget (α := Int) channel.settings "message_retention_days").filter (· == -1))),
       ("topics_policy", field channel.settings "topics_policy" (toJson "inherit"))]
 
 private def subscriptionProperties : List (String × Json) :=
@@ -206,7 +207,8 @@ private def channelSettings (folders : Array ChannelFolder) (req : Request) (use
       | .str "realm_default" | .null => pure .null
       | .str "unlimited" => pure (toJson (-1 : Int))
       | value =>
-        if value.getInt?.toOption.any (· ≥ -1) then pure value
+        if value.getInt?.toOption == some (-1) then pure value
+        else if value.getNat?.isOk then throw (ApiError.badRequest "Finite message retention is not supported")
         else throw (ApiError.badRequest "Invalid message retention")
     if days != .null && !user.isAdministrator then throw (ApiError.forbidden "Insufficient permission")
     settings := setField settings "message_retention_days" days

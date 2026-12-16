@@ -91,3 +91,45 @@ pg_live_test(
     database = "//db:lip_db",
     runner = ":oauth_runner",
 )
+
+lean_binary(
+    name = "files_runner",
+    testonly = True,
+    srcs = ["Files.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        ":pg_helper",
+        "//lean/Lip:files",
+        "//lean/Lip:messages",
+        "//lean/Lip:scheduled",
+    ],
+)
+
+pg_live_test(
+    name = "files_test",
+    size = "medium",
+    database = "//db:lip_db",
+    runner = ":files_runner",
+)
+
+lean_binary(
+    name = "store_runner",
+    testonly = True,
+    srcs = ["Store.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        ":pg_helper",
+        "//lean/Lip:auth",
+        "//lean/Lip:channels",
+        "//lean/Lip:messages",
+        "//lean/Lip:scheduled",
+        "//lean/Lip:users",
+    ],
+)
+
+pg_live_test(
+    name = "store_test",
+    size = "medium",
+    database = "//db:lip_db",
+    runner = ":store_runner",
+)

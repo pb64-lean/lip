@@ -8,10 +8,14 @@ load("@rules_lean//lean:defs.bzl", "lean_library")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files([
+MIGRATIONS = [
     "migrations/0001_initial.sql",
     "migrations/0002_direct_queries.sql",
-])
+    "migrations/0003_upload_deletion.sql",
+    "migrations/0004_scheduled_origin.sql",
+]
+
+exports_files(MIGRATIONS)
 
 pg_query_set(
     name = "queries",
@@ -22,10 +26,7 @@ pg_query_set(
 lean_pg_library(
     name = "lip_db",
     module_prefix = "LipDb",
-    migrations = [
-        "migrations/0001_initial.sql",
-        "migrations/0002_direct_queries.sql",
-    ],
+    migrations = MIGRATIONS,
     queries = ":queries",
     schemas = ["lip"],
 )
@@ -37,10 +38,7 @@ pg_compat_test(
 
 genrule(
     name = "lip_migrations_src",
-    srcs = [
-        "migrations/0001_initial.sql",
-        "migrations/0002_direct_queries.sql",
-    ],
+    srcs = MIGRATIONS,
     outs = ["LipDb/Migrations.lean"],
     cmd = """python3 -c '
 import json, sys
@@ -53,7 +51,7 @@ parts = [
     "end LipDb.Migrations\\n",
 ]
 open(out_path, "w", encoding="utf-8").write("\\n".join(parts))
-' $@ $(location migrations/0001_initial.sql) $(location migrations/0002_direct_queries.sql)""",
+' $@ $(SRCS)""",
 )
 
 lean_library(

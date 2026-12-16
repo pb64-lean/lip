@@ -252,7 +252,7 @@ private def viewAccountPopover (model : Model) (posCls : String) : Html Msg :=
     ] [] true
   ] else if model.oauthStatus.googleEnabled then [
     div "nyc-popover-sep" [],
-    btn "nyc-popover-item" (.startGoogleAuth "/#settings" (some model.selfEmail)) [
+    btn "nyc-popover-item" .linkGoogleAccount [
       el "span" [cls "nyc-popover-icon"] [] [iconGoogle 14],
       .text "Connect Google account"
     ] [] true
@@ -638,7 +638,7 @@ private def viewMessageRow (model : Model) (msg : Message) (showSender : Bool) (
   ] [attr "data-message-id" (toString msg.id)]
 
 -- Composer Box (Main or Thread, matching reference split-toolbar & thread card layouts)
-private def viewComposer (model : Model) (target : String) (placeholder : String)
+private def viewComposer (model : Model) (target identitySuffix placeholder : String)
     (state : Forms.EditingState) (fileState : Forms.EditingState) (sending : Bool) (errText : String)
     (onInput : Forms.Input → Msg) (onFiles : Forms.Input → Msg) (onFormat : String → Msg)
     (onSend : Msg) (insideFooter : List (Html Msg) := []) (showPreview : Bool := false) : Html Msg :=
@@ -709,7 +709,8 @@ private def viewComposer (model : Model) (target : String) (placeholder : String
       -- Textarea with Enter-to-send handler on wrapper
       div "" [
         Forms.textArea {
-          identity := inputId
+          -- Each conversation has its own edit history and observation serial.
+          identity := inputId ++ identitySuffix
           state
           handle := some ∘ onInput
         } [idAttr inputId, cls ("nyc-compose-textarea" ++ if isMain then "" else " slack-thread-textarea"),
@@ -734,12 +735,13 @@ private def viewComposer (model : Model) (target : String) (placeholder : String
       div "nyc-compose-bottom-bar" ([
         btn "nyc-attach-btn" (.triggerUpload target) [iconPlus]
           [attr "title" (if model.uploading then "Uploading…" else "Upload files"), attr "aria-label" "Upload files"],
-        btn "nyc-fmt-btn" (.toggleEmojiInsert target) [iconSmile] [attr "title" "Add emoji", attr "aria-label" "Add emoji"] true
+        btn "nyc-fmt-btn" (.toggleEmojiInsert target) [iconSmile] [attr "title" "Add emoji", attr "aria-label" "Add emoji"] true,
+        btn "nyc-fmt-btn nyc-desktop-only-btn" (.openScheduleModal (!isMain)) [iconClock]
+          [attr "title" "Schedule send", attr "aria-label" "Schedule send", attr "data-action" "schedule-send",
+           boolAttr "disabled" (sending || (!isMain && model.threadPanel.any (·.alsoSendToChannel)))]
       ] ++ (if isMain then [
-        btn "nyc-fmt-btn nyc-desktop-only-btn" (.openScheduleModal false) [iconClock]
-          [attr "title" "Schedule send", attr "aria-label" "Schedule send", attr "data-action" "schedule-send"],
         btn "nyc-fmt-btn nyc-desktop-only-btn" .saveCurrentDraft [iconDrafts]
-          [idAttr "save-draft-btn", attr "title" "Save draft", attr "aria-label" "Save draft"],
+          [idAttr "save-draft-btn", attr "title" "Save draft", attr "aria-label" "Save draft", boolAttr "disabled" sending],
         btn "nyc-fmt-btn nyc-desktop-only-btn" (.toggleMentionPicker target) [iconAt]
           [attr "title" "Mention someone", attr "aria-label" "Mention someone"] true
       ] else [
@@ -972,7 +974,7 @@ private def viewThreadPanel (model : Model) (tp : ThreadPanelState) : Html Msg :
         .keyed "thread-replies" replyRows
       ]
     ] [idAttr "slack-thread-messages"],
-    viewComposer model "thread" "Reply to thread…" tp.composer tp.fileInput tp.sending tp.error
+    viewComposer model "thread" s!"#{tp.panelId}" "Reply to thread…" tp.composer tp.fileInput tp.sending tp.error
       .threadComposerInput .threadFilesInput .threadComposerFormat .sendThreadReply
       [el "label" [cls "slack-thread-also-send"] [] [
         el "input" [idAttr "thread-also-send", attr "type" "checkbox", boolAttr "checked" tp.alsoSendToChannel]
@@ -1167,7 +1169,7 @@ private def viewSettingsPage (model : Model) : Html Msg :=
                   s!" · Linked {Util.formatLongDate ext.linkedAt model.tzOffsetMinutes}"
                 else ""
                 s!"{ext.email}{linkedDate}"
-              | none => "Link your Google account for one-click sign-in and profile photo sync.")]
+              | none => s!"Connect a Google account verified for {model.selfEmail}.")]
           ]
         ]
       ]
@@ -1194,9 +1196,13 @@ private def viewSettingsPage (model : Model) : Html Msg :=
             btn "nyc-btn-subtle is-danger-outline" .revokeGoogleGrant
               [.text (if model.revokingGoogle then "Revoking…" else "Revoke OAuth token")]
               [idAttr "revoke-google-btn", boolAttr "disabled" model.revokingGoogle]
+          ] else if model.oauthStatus.googleEnabled then [
+            btn "nyc-btn-subtle is-danger-outline" .linkGoogleAccount [.text "Replace linked Google account"]
+              [idAttr "replace-google-btn"],
+            span "nyc-card-meta" s!"Use a Google account verified for {model.selfEmail}."
           ] else [])
         | none => [
-            btn "nyc-btn-primary nyc-btn-icon" (.startGoogleAuth "/#settings" (some model.selfEmail)) [
+            btn "nyc-btn-primary nyc-btn-icon" .linkGoogleAccount [
               iconGoogle 14, .text "Connect Google account"
             ] [idAttr "connect-google-btn"]
           ])
@@ -1330,10 +1336,17 @@ private def viewModal (model : Model) : Html Msg :=
       btn "nyc-btn-subtle" .closeModal [.text "Cancel"],
       btn "nyc-btn-primary" .submitMoveMessage [.text "Move"] [idAttr "submit-move-msg"]
     ]
-  | .scheduleMessage _ delayMin err =>
+  | .scheduleMessage submitted delayMin err =>
+    let channelName (sid : Nat) :=
+      (State.findChannel model sid).map (fun c => s!"#{c.name}") |>.getD s!"Channel {sid}"
+    let destination := match submitted.route with
+      | .dm ids => State.dmHeaderLabel model ids
+      | .channel sid _ => channelName sid
+      | .topic sid topic _ => s!"{channelName sid} › {topic}"
+      | _ => ""
     wrap "Schedule message" [
       if !err.isEmpty then div "nyc-compose-error" [.text err] else .fragment [],
-      div "nyc-card-meta" [.text "Choose when to send your drafted message:"],
+      div "nyc-card-meta" [.text s!"Send to {destination}"],
       div "nyc-theme-pills" [
         btn ("nyc-theme-pill" ++ if delayMin == 5 then " is-active" else "") (.scheduleDelay 5) [.text "In 5 min"],
         btn ("nyc-theme-pill" ++ if delayMin == 30 then " is-active" else "") (.scheduleDelay 30) [.text "In 30 min"],
@@ -1475,8 +1488,8 @@ private def viewMainPane (model : Model) : Html Msg :=
         match typingTxt with
         | some t => div "nyc-typing-bar" [.text t]
         | none => .fragment [],
-        viewComposer model "main" composePlaceholder model.composer model.composerFileInput
-          model.composerSending model.composerError
+        viewComposer model "main" (Util.routeHash model.composerRoute #[]) composePlaceholder
+          model.composer model.composerFileInput model.composerSending model.composerError
           .composerInput .composerFilesInput .composerFormat .sendMainMessage [] true
       ]
     else .fragment []

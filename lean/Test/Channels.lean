@@ -24,6 +24,28 @@ private def send (store : Store) (user : User) (method : String) (path : List St
     | throw (IO.userError s!"unhandled route {path}")
   return result
 
+private def verifyRetention (store : Store) : IO Unit := do
+  let before := (← store.read).channels
+  let create ← send store root "POST" ["channels", "create"]
+    #[("name", "temporary"), ("message_retention_days", "30")]
+  let edit ← send store root "PATCH" ["streams", "1"]
+    #[("description", "changed"), ("message_retention_days", "0")]
+  for result in [create, edit] do
+    let .error error := result | throw (IO.userError "accepted finite message retention")
+    ensure (error.status == 400 && error.msg == "Finite message retention is not supported")
+      "wrong rejection for finite retention"
+  ensure ((← store.read).channels == before) "rejected retention setting changed channel state"
+  let legacy := { before[0]! with settings := Json.mkObj [("message_retention_days", toJson (30 : Nat))] }
+  ensure (((Channels.channelJson chat legacy).getObjVal? "message_retention_days").toOption == some .null)
+    "channel advertised unenforced legacy retention"
+  for policy in ["unlimited", "realm_default"] do
+    let _ ← unwrap (← send store root "PATCH" ["streams", "1"] #[("message_retention_days", policy)])
+    let result ← unwrap (← send store root "GET" ["streams", "1"])
+    let some (stream : Json) := jget result "stream" | throw (IO.userError "missing stream")
+    let expected := if policy == "unlimited" then toJson (-1 : Int) else Json.null
+    ensure ((stream.getObjVal? "message_retention_days").toOption == some expected)
+      s!"invalid retention response for {policy}"
+
 private def verify (databaseUrl : String) : IO Unit := do
   let store ← Store.open databaseUrl chat
   try
@@ -106,6 +128,7 @@ private def verify (databaseUrl : String) : IO Unit := do
     let folders ← unwrap (← send store bob "GET" ["channel_folders"])
     ensure ((jget (α := Array Json) folders "channel_folders").getD #[] |>.isEmpty)
       "an archived folder appeared in an active folder list"
+    verifyRetention store
   finally
     store.close
 

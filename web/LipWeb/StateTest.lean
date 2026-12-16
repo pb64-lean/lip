@@ -2,6 +2,7 @@ import LipWeb.Model
 import LipWeb.Util
 import LipWeb.Json
 import LipWeb.State
+import LipWeb.Update
 
 open Lean LipWeb
 
@@ -27,6 +28,104 @@ def testHashRouting : IO Unit := do
   assertEq "settings hash" (Util.parseHash "#settings/display") (some .settings)
   let channels : Array Channel := #[{ id := 1, name := "General Chat", subscribed := true }]
   assertEq "format channel hash" (Util.routeHash (.channel 1) channels) "#narrow/channel/1-general-chat"
+
+private def typeDraft (model : Model) (text : String) : Model :=
+  (Update.update () model (.composerInput (.observe {
+    serial := model.composer.lastObservation + 1, kind := .edit, snapshot := { draft := .text text }
+  }))).state
+
+def testScheduleNavigation : IO Unit := do
+  let step := Update.update ()
+  let base := typeDraft { bootstrapped := true, route := .channel 8 } "Public draft"
+  let newMessage := (step base .openNewMessage).state
+  let dm := (step newMessage (.addNewMessageRecipient 2)).state
+  assertEq "private composer starts empty" (editingText dm.composer) ""
+  let thread : ThreadPanelState := {
+    panelId := 1, streamId := 7, topic := "Private", composer := textEditing "Thread draft"
+  }
+  for (model, inThread, expected) in [
+      ({ base with route := .channel 7 }, false, ViewRoute.channel 7),
+      ({ base with route := .topic 7 "Private" }, false, .topic 7 "Private"),
+      (dm, false, .dm #[2]),
+      ((step dm (.addNewMessageRecipient 3)).state, false, .dm #[2, 3]),
+      ({ base with threadPanel := some thread }, true, .topic 7 "Private")] do
+    let model := if inThread then model else typeDraft model "Private draft"
+    let opened := (step model (.openScheduleModal inThread)).state
+    let back := (step opened (.hashChanged "#narrow/channel/8-public")).state
+    assertEq "navigated while scheduling" back.route (.channel 8)
+    assertEq "Back restored only the public draft" (editingText back.composer) "Public draft"
+    let delayed := (step back (.scheduleDelay 5)).state
+    let .scheduleMessage submitted 5 "" := delayed.modal
+      | throw (IO.userError "Lost scheduling dialog after navigation")
+    assertEq "original schedule destination" submitted.route expected
+    assertEq "original schedule draft" (editingText submitted.editor)
+      (if inThread then "Thread draft" else "Private draft")
+    let sent := step delayed .submitScheduledMessage
+    assertEq "one schedule request" sent.plan.directives.length 1
+    assertEq "main submission" sent.state.composerSending (!inThread)
+    assertEq "thread submission" (sent.state.threadPanel.any (·.sending)) inThread
+    let failed := (step sent.state (.messageScheduled submitted 5 (.error (.message "Denied")))).state
+    let .scheduleMessage retry 5 "Denied" := failed.modal
+      | throw (IO.userError "Lost scheduling destination, delay or error")
+    assertEq "retry destination" retry.route expected
+    assertEq "retry draft" retry.editor submitted.editor
+    assertEq "failure keeps the public draft" (editingText failed.composer) "Public draft"
+    if !inThread then
+      assertEq "failure keeps the original draft" (editingText (failed.composerAt expected)) "Private draft"
+    let retried := step failed .submitScheduledMessage
+    assertEq "one retry" retried.plan.directives.length 1
+    let done := (step retried.state (.messageScheduled retry 5 (.ok ()))).state
+    let .none := done.modal | throw (IO.userError "Scheduling dialog still open after success")
+    assertEq "success keeps the public draft" (editingText done.composer) "Public draft"
+    if inThread then
+      assertEq "success cleared thread" (done.threadPanel.map (editingText ·.composer)) (some "")
+    else
+      let forward := (step done (.navigate expected)).state
+      assertEq "success cleared only the original destination" (editingText forward.composer) ""
+
+def testComposerDestinations : IO Unit := do
+  let step := Update.update ()
+  let dm := typeDraft { bootstrapped := true, route := .dm #[2] } "Private"
+  let opened := (step dm (.openScheduleModal false)).state
+  let .scheduleMessage submitted delay _ := opened.modal | throw (IO.userError "Missing DM schedule")
+  let pending := (step opened .submitScheduledMessage).state
+  let edited := typeDraft pending "Next private draft"
+  let back := (step edited (.hashChanged "#narrow/channel/8-public")).state
+  assertEq "empty channel stays empty" (editingText back.composer) ""
+  let completed := (step back (.messageScheduled submitted delay (.ok ()))).state
+  let forward := (step completed (.hashChanged "#narrow/dm/2")).state
+  assertEq "newer DM text survives confirmation" (editingText forward.composer) "Next private draft"
+  let channel := typeDraft completed "Public"
+  let near := (step channel (.navigate (.channel 8 (some 12)))).state
+  assertEq "anchor keeps its channel draft" (editingText near.composer) "Public"
+  let late := (step near (.uploadDone submitted (.ok "[private](/user_uploads/1/private)"))).state
+  assertEq "late DM upload stays out of the channel" (editingText late.composer) "Public"
+  assertEq "late DM upload stays in the DM" (editingText (late.composerAt (.dm #[2])))
+    "Next private draft\n[private](/user_uploads/1/private)"
+  let unaddressed := (step late (.restoreDraft { draftType := "private", content := "Private" })).state
+  assertEq "unaddressed draft cannot fall back to a channel" (editingText unaddressed.composer) "Public"
+  let restored := (step late (.restoreDraft { draftType := "private", to := #[3, 2], content := "Restored" })).state
+  assertEq "restored group uses the same key as browser history" restored.route (.dm #[2, 3])
+  assertEq "saved DM restored to its own composer" (editingText restored.composer) "Restored"
+  assertEq "restoring a DM preserves the channel draft" (editingText (restored.composerAt (.channel 8))) "Public"
+
+def testThreadComposerSwitch : IO Unit := do
+  let step := Update.update ()
+  let firstEdit (text : String) : Msg := .threadComposerInput (.observe {
+    serial := 1, kind := .edit, snapshot := { draft := .text text }
+  })
+  let opened := (step { bootstrapped := true, route := .channel 7 } (.openThread 7 "Private" none)).state
+  let draft := (step opened (firstEdit "Private draft")).state
+  let channel := (step draft (.navigate (.channel 8))).state
+  let some before := channel.threadPanel | throw (IO.userError "Private thread closed during navigation")
+  assertEq "private draft before switching threads" (editingText before.composer) "Private draft"
+  let switched := (step channel (.openThread 8 "Public" none)).state
+  let some after := switched.threadPanel | throw (IO.userError "Public thread did not open")
+  assertTrue "switching threads allocates a new panel" (after.panelId != before.panelId)
+  assertEq "public thread starts empty" (editingText after.composer) ""
+  let typed := (step switched (firstEdit "Public reply")).state
+  assertEq "public thread contains only its first edit"
+    (typed.threadPanel.map (editingText ·.composer)) (some "Public reply")
 
 def testThreadTopicGeneration : IO Unit := do
   assertEq "strip html" (Util.generateThreadTopic "<p>Hello <strong>NYC</strong> Lean!</p>" "Alice" #[])
@@ -164,6 +263,42 @@ def testEventReduction : IO Unit := do
   let m6 := State.applyEvent m5 schedEv
   assertEq "scheduled added" m6.scheduledMessages.size 1
   assertEq "scheduled content" (m6.scheduledMessages[0]!.content) "Later note"
+
+def testPartialThreadMoves : IO Unit := do
+  let root : LipWeb.Message := {
+    id := 1, senderId := 1, senderFullName := "Alice", streamId := some 7, subject := "Private"
+  }
+  let messages := #[root, { root with id := 2 }, { root with id := 3 }]
+  let panel : ThreadPanelState := {
+    streamId := 7, topic := "Private", rootMessageId := some 1, messages
+    composer := textEditing "Private draft"
+  }
+  let model : Model := {
+    route := .topic 7 "Private", messages, feedMessageIds := #[1, 2, 3], threadPanel := some panel
+  }
+  let moved (ids : Array Nat) (mode : String) := Json.mkObj [
+    ("type", toJson "update_message"), ("message_ids", toJson ids),
+    ("stream_id", toJson 7), ("orig_subject", toJson "Private"),
+    ("new_stream_id", toJson 8), ("subject", toJson "Public"), ("propagate_mode", toJson mode)
+  ]
+  for (ids, mode, remaining) in [
+      (#[1], "change_one", #[2, 3]), (#[2, 3], "change_later", #[1]),
+      (#[1, 2, 3], "change_all", #[])] do
+    let after := State.applyEvent model (moved ids mode)
+    let some tp := after.threadPanel | throw (IO.userError "Thread closed during move")
+    assertEq s!"{mode} draft destination" (tp.streamId, tp.topic) (7, "Private")
+    assertEq s!"{mode} draft text" (editingText tp.composer) "Private draft"
+    assertEq s!"{mode} thread messages" (tp.messages.map (·.id)) remaining
+    assertEq s!"{mode} thread root" tp.rootMessageId remaining[0]?
+    assertEq s!"{mode} topic feed" after.feedMessageIds remaining
+    assertEq s!"{mode} moved messages" ((after.messages.filter (·.streamId == some 8)).map (·.id)) ids
+  let empty := { model with threadPanel := some { panel with composer := textEditing "" } }
+  let single := State.applyEvent empty (moved #[2] "change_one")
+  assertEq "partial move leaves even an empty composer in its thread" (single.threadPanel.map (·.streamId)) (some 7)
+  let all := #[1, 2, 3].foldl (fun m id => State.applyEvent m (moved #[id] "change_all")) empty
+  let some tp := all.threadPanel | throw (IO.userError "Lost thread after change_all")
+  assertEq "empty panel follows full move" (tp.streamId, tp.topic) (8, "Public")
+  assertEq "per-message events preserve full thread" (tp.messages.map (·.id)) #[1, 2, 3]
 
 def testBootstrapUnreadsAndTimezone : IO Unit := do
   let bootJson := Json.mkObj [
@@ -395,10 +530,14 @@ def testPresenceEventReduction : IO Unit := do
 
 def main : IO Unit := do
   testHashRouting
+  testScheduleNavigation
+  testComposerDestinations
+  testThreadComposerSwitch
   testThreadTopicGeneration
   testThreadCollapsing
   testMultipartBuilder
   testEventReduction
+  testPartialThreadMoves
   testBootstrapUnreadsAndTimezone
   testOAuthBootstrapAndAvatar
   testChannelSubscriberCounts

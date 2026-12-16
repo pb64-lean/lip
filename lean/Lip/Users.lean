@@ -146,12 +146,12 @@ private def updateUser (store : Store) (req : Request) (actor : User) (id : Nat)
     let enabled := active.getD current.active
     if current.role == 100 && (!enabled || role != 100) then
       let allUsers ← Db.listUsers db
-      unless allUsers.any (fun user => user.id != id && user.active && user.role == 100) do
+      unless allUsers.any (fun user => user.id != current.id && user.active && user.role == 100) do
         return .error (ApiError.badRequest "The organization must have an active owner")
     let next := { current with fullName, role, active := enabled }
     Db.upsertUser db next
     unless enabled do
-      Db.deleteUserSessions db id
+      Db.deleteUserSessions db current.id
     let event : PendingEvent := { data := Json.mkObj [
       ("type", toJson "realm_user"), ("op", toJson "update"), ("person", Auth.person next)
     ] }

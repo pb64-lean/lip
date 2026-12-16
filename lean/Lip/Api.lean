@@ -12,6 +12,7 @@ structure Request where
   params : Array (String × String) := #[]
   client : String := "API"
   browser : Bool := false
+  origin : Option String := none
 
 def Request.param (req : Request) (key : String) : Option String :=
   (req.params.findRev? (·.1 == key)).map Prod.snd

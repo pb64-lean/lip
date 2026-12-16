@@ -11,5 +11,5 @@ SELECT
 FROM lip.messages
 WHERE recipient_kind = 'channel'
   AND channel_id = $1
-  AND to_tsvector('simple', topic || ' ' || content) @@ plainto_tsquery('simple', $2)
+  AND strpos(lower((topic || ' ' || content) COLLATE "C"), lower($2::text COLLATE "C")) > 0
 ORDER BY id;

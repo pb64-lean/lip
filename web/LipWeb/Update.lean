@@ -149,6 +149,7 @@ private def openThreadPanel (model : Model) (streamId : Nat) (topic : String) (r
     m.msgType == "stream" && m.streamId == some streamId && m.subject.toLower == topic.toLower)
     |>.qsort (·.id < ·.id)
   let tp : ThreadPanelState := {
+    panelId := model.localSeq + 1
     streamId
     topic
     rootMessageId := rootId.or (cached[0]?.map (·.id))
@@ -158,6 +159,7 @@ private def openThreadPanel (model : Model) (streamId : Nat) (topic : String) (r
   }
   let next : Model := {
     model with
+    localSeq := tp.panelId
     threadPanel := some tp
     rightSidebarOpen := false
     openActionMenu := none
@@ -173,7 +175,7 @@ private def updateComposerByTarget (model : Model) (target : String) (fn : Forms
   if target == "thread" then
     { model with threadPanel := model.threadPanel.map fun tp => { tp with composer := fn tp.composer } }
   else
-    { model with composer := fn model.composer }
+    model.setComposer (fn model.composer)
 
 private def appendText (ed : Forms.EditingState) (addition : String) (sep : String := " ") : Forms.EditingState :=
   let cur := editingText ed
@@ -182,6 +184,44 @@ private def appendText (ed : Forms.EditingState) (addition : String) (sep : Stri
     else if cur.endsWith " " || cur.endsWith "\n" then cur ++ addition
     else cur ++ sep ++ addition
   replaceText ed next
+
+private def mainSubmission (model : Model) : ComposerSubmission :=
+  ⟨none, model.composerRoute, model.composer⟩
+
+private def threadSubmission (tp : ThreadPanelState) : ComposerSubmission :=
+  ⟨some tp.panelId, .topic tp.streamId tp.topic, tp.composer⟩
+
+private def setSending (model : Model) (submitted : ComposerSubmission) (sending : Bool) : Model :=
+  if let some id := submitted.panelId then
+    { model with threadPanel := model.threadPanel.map fun tp =>
+        if tp.panelId == id then { tp with sending, error := "" } else tp }
+  else { model with
+    composerSending := sending
+    composerError := if model.composerRoute == submitted.route then "" else model.composerError }
+
+/-- A response may arrive after typing, inserting an attachment, or opening a different thread. -/
+private def confirmSubmission (model : Model) (submitted : ComposerSubmission) : Model :=
+  let unchanged (editor : Forms.EditingState) :=
+    editor.editRevision == submitted.editor.editRevision &&
+    editor.externalRevision == submitted.editor.externalRevision &&
+    editingText editor == editingText submitted.editor
+  if let some id := submitted.panelId then
+    { model with threadPanel := model.threadPanel.map fun tp =>
+        if !tp.sending || tp.panelId != id then tp
+        else if (threadSubmission tp).route != submitted.route || !unchanged tp.composer then { tp with sending := false }
+        else { tp with sending := false, composer := replaceText tp.composer "", alsoSendToChannel := false } }
+  else
+    let model := { model with composerSending := false }
+    let editor := model.composerAt submitted.route
+    if !unchanged editor then model
+    else
+      let cleared := model.setComposerAt submitted.route (replaceText editor "")
+      if model.composerRoute != submitted.route then cleared
+      else { cleared with
+        composerPreview := none
+        newMessageActive := false
+        newMessageRecipients := #[]
+        newMessageInput := replaceText model.newMessageInput "" }
 
 def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Unit :=
   match msg with
@@ -429,11 +469,11 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
   | .dmPreviewsLoaded (.error _) => .stay model
 
   | .composerInput input =>
-    .stay { model with composer := Forms.reduce {} model.composer input, composerError := "" }
+    .stay { model.setComposer (Forms.reduce {} model.composer input) with composerError := "" }
 
   | .composerFormat kind =>
     let nextText := Util.applyMarkdownFormat kind (editingText model.composer)
-    { state := { model with composer := replaceText model.composer nextText }
+    { state := model.setComposer (replaceText model.composer nextText)
       plan := .single (runTask "focus-main-compose" (taskUnit (Api.hostFocus "#main-compose-input"))) }
 
   | .toggleMentionPicker target =>
@@ -465,11 +505,15 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
       let content := editingText model.composer
       if Util.trimStr content |>.isEmpty then .stay model
       else
+        let route := model.composerRoute
         { state := { model with composerPreview := some "<p>Rendering preview…</p>" }
-          plan := .single (runTask "preview" ((Api.renderMarkdown model.csrfToken content).bind fun r => .pure (.previewRendered r))) }
+          plan := .single (runTask "preview" ((Api.renderMarkdown model.csrfToken content).bind fun r => .pure (.previewRendered route r))) }
 
-  | .previewRendered (.ok html) => .stay { model with composerPreview := some html }
-  | .previewRendered (.error err) => .stay { model with composerPreview := none, composerError := Api.failureText err }
+  | .previewRendered route result =>
+    if model.composerRoute != route || model.composerPreview.isNone then .stay model
+    else match result with
+      | .ok html => .stay { model with composerPreview := some html }
+      | .error err => .stay { model with composerPreview := none, composerError := Api.failureText err }
 
   | .triggerUpload target =>
     let sel := if target == "thread" then "#thread-file-upload" else "#main-file-upload"
@@ -482,8 +526,9 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
       if files.isEmpty then .stay { model with composerFileInput := nextFiles }
       else
         let seq := model.localSeq + 1
+        let target := mainSubmission model
         { state := { model with composerFileInput := clearFiles nextFiles, uploading := true, localSeq := seq, composerError := "" }
-          plan := .single (runTask "upload-main" ((Api.uploadFiles model.csrfToken files seq).bind fun r => .pure (.uploadDone "main" r))) }
+          plan := .single (runTask "upload-main" ((Api.uploadFiles model.csrfToken files seq).bind fun r => .pure (.uploadDone target r))) }
     | _ => .stay { model with composerFileInput := nextFiles }
 
   | .threadFilesInput input =>
@@ -496,75 +541,69 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
         if files.isEmpty then .stay { model with threadPanel := some { tp with fileInput := nextFiles } }
         else
           let seq := model.localSeq + 1
+          let target := threadSubmission tp
           { state := { model with threadPanel := some { tp with fileInput := clearFiles nextFiles, error := "" }, uploading := true, localSeq := seq }
-            plan := .single (runTask "upload-thread" ((Api.uploadFiles model.csrfToken files seq).bind fun r => .pure (.uploadDone "thread" r))) }
+            plan := .single (runTask "upload-thread" ((Api.uploadFiles model.csrfToken files seq).bind fun r => .pure (.uploadDone target r))) }
       | _ => .stay { model with threadPanel := some { tp with fileInput := nextFiles } }
 
-  | .uploadDone target (.ok md) =>
-    let next := updateComposerByTarget { model with uploading := false } target (appendText · md "\n")
-    .stay next
-
-  | .uploadDone target (.error err) =>
-    if target == "thread" then
-      .stay { model with uploading := false, threadPanel := model.threadPanel.map fun tp => { tp with error := Api.failureText err } }
-    else
-      .stay { model with uploading := false, composerError := Api.failureText err }
+  | .uploadDone target result =>
+    let model := { model with uploading := false }
+    if let some id := target.panelId then
+      .stay { model with threadPanel := model.threadPanel.map fun tp =>
+        if tp.panelId != id || (threadSubmission tp).route != target.route then tp
+        else match result with
+          | .ok md => { tp with composer := appendText tp.composer md "\n" }
+          | .error err => { tp with error := Api.failureText err } }
+    else match result with
+      | .ok md => .stay (model.setComposerAt target.route (appendText (model.composerAt target.route) md "\n"))
+      | .error err => .stay { model with composerError := Api.failureText err }
 
   | .sendMainMessage =>
+    let submitted := mainSubmission model
     let content := Util.trimStr (editingText model.composer)
     if content.isEmpty || model.composerSending then .stay model
     else
       let sendTask? : Option (Task AppEffects (Except ApiFailure Nat)) :=
-        if model.newMessageActive && !model.newMessageRecipients.isEmpty then
-          some (Api.sendDirectMessage model.csrfToken model.newMessageRecipients content)
-        else match model.route with
+        match submitted.route with
           | .channel sid _ => some (Api.sendChannelMessage model.csrfToken sid "" content)
           | .topic sid topic _ => some (Api.sendChannelMessage model.csrfToken sid topic content)
-          | .dm ids => some (Api.sendDirectMessage model.csrfToken ids content)
+          | .dm ids => if ids.isEmpty then none else some (Api.sendDirectMessage model.csrfToken ids content)
           | _ => none
       match sendTask? with
       | none => .stay { model with composerError := "Pick a channel or recipient to send a message." }
       | some task =>
         { state := { model with composerSending := true, composerError := "", composerPreview := none }
-          plan := .single (runTask "send-main" (task.bind fun r => .pure (.mainMessageSent r))) }
+          plan := .single (runTask "send-main" (task.bind fun r => .pure (.mainMessageSent submitted r))) }
 
-  | .mainMessageSent (.ok _) =>
-    let next : Model := {
-      model with
-      composer := replaceText model.composer ""
-      composerSending := false
-      composerError := ""
-      composerPreview := none
-      newMessageActive := false
-      newMessageRecipients := #[]
-      newMessageInput := replaceText model.newMessageInput ""
-    }
-    { state := next
+  | .mainMessageSent submitted (.ok _) =>
+    { state := confirmSubmission model submitted
       plan := .single (runTask "scroll-feed" (taskUnit (Api.hostScrollToBottom "#message_feed_container"))) }
 
-  | .mainMessageSent (.error err) =>
+  | .mainMessageSent _ (.error err) =>
     match err with
     | .unauthorized => handleFailure model .unauthorized
     | _ => .stay { model with composerSending := false, composerError := Api.failureText err }
 
   | .saveCurrentDraft =>
+    let submitted := mainSubmission model
     let content := Util.trimStr (editingText model.composer)
-    if content.isEmpty then .stay model
+    if content.isEmpty || model.composerSending then .stay model
     else
-      let (dtype, toIds, topic) := match model.route with
+      let (dtype, toIds, topic) := match submitted.route with
         | .channel sid _ => ("stream", #[sid], "")
         | .topic sid t _ => ("stream", #[sid], t)
         | .dm ids => ("private", ids, "")
         | _ => ("stream", #[], "")
       if toIds.isEmpty then .stay { model with composerError := "Open a channel or DM to save a draft." }
       else
-        { state := model
+        { state := setSending model submitted true
           plan := .single (runTask "save-draft" ((Api.createDraft model.csrfToken dtype toIds topic content).bind
-            fun r => .pure (.draftSaved r))) }
+            fun r => .pure (.draftSaved submitted r))) }
 
-  | .draftSaved (.ok _) =>
-    .stay { model with composer := replaceText model.composer "", statusBanner := some "Draft saved." }
-  | .draftSaved (.error err) => handleFailure model err
+  | .draftSaved submitted (.ok _) =>
+    .stay { confirmSubmission model submitted with statusBanner := some "Draft saved." }
+  | .draftSaved submitted (.error err) =>
+    handleFailure (setSending model submitted false) err
 
   -- New Message "To:" Screen
   | .openNewMessage =>
@@ -732,30 +771,28 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
       if content.isEmpty || tp.sending then .stay model
       else
         let also := tp.alsoSendToChannel
-        { state := { model with threadPanel := some { tp with sending := true, error := "" } }
-          plan := .single (runTask "send-thread"
+        let submitted := threadSubmission tp
+        { state := setSending model submitted true
+          plan := .single (runTask s!"send-thread-{tp.panelId}"
             ((Api.sendChannelMessage model.csrfToken tp.streamId tp.topic content).bind
-              fun r => .pure (.threadReplySent also tp.streamId content r))) }
+              fun r => .pure (.threadReplySent submitted also r))) }
 
-  | .threadReplySent alsoChannel streamId content (.ok _) =>
-    let nextTp := model.threadPanel.map fun tp => {
-      tp with
-      composer := replaceText tp.composer ""
-      alsoSendToChannel := false
-      sending := false
-      error := ""
-    }
-    let alsoDir := if alsoChannel then
+  | .threadReplySent submitted alsoChannel (.ok _) =>
+    let content := Util.trimStr (editingText submitted.editor)
+    let alsoDir := match submitted.route, alsoChannel with
+    | .topic streamId _ _, true =>
       [runTask "send-also-channel" ((Api.sendChannelMessage model.csrfToken streamId "" content).bind
         fun r => .pure (.apiDone none (r.map fun _ => ())))]
-    else []
-    { state := { model with threadPanel := nextTp }
+    | _, _ => []
+    { state := confirmSubmission model submitted
       plan := ⟨alsoDir ++ [runTask "scroll-thread" (taskUnit (Api.hostScrollToBottom "#slack-thread-messages"))]⟩ }
 
-  | .threadReplySent _ _ _ (.error err) =>
-    match err with
-    | .unauthorized => handleFailure model .unauthorized
-    | _ => .stay { model with threadPanel := model.threadPanel.map fun tp => { tp with sending := false, error := Api.failureText err } }
+  | .threadReplySent submitted _ (.error err) =>
+    match model.threadPanel with
+    | some tp =>
+      if submitted.panelId != some tp.panelId || err == .unauthorized then handleFailure model err
+      else .stay { model with threadPanel := some { tp with sending := false, error := Api.failureText err } }
+    | none => handleFailure model err
 
   -- Message Actions
   | .toggleActionMenu msgId inThread =>
@@ -859,10 +896,9 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
     | some m =>
       let plain := Util.collapseWhitespace (Util.stripHtml m.content)
       let fwd := s!"> Forwarded from **{m.senderFullName}**:\n> {plain}\n"
-      let next := { model with
+      let next := { model.setComposer (appendText model.composer fwd "\n") with
         threadPanel := none
-        openActionMenu := none
-        composer := appendText model.composer fwd "\n" }
+        openActionMenu := none }
       { state := next, plan := .single (runTask "focus-fwd" (taskUnit (Api.hostFocus "#main-compose-input"))) }
 
   | .markUnreadFrom msgId inThread =>
@@ -967,11 +1003,9 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
   | .submitReminder =>
     match model.modal with
     | .reminder msgId delayMin _ =>
-      let baseTs := if model.serverTimestamp > 0 then model.serverTimestamp else 1796620000
-      let deliverAt := baseTs + max 1 delayMin * 60
       { state := { model with modal := .none }
         plan := .single (runTask "create-reminder"
-          ((Api.createReminder model.csrfToken msgId deliverAt).bind
+          ((Api.createReminder model.csrfToken msgId delayMin).bind
             fun r => .pure (.apiDone (some s!"Reminder set for {delayMin} min from now.") r))) }
     | _ => .stay model
 
@@ -982,57 +1016,60 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
 
   -- Scheduled Messages & Drafts
   | .openScheduleModal inThread =>
-    .stay { model with modal := .scheduleMessage inThread 30 "" }
+    -- Browser history can change the active conversation while the dialog is open.
+    let submitted? := if inThread then model.threadPanel.map threadSubmission else some (mainSubmission model)
+    match submitted? with
+    | none => .stay model
+    | some submitted => .stay { model with modal := .scheduleMessage submitted 30 "" }
 
   | .scheduleDelay minutes =>
     match model.modal with
-    | .scheduleMessage inThread _ err => .stay { model with modal := .scheduleMessage inThread minutes err }
+    | .scheduleMessage submitted _ err => .stay { model with modal := .scheduleMessage submitted minutes err }
     | _ => .stay model
 
   | .submitScheduledMessage =>
     match model.modal with
-    | .scheduleMessage inThread delayMin _ =>
-      let baseTs := if model.serverTimestamp > 0 then model.serverTimestamp else 1796620000
-      let deliverAt := baseTs + max 1 delayMin * 60
-      if inThread then
-        match model.threadPanel with
-        | some tp =>
-          let content := Util.trimStr (editingText tp.composer)
-          if content.isEmpty then .stay { model with modal := .scheduleMessage inThread delayMin "Message cannot be empty." }
-          else
-            { state := { model with modal := .none, threadPanel := some { tp with composer := replaceText tp.composer "" } }
-              plan := .single (runTask "create-sched"
-                ((Api.createScheduledMessage model.csrfToken "stream" (toJson tp.streamId) tp.topic content deliverAt).bind
-                  fun r => .pure (.apiDone (some s!"Message scheduled for {delayMin} min from now.") r))) }
-        | none => .stay { model with modal := .none }
+    | .scheduleMessage submitted delayMin _ =>
+      let sending : Bool := match submitted.panelId with
+        | some id => model.threadPanel.any fun tp => tp.panelId == id && tp.sending
+        | none => model.composerSending
+      let content := Util.trimStr (editingText submitted.editor)
+      if sending then .stay { model with modal := .scheduleMessage submitted delayMin "A submission is in progress." }
+      else if content.isEmpty then .stay { model with modal := .scheduleMessage submitted delayMin "Message cannot be empty." }
       else
-        let content := Util.trimStr (editingText model.composer)
-        if content.isEmpty then .stay { model with modal := .scheduleMessage inThread delayMin "Message cannot be empty." }
-        else
-          let target? : Option (String × Json × String) := match model.route with
-            | .channel sid _ => some ("stream", toJson sid, "")
-            | .topic sid t _ => some ("stream", toJson sid, t)
-            | .dm ids => some ("direct", toJson ids, "")
-            | _ => none
-          match target? with
-          | none => .stay { model with modal := .scheduleMessage inThread delayMin "Open a channel or DM first." }
-          | some (mtype, toVal, topic) =>
-            { state := { model with modal := .none, composer := replaceText model.composer "" }
-              plan := .single (runTask "create-sched"
-                ((Api.createScheduledMessage model.csrfToken mtype toVal topic content deliverAt).bind
-                  fun r => .pure (.apiDone (some s!"Message scheduled for {delayMin} min from now.") r))) }
+        let target? : Option (String × Json × String) := match submitted.route with
+          | .channel sid _ => some ("stream", toJson sid, "")
+          | .topic sid t _ => some ("stream", toJson sid, t)
+          | .dm ids => if ids.isEmpty then none else some ("direct", toJson ids, "")
+          | _ => none
+        match target? with
+        | none => .stay { model with modal := .scheduleMessage submitted delayMin "Open a channel or DM first." }
+        | some (mtype, toVal, topic) =>
+          let key := submitted.panelId.map (s!"create-sched-thread-{·}") |>.getD "create-sched"
+          { state := setSending { model with modal := .none } submitted true
+            plan := .single (runTask key
+              ((Api.createScheduledMessage model.csrfToken mtype toVal topic content delayMin).bind
+                fun r => .pure (.messageScheduled submitted delayMin r))) }
     | _ => .stay model
 
+  | .messageScheduled submitted delayMin (.ok _) =>
+    .stay { confirmSubmission model submitted with statusBanner := some s!"Message scheduled for {delayMin} min from now." }
+  | .messageScheduled submitted delayMin (.error err) =>
+    let next := setSending model submitted false
+    let retry := { next with modal := .scheduleMessage submitted delayMin (Api.failureText err) }
+    match err with
+    | .message _ => .stay retry
+    | _ => handleFailure retry err
+
   | .restoreDraft draft =>
-    let targetRoute : ViewRoute :=
-      if draft.draftType == "stream" then
-        match draft.to[0]? with
-        | some sid => if draft.topic.isEmpty then .channel sid none else .topic sid draft.topic none
-        | none => State.defaultRoute model
-      else
-        if draft.to.isEmpty then State.defaultRoute model else .dm draft.to
-    let withText := { model with composer := replaceText model.composer draft.content }
-    navigateTo withText targetRoute true
+    match draft.to[0]? with
+    | none => .stay { model with statusBanner := some "This draft has no destination." }
+    | some id =>
+      let targetRoute : ViewRoute :=
+        if draft.draftType != "stream" then .dm (Util.dmOtherIds model.selfUserId draft.to)
+        else if draft.topic.isEmpty then .channel id else .topic id draft.topic
+      let step := navigateTo model targetRoute true
+      { step with state := step.state.setComposer (replaceText step.state.composer draft.content) }
 
   | .deleteDraft draftId =>
     { state := model
@@ -1216,6 +1253,16 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
     { state := { model with accountMenuAnchor := none, gearMenuOpen := false }
       plan := .single (runTask "google-auth" (taskUnit (Api.hostRedirect url))) }
 
+  | .linkGoogleAccount =>
+    { state := { model with accountMenuAnchor := none, settingsMessage := "" }
+      plan := .single (runTask "link-google"
+        ((Api.linkGoogleAccount model.csrfToken).bind fun r => .pure (.googleLinkStarted r))) }
+
+  | .googleLinkStarted (.ok url) =>
+    { state := model, plan := .single (runTask "google-link-redirect" (taskUnit (Api.hostRedirect url))) }
+
+  | .googleLinkStarted (.error err) => handleFailure model err
+
   | .revokeGoogleGrant =>
     if model.revokingGoogle then .stay model
     else
@@ -1239,11 +1286,14 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
     .stay model
 
   | .signOut =>
-    { state := { model with accountMenuAnchor := none }
-      plan := .single (runTask "logout" ((Api.logout model.csrfToken).bind fun _ => .pure .signOutDone)) }
+    { state := { model with accountMenuAnchor := none, statusBanner := none }
+      plan := .single (runTask "logout" ((Api.logout model.csrfToken).bind fun r => .pure (.signOutDone r))) }
 
-  | .signOutDone =>
+  | .signOutDone (.ok _) =>
     { state := model, plan := .single (runTask "redirect-logout" (taskUnit (Api.hostRedirect "/login/"))) }
+
+  | .signOutDone (.error err) =>
+    .stay { model with statusBanner := some s!"Sign out failed. {Api.failureText err}" }
 
   | .apiDone banner (.ok _) =>
     .stay { model with statusBanner := banner.or model.statusBanner }
