@@ -168,9 +168,16 @@ private def ensureNotificationBotInDb (db : DbConn) (now : Nat) :
   | some bot => return (bot, #[])
   | none =>
     let botId ← Db.allocUserId db
+    -- The writer lock covers both the candidate check and insertion. There
+    -- are more distinct candidates than accounts, even if users took aliases.
+    let taken := Std.HashSet.ofArray (users.map (·.email.toLower))
+    let mut email := s!"lip-notifications-{botId}@lip.invalid"
+    for n in [:users.size] do
+      if !taken.contains email then break
+      email := s!"lip-notifications-{botId}-{n}@lip.invalid"
     let bot : User := {
       id := botId
-      email := s!"lip-notifications-{botId}@lip.invalid"
+      email
       fullName := "Notification Bot"
       isBot := true
       joinedAt := now
@@ -203,39 +210,63 @@ private def deliverReminderInDb (db : DbConn) (reminder : Reminder) (now : Nat) 
     Db.deleteReminder db reminder.id
     return .ok (announcements ++ sent ++ #[removeReminderEvent reminder])
 
-/-- Deliver due scheduled messages and reminders using indexed PostgreSQL queries. -/
+private def deliverScheduled (store : Store) (id now : Nat)
+    (origin : Option String) : IO (Except ApiError Unit) :=
+  store.withEventTx fun db => do
+    -- The owner may have edited or cancelled it since the due query.
+    let some item ← Db.getScheduledMessageById db id (quarantineDueAt := some now)
+      | return .ok ((), #[])
+    if item.failed || item.deliveryAt > now then return .ok ((), #[])
+    let sent ← if now <= item.deliveryAt + 600 then
+        Messages.submitInDb db (requestFor item origin) item.userId now item.readBySender
+      else pure (.error (ApiError.badRequest "Message could not be sent at the scheduled time"))
+    match sent with
+    | .ok (_, published) =>
+      Db.deleteScheduledMessage db item.id
+      return .ok ((), published.push (removeScheduledEvent item))
+    | .error _ =>
+      let failed := { item with failed := true }
+      Db.upsertScheduledMessage db failed
+      let ctx ← Db.loadCoreContext db item.userId
+      return .ok ((), #[updateScheduledEvent ctx failed])
+
+private def deliverReminder (store : Store) (id now : Nat)
+    (origin : Option String) : IO (Except ApiError Unit) := do
+  let due (db : DbConn) : Async (Option Reminder) := do
+    return (← Db.getReminderById db id).filter fun r => !r.failed && r.scheduledAt <= now
+  let result ← store.withEventTx fun db => do
+    let some item ← due db | return .ok ((), #[])
+    return (← deliverReminderInDb db item now origin).map ((), ·)
+  if result.isOk then return result
+  -- A rejected send also rolls back any newly created bot.
+  store.withEventTx fun db => do
+    let some item ← due db | return .ok ((), #[])
+    let failed := { item with failed := true }
+    Db.upsertReminder db failed
+    let ctx ← Db.loadCoreContext db item.userId
+    let target ← Db.getMessageById db item.messageId
+    let json := reminderJson { ctx with messages := target.toList.toArray } failed
+    return .ok ((), #[event reminderType "update" item.userId [("reminder", json)]])
+
+/-- Advance past every attempted row, including failures that remain pending
+for the next tick. Each delivery still commits independently. -/
 def runDue (store : Store) (origin : Option String := none) : IO Unit := do
   let now ← unixSeconds
-  let hasDue ← store.withReadIO fun db => do
-    let dueSched ← Db.listDueScheduledMessages db now
-    if !dueSched.isEmpty then return true
-    let dueRem ← Db.listDueReminders db now
-    return !dueRem.isEmpty
-  unless hasDue do return
-  discard <| store.withEventTx fun db => do
-    let mut events : Array PendingEvent := #[]
-    let scheduled ← Db.listDueScheduledMessages db now
-    for item in scheduled do
-      let sent ← if now <= item.deliveryAt + 600 then
-          Messages.submitInDb db (requestFor item origin) item.userId now item.readBySender
-        else pure (.error (ApiError.badRequest "Message could not be sent at the scheduled time"))
-      match sent with
-      | .ok (_, published) =>
-        Db.deleteScheduledMessage db item.id
-        events := events ++ published ++ #[removeScheduledEvent item]
-      | .error _ =>
-        let failedItem := { item with failed := true }
-        Db.upsertScheduledMessage db failedItem
-        let ctx ← Db.loadCoreContext db item.userId
-        events := events.push (updateScheduledEvent ctx failedItem)
-    let reminders ← Db.listDueReminders db now
-    for reminder in reminders do
-      match ← deliverReminderInDb db reminder now origin with
-      | .ok published =>
-        events := events ++ published
-      | .error _ =>
-        Db.upsertReminder db { reminder with failed := true }
-    return .ok ((), events)
+  let mut failure := none
+  for (listDue, deliver) in [(Db.listDueScheduledMessageIds, deliverScheduled),
+      (Db.listDueReminderIds, deliverReminder)] do
+    let mut cursor : Db.DueCursor := {}
+    repeat
+      let page ← store.withReadIO (listDue · now cursor)
+      if page.isEmpty then break
+      for row in page do
+        cursor := row
+        try
+          if let .error err ← deliver store (Db.fromInt64 row.id) now origin then
+            failure := some (IO.userError err.msg)
+        catch err =>
+          failure := some err
+  if let some err := failure then throw err
 
 private def routeId (part : String) (action : Nat → IO ApiResult) : IO (Option ApiResult) := do
   match part.toNat? with

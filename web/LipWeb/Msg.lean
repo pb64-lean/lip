@@ -34,9 +34,11 @@ inductive Msg where
   | submitSearch
   | clearSearch
   -- Feed loading & pagination
-  | feedLoaded (route : ViewRoute) (prepend : Bool) (result : Except Api.ApiFailure MessagesResponse)
+  | feedLoaded (queueEpoch historyRequestGen : Nat) (route : ViewRoute) (result : Except Api.ApiFailure MessagesResponse)
   | loadOlderFeed
-  | dmPreviewsLoaded (result : Except Api.ApiFailure (Array Message))
+  | loadNewerHistory
+  | dmPreviewsLoaded (queueEpoch previewGen : Nat) (remaining : List Nat) (result : Except Api.ApiFailure MessagesResponse)
+  | savedMessagesLoaded (queueEpoch savedGen : Nat) (batch : Array Nat) (result : Except Api.ApiFailure MessagesResponse)
   -- Main Composer
   | composerInput (input : Forms.Input)
   | composerFormat (kind : String)
@@ -50,6 +52,7 @@ inductive Msg where
   | composerFilesInput (input : Forms.Input)
   | threadFilesInput (input : Forms.Input)
   | uploadDone (target : ComposerSubmission) (result : Except Api.ApiFailure String)
+      (files : List Forms.File)
   | sendMainMessage
   | mainMessageSent (submitted : ComposerSubmission) (result : Except Api.ApiFailure Nat)
   | saveCurrentDraft
@@ -65,11 +68,12 @@ inductive Msg where
   -- Thread Panel & Starting Threads
   | replyInThread (msgId : Nat)
   | channelTopicsForThread (msgId streamId : Nat) (result : Except Api.ApiFailure (Array String))
-  | threadStarted (streamId : Nat) (topic : String) (msgId : Nat) (result : Except Api.ApiFailure Unit)
+  | threadStarted (queueEpoch fallbackStreamId : Nat) (topic : String) (msgId : Nat)
+      (result : Except Api.ApiFailure (Nat × Option Nat))
   | openThread (streamId : Nat) (topic : String) (rootId : Option Nat)
   | closeThread
-  | threadLoaded (streamId : Nat) (topic : String) (prepend : Bool) (result : Except Api.ApiFailure MessagesResponse)
-  | threadRootLoaded (streamId : Nat) (topic : String) (result : Except Api.ApiFailure MessagesResponse)
+  | threadLoaded (panelId historyRequestGen : Nat) (prepend : Bool) (result : Except Api.ApiFailure MessagesResponse)
+  | threadRootLoaded (panelId historyRequestGen : Nat) (result : Except Api.ApiFailure MessagesResponse)
   | loadEarlierThread
   | threadComposerInput (input : Forms.Input)
   | threadComposerFormat (kind : String)

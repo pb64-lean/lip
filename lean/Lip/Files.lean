@@ -1,6 +1,8 @@
+import Lip.AttachmentPaths
 import Lip.BlobStore
 import Lip.Http
 import Lip.Store
+import Std.Internal.Parsec.String
 
 namespace Lip.Files
 
@@ -47,24 +49,91 @@ structure FormFile where
   name : String
   bytes : ByteArray
 
+-- RFC 2046 permits transport padding on delimiter lines. A boundary prefix
+-- followed by anything else is part of the payload, even in binary data.
+private def delimiterEnd (bytes : ByteArray) (start : Nat) : Option (Bool × Nat) := do
+  let closing := bytes[start]? == some 45 && bytes[start + 1]? == some 45
+  let mut pos := if closing then start + 2 else start
+  for i in [pos:bytes.size] do
+    if bytes[i]? != some 32 && bytes[i]? != some 9 then break
+    pos := i + 1
+  if closing && pos == bytes.size then return (true, pos)
+  guard (bytes[pos]? == some 13 && bytes[pos + 1]? == some 10)
+  return (closing, pos + 2)
+
+private def nextDelimiter (bytes divider : ByteArray) (start : Nat) : Option (Nat × Bool × Nat) := do
+  let mut pos := start
+  for _ in [start:bytes.size] do
+    let i ← findBytes bytes divider pos
+    if let some (closing, next) := delimiterEnd bytes (i + divider.size) then
+      return (i, closing, next)
+    pos := i + 1
+  none
+
+private def validBoundary (boundary : String) : Bool :=
+  !boundary.isEmpty && boundary.length <= 70 && !boundary.endsWith " " &&
+    boundary.toList.all (fun c => c.isAlphanum || "'()+_,-./:=? ".contains c)
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def multipartParameters : Parser (Array (String × String)) := do
+  let space : Parser Unit := discard (many (satisfy fun c => c == ' ' || c == '\t'))
+  let token : Parser String := many1Chars (satisfy fun c =>
+    c.toNat > 32 && c.toNat < 127 && !"()<>@,;:\\\"/[]?=".contains c)
+  let printable := fun (c : Char) => c == '\t' || (c.toNat >= 32 && c.toNat < 127)
+  let quoted := skipChar '"' *> manyChars (
+    (skipChar '\\' *> satisfy printable) <|>
+    satisfy (fun c => printable c && c != '"' && c != '\\')) <* skipChar '"'
+  space
+  let major ← token
+  skipChar '/'
+  let minor ← token
+  unless major.toLower == "multipart" && minor.toLower == "form-data" do fail "expected multipart/form-data"
+  space
+  let params ← many do
+    skipChar ';'
+    space
+    let name ← token
+    space
+    skipChar '='
+    space
+    let value ← quoted <|> token
+    space
+    return (name.toLower, value)
+  eof
+  return params
+
+def multipartBoundary (contentType : String) : Option String := do
+  let params ← (multipartParameters.run contentType).toOption
+  let mut seen : Std.HashSet String := {}
+  for (name, _) in params do
+    guard (!seen.contains name)
+    seen := seen.insert name
+  let (_, boundary) ← params.find? (·.1 == "boundary")
+  guard (validBoundary boundary)
+  return boundary
+
 def findFile (bytes : ByteArray) (boundary : String) : Option FormFile := do
-  let opening := ("--" ++ boundary ++ "\r\n").toUTF8
-  guard (bytes.size >= opening.size && findBytes bytes opening 0 == some 0)
+  guard (validBoundary boundary)
+  let opening := ("--" ++ boundary).toUTF8
   let divider := ("\r\n--" ++ boundary).toUTF8
-  let mut start := opening.size
+  -- Only the first line can omit the leading CRLF. Ignore preamble lines,
+  -- including lines that merely start with the boundary.
+  let initial := if bytes.extract 0 opening.size == opening then delimiterEnd bytes opening.size else none
+  let (false, first) ← initial <|> (nextDelimiter bytes divider 0).map Prod.snd | none
+  let mut start := first
+  let mut file := none
   for _ in [:64] do
     let endHeader ← findBytes bytes "\r\n\r\n".toUTF8 start
     guard (endHeader - start <= 8192)
     let headers ← String.fromUTF8? (bytes.extract start endHeader)
     let payload := endHeader + 4
-    let endPayload ← findBytes bytes divider payload
+    let (endPayload, closing, next) ← nextDelimiter bytes divider payload
     let disposition ← (headers.splitOn "\r\n").find? (fun row => row.toLower.startsWith "content-disposition:")
-    if partParameter disposition "name" == some "file" then
+    if file.isNone && partParameter disposition "name" == some "file" then
       let name ← partParameter disposition "filename"
-      return ⟨name, bytes.extract payload endPayload⟩
-    start := endPayload + divider.size
-    guard (start + 2 <= bytes.size && bytes.get! start == 13 && bytes.get! (start + 1) == 10)
-    start := start + 2
+      file := some ({ name, bytes := bytes.extract payload endPayload } : FormFile)
+    if closing then return ← file
+    start := next
   none
 
 def mimeType (filename : String) : String :=
@@ -138,10 +207,9 @@ def staticFile (root : FilePath) (segments : List String)
 private def pathId (file : Upload) : String :=
   (file.path.drop "/user_uploads/".length).toString
 
-private def referencesInDb (db : DbConn) (userId : Nat) (path : String) : Async (Array Nat) := do
-  let msgs ← Db.listMessagesForAttachment db path
-  if msgs.isEmpty then return #[]
-  let ctx ← Db.loadCoreContext db userId
+private def referencesInDb (db : DbConn) (ctx : ChatState) (userId : Nat) (path : String) :
+    Async (Array Nat) := do
+  let msgs ← Db.listMessagesForAttachment db path (Messages.uploadPaths ctx none)
   return (msgs.filter (ctx.canReadMessage userId)).map (·.id)
 
 private def metadata (file : Upload) (messageIds : Array Nat) (deletionPending : Bool := false) : Json := Json.mkObj [
@@ -160,6 +228,16 @@ private def attachmentEvent (file : Upload) (messageIds : Array Nat) (usedBytes 
       ("attachment", data), ("upload_space_used", toJson usedBytes)]
   }
 
+/-- Clean up only when the metadata is definitely uncommitted, outside the writer lock. -/
+def persistBlob (blobs : BlobStore) (key contentType : String) (bytes : ByteArray)
+    (record : IO (Except IO.Error ApiResult)) : IO ApiResult := do
+  blobs.put key contentType bytes
+  match ← record with
+  | .ok (.ok value) => return .ok value
+  | uncommitted =>
+    blobs.delete key
+    IO.ofExcept uncommitted
+
 private def save (store : Store) (blobs : BlobStore) (user : User) (file : FormFile) :
     IO ApiResult := do
   let filename := file.name.replace "\\" "/"
@@ -172,10 +250,9 @@ private def save (store : Store) (blobs : BlobStore) (user : User) (file : FormF
   let key := token ++ extension
   let path := "/user_uploads/1/" ++ key
   let contentType := mimeType filename
-  blobs.put key contentType file.bytes
   let timestamp ← unixSeconds
-  let result ← try
-    store.withEventTx fun db => do
+  persistBlob blobs key contentType file.bytes do
+    store.withEventTxResult fun db => do
       unless (← Db.getUserById db user.id).any (·.active) do return .error ApiError.unauthorized
       let id ← Db.allocUploadId db
       let upload : Upload := {
@@ -186,19 +263,11 @@ private def save (store : Store) (blobs : BlobStore) (user : User) (file : FormF
       let used ← Db.totalUploadBytes db
       return .ok (ok [("uri", toJson path), ("url", toJson path), ("filename", toJson filename)],
         #[attachmentEvent upload #[] used "add"])
-  catch error =>
-    blobs.delete key
-    throw error
-  if let .error _ := result then
-    blobs.delete key
-  return result
 
 def upload (request : Http.Incoming) (store : Store) (blobs : BlobStore) (user : User) :
     ContextAsync Http.Reply := do
-  let some boundary := (request.header "content-type").bind (partParameter · "boundary")
+  let some boundary := (request.header "content-type").bind multipartBoundary
     | return Http.failure (ApiError.badRequest "Expected a multipart file")
-  unless Http.mediaType request == "multipart/form-data" && !boundary.isEmpty && boundary.length <= 70 do
-    return Http.failure (ApiError.badRequest "Invalid multipart content type")
   let result ← Http.readBody request
   match result with
   | .error error => return Http.failure error
@@ -212,7 +281,8 @@ def download (store : Store) (blobs : BlobStore) (user : User) (key : String) : 
   let allowedUpload? ← store.withReadIO fun db => do
     let some upload ← Db.getUploadByPath db path | return none
     if upload.ownerId == user.id then return some upload
-    let refs ← referencesInDb db user.id path
+    let ctx ← Db.loadCoreContext db user.id
+    let refs ← referencesInDb db ctx user.id path
     return if refs.isEmpty then none else some upload
   let some upload := allowedUpload? | return missing
   let some bytes ← blobs.get key | return missing
@@ -228,9 +298,10 @@ def attachmentList (store : Store) (user : User) : IO Json :=
   store.withReadIO fun db => do
     let uploads ← Db.listUserUploads db user.id
     let used ← Db.totalUploadBytes db
+    let ctx ← Db.loadCoreContext db user.id
     let items ← uploads.mapM fun (file, deletionPending) => do
       -- The owner can retry by ID without exposing a pending file or linking new messages.
-      let refs ← if deletionPending then pure #[] else referencesInDb db user.id file.path
+      let refs ← if deletionPending then pure #[] else referencesInDb db ctx user.id file.path
       return metadata file refs deletionPending
     return ok [("attachments", toJson items), ("upload_space_used", toJson used)]
 

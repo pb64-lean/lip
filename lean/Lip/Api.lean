@@ -40,6 +40,13 @@ def ok (fields : List (String × Json) := []) : Json :=
 def jget (value : Json) (key : String) [FromJson α] : Option α :=
   (value.getObjVal? key).toOption.bind (fromJson? · |>.toOption)
 
+def emptyTopicDisplayName (realmSettings : Json) : String :=
+  (jget realmSettings "empty_topic_display_name").getD "general chat"
+
+def normalizeTopic (realmSettings : Json) (value : String) : String :=
+  let value := value.trimAscii.toString
+  if value == emptyTopicDisplayName realmSettings then "" else value
+
 def settingsValue (req : Request) (key : String) : Json :=
   (req.json key).getD (toJson (req.string key))
 

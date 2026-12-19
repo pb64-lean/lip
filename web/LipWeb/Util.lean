@@ -9,6 +9,14 @@ open Lean
 def trimStr (s : String) : String :=
   s.trimAscii.toString
 
+def normalizeTopic (s : String) (emptyTopicDisplayName : String := defaultEmptyTopicDisplayName) : String :=
+  let topic := trimStr s
+  if topic == emptyTopicDisplayName then "" else topic
+
+/-- Compare names case-insensitively only after resolving the exact alias. -/
+def topicKey (s : String) (emptyTopicDisplayName : String := defaultEmptyTopicDisplayName) : String :=
+  (normalizeTopic s emptyTopicDisplayName).toLower
+
 def containsCI (haystack needle : String) : Bool :=
   let h := haystack.toLower
   let n := needle.toLower
@@ -118,20 +126,21 @@ def collapseWhitespace (s : String) : String := Id.run do
   return trimStr out
 
 /-- Generate a Slack-mode thread topic name from message content (matching `slack_mode.ts`). -/
-def generateThreadTopic (renderedHtml senderFullName : String) (existingTopics : Array String) : String :=
+def generateThreadTopic (renderedHtml senderFullName : String) (existingTopics : Array String)
+    (emptyTopicDisplayName : String := defaultEmptyTopicDisplayName) : String :=
   let plain := collapseWhitespace (stripHtml renderedHtml)
   let base :=
     if plain.isEmpty then
-      s!"Thread from {if senderFullName.isEmpty then "message" else senderFullName}"
+      (s!"Thread from {if senderFullName.isEmpty then "message" else senderFullName}".take 60).toString
     else if plain.length > 50 then
       String.ofList (plain.toList.take 49) ++ "…"
     else plain
   let existsCI (cand : String) : Bool :=
-    let lc := cand.toLower
-    existingTopics.any (fun t => t.toLower == lc)
+    let key := topicKey cand emptyTopicDisplayName
+    key.isEmpty || existingTopics.any (fun t => topicKey t emptyTopicDisplayName == key)
   if !existsCI base then base
   else Id.run do
-    for n in [2:100] do
+    for n in [2:existingTopics.size + 3] do
       let suffix := s!" ({n})"
       let maxBase := if 60 > suffix.length then 60 - suffix.length else 10
       let prefixStr := if base.length > maxBase then String.ofList (base.toList.take maxBase) else base
@@ -144,20 +153,24 @@ def sortDedupNat (xs : Array Nat) : Array Nat :=
   sorted.foldl (init := #[]) fun acc x =>
     if acc.back? == some x then acc else acc.push x
 
-def dmOtherIds (selfId : Nat) (participants : Array Nat) : Array Nat :=
-  let others := sortDedupNat (participants.filter (· != selfId))
-  if others.isEmpty then #[selfId] else others
+def normalizeDmIds (selfId : Nat) (ids : Array Nat) : Array Nat :=
+  let others := sortDedupNat (ids.filter (· != selfId))
+  if others.isEmpty && !ids.isEmpty then #[selfId] else others
 
 def dmKey (userIds : Array Nat) : String :=
   String.intercalate "," ((sortDedupNat userIds).toList.map toString)
 
+private def anchorSuffix (anchor : Option Nat) : String :=
+  (anchor.map fun id => s!"/near/{id}").getD ""
+
 def routeHash : ViewRoute → Array Channel → String
-  | .channel sid _, channels =>
+  | .near id, _ => s!"#narrow/near/{id}"
+  | .channel sid anchor, channels =>
     let slug := (channels.find? (·.id == sid)).map (fun c => slugify c.name) |>.getD "channel"
-    s!"#narrow/channel/{sid}-{slug}"
-  | .topic sid topic _, channels =>
+    s!"#narrow/channel/{sid}-{slug}{anchorSuffix anchor}"
+  | .topic sid topic anchor, channels =>
     let slug := (channels.find? (·.id == sid)).map (fun c => slugify c.name) |>.getD "channel"
-    s!"#narrow/channel/{sid}-{slug}/topic/{urlEncode topic}"
+    s!"#narrow/channel/{sid}-{slug}/topic/{urlEncode topic}{anchorSuffix anchor}"
   | .dm ids, _ => s!"#narrow/dm/{dmKey ids}"
   | .mentions, _ => "#narrow/is/mentioned"
   | .saved, _ => "#narrow/is/starred"
@@ -172,7 +185,7 @@ private def parseLeadingNat (s : String) : Option Nat :=
   let digits := String.ofList (s.toList.takeWhile Char.isDigit)
   if digits.isEmpty then none else digits.toNat?
 
-def parseHash (rawHash : String) : Option ViewRoute :=
+def parseHash (rawHash : String) (selfId : Nat := 0) : Option ViewRoute :=
   let cleaned := if rawHash.startsWith "#" then (rawHash.drop 1).toString else rawHash
   let parts := (cleaned.splitOn "/").filter (!·.isEmpty)
   match parts with
@@ -184,20 +197,18 @@ def parseHash (rawHash : String) : Option ViewRoute :=
   | ["channels", "new"] => some (.channels "create")
   | "narrow" :: rest =>
     match rest with
-    | "channel" :: seg :: "topic" :: topicSeg :: _ =>
-      (parseLeadingNat seg).map fun sid => .topic sid (urlDecode topicSeg) none
-    | "stream" :: seg :: "topic" :: topicSeg :: _ =>
-      (parseLeadingNat seg).map fun sid => .topic sid (urlDecode topicSeg) none
-    | "channel" :: seg :: "near" :: nearSeg :: _ =>
-      (parseLeadingNat seg).map fun sid => .channel sid (parseLeadingNat nearSeg)
-    | "channel" :: seg :: _ =>
-      (parseLeadingNat seg).map fun sid => .channel sid none
-    | "stream" :: seg :: _ =>
-      (parseLeadingNat seg).map fun sid => .channel sid none
+    | ["near", id] | ["id", id] => id.toNat?.map .near
+    | "channel" :: seg :: tail | "stream" :: seg :: tail => do
+      let sid ← parseLeadingNat seg
+      match tail with
+      | ["topic", topic, "near", id] => return .topic sid (urlDecode topic) (some (← id.toNat?))
+      | ["topic", topic] => return .topic sid (urlDecode topic)
+      | ["near", id] => return .channel sid (some (← id.toNat?))
+      | _ => return .channel sid
     | "dm" :: seg :: _ =>
       let rawIds := (seg.splitOn "-").head?.getD seg
       let ids := (rawIds.splitOn ",").filterMap (·.toNat?)
-      if ids.isEmpty then none else some (.dm (sortDedupNat ids.toArray))
+      if ids.isEmpty then none else some (.dm (normalizeDmIds selfId ids.toArray))
     | "is" :: "mentioned" :: _ => some .mentions
     | "is" :: "starred" :: _ => some .saved
     | "search" :: q :: _ => some (.search (urlDecode q))
@@ -328,6 +339,26 @@ def isImageFile (filename : String) : Bool :=
 def sanitizeFilename (name : String) : String :=
   name.replace "[" "(" |>.replace "]" ")" |>.replace "\n" " " |>.replace "\r" ""
 
+/-- Track the ends of occurrences in the binary payload. Extending with
+the less frequent next digit halves the candidate positions each time.
+At the 16 MiB upload limit this adds at most 25 bytes to a 45-byte base. -/
+def multipartBoundary (seq : Nat) (bytes : ByteArray) : String := Id.run do
+  let mut boundary := s!"----LipWasmBoundary{seq.toUInt64}7a9f3e"
+  let base := boundary.toUTF8
+  let mut ends := #[]
+  for i in [base.size:bytes.size + 1] do
+    if bytes[i - 1]! == base[base.size - 1]! && bytes[i - base.size]! == base[0]! &&
+        bytes.extract (i - base.size) i == base then
+      ends := ends.push i
+  for _ in [:ends.size] do
+    if ends.isEmpty then break
+    let zeros := ends.filter (fun i => bytes[i]? == some 48)
+    let useZero := zeros.size * 2 <= ends.size
+    boundary := boundary.push (if useZero then '0' else '1')
+    let kept := if useZero then zeros else ends.filter (fun i => bytes[i]? == some 49)
+    ends := kept.map (· + 1)
+  return boundary
+
 /-- Construct a `multipart/form-data` payload matching `Lip.Files.upload`. -/
 def buildMultipartFile (boundary filename contentType : String) (bytes : ByteArray) : ByteArray :=
   let safeName := (filename.replace "\"" "_").replace "\r" "" |>.replace "\n" ""
@@ -360,3 +391,13 @@ def applyMarkdownFormat (kind text : String) : String :=
     if text.endsWith " " || text.endsWith "\n" then text ++ snippet else text ++ " " ++ snippet
 
 end LipWeb.Util
+
+namespace LipWeb.Model
+
+def topicKey (model : Model) (topic : String) : String :=
+  Util.topicKey topic model.emptyTopicDisplayName
+
+def isEmptyTopic (model : Model) (topic : String) : Bool :=
+  (Util.normalizeTopic topic model.emptyTopicDisplayName).isEmpty
+
+end LipWeb.Model

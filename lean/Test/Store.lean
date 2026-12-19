@@ -52,6 +52,37 @@ private def together (left : IO α) (right : IO β) : IO (α × β) := do
   let second ← IO.wait b
   return (← IO.ofExcept first, ← IO.ofExcept second)
 
+-- Pause both readers before their first application SELECT. The writer must
+-- finish while they wait, and neither pinned snapshot may see its commit.
+private def revisions (store : Store) : IO Unit := do
+  let ready ← IO.Promise.new
+  let installed ← IO.Promise.new
+  let resumeRead ← IO.Promise.new
+  let reader ← IO.asTask <| store.withSnapshotRead fun db rev => do
+    ready.resolve ()
+    let _ ← await resumeRead.result?
+    return .ok (rev, ← Db.getMessageById db 1)
+  let registration ← IO.asTask <| store.registerWith owner.id "snapshot" {} fun db => do
+    installed.resolve ()
+    let _ ← await resumeRead.result?
+    return .ok (← Db.getMessageById db 1)
+  try
+    let _ ← IO.wait ready.result!
+    let _ ← IO.wait installed.result!
+    discard <| unwrap (← send store owner "first")
+  finally
+    resumeRead.resolve ()
+  let (before, old) ← unwrap (← IO.ofExcept (← IO.wait reader))
+  let (registered, cursor, baseline) ← unwrap (← IO.ofExcept (← IO.wait registration))
+  check (before == 0 && baseline == before && old.isNone && registered.isNone)
+    "snapshot revision did not match pinned database state"
+  let events ← unwrap (← store.poll owner.id "snapshot" cursor)
+  check (events.size == 1 && jget events[0]! "rev" == some (before + 1)) "registration missed a commit"
+  expectApiError (← store.withTx (α := Unit) fun _ => do return .error .unauthorized) .unauthorized
+  let (after, row) ← unwrap (← store.withSnapshotRead fun db rev => do
+    return .ok (rev, ← Db.getMessageById db 1))
+  check (after == before + 1 && row.any (·.content == "first")) "rollback advanced revision or read missed write"
+
 private def messageIsolation (store : Store) : IO Unit := do
   discard <| unwrap (← send store owner "original")
   let edit := message store owner "PATCH" ["messages", "1"] #[("content", "edited")]
@@ -185,6 +216,8 @@ private def readOnly (url : String) (_store : Store) : IO Unit := do
   let readOnly ← Store.open url (exclusiveLock := false)
   try
     check ((← readOnly.read).users == initial.users) "read-only CLI access failed"
+    let users ← unwrap (← readOnly.withSnapshotRead fun db _ => do return .ok (← Db.loadFullChatState db).users)
+    check (users == initial.users) "read-only CLI snapshot failed"
     let write ← (readOnly.withTx fun db => do return .ok (← Db.allocMessageId db)).toBaseIO
     expectIOError write "Lip database is open read-only"
   finally
@@ -219,8 +252,40 @@ private def lockLoss (url : String) (store : Store) : IO Unit := do
     check ((← replacement.read).nextMessageId == before) "former owner committed after lock loss"
     check ((← unwrap (← replacement.withTx fun db => do return .ok (← Db.allocMessageId db))) == before)
       "new lock owner could not write"
+    let lost := "Lip database writer no longer holds the advisory lock"
+    expectIOError (← (store.register owner.id "stale").toBaseIO) lost
+    expectApiError (← store.poll owner.id "stale" (-1))
+      { status := 400, code := "BAD_EVENT_QUEUE_ID", msg := "Bad event queue ID: stale" }
+    expectIOError (← (store.withSnapshotRead fun db rev => do
+      return .ok (rev, (← Db.loadFullChatState db).nextMessageId)).toBaseIO) lost
+    -- A live connection without the session lock must fail the same check.
+    discard <| unwrap (← replacement.withTx fun db => do
+      if let .error err ← db.raw.exec "SELECT pg_advisory_unlock_all()" then throw (IO.userError s!"{err}")
+      return .ok ())
+    expectIOError (← (replacement.withSnapshotRead fun _ rev => pure (.ok rev)).toBaseIO) lost
   finally
     replacement.close
+
+private def eventBytes : IO Unit := do
+  let bus ← EventBus.create
+  let payload := String.ofList (List.replicate 550000 'é') ++ String.ofList (List.replicate 550000 '\n')
+  let event (body : String) : PendingEvent := { data := Json.mkObj [("body", toJson body)] }
+  bus.install owner.id "pages"
+  bus.publish (Array.replicate 3 (event payload))
+  for cursor in [(-1 : Int), -1, 0, 1] do
+    let page ← unwrap (← bus.poll owner.id "pages" cursor)
+    check (page.size == 1 && jget page[0]! "id" == some (cursor + 1) &&
+      (ok [("events", toJson page)]).compress.utf8ByteSize <= 4 * 1024 * 1024)
+      "poll split, replay or acknowledgement lost a serialized event"
+  -- Acknowledging two events freed room for two more.
+  bus.publish (Array.replicate 2 (event payload))
+  check ((← unwrap (← bus.poll owner.id "pages" 2)).size == 1) "acknowledged bytes still buffered"
+  bus.install owner.id "oversize"
+  let waiting ← unwrap (← bus.pollReady owner.id "oversize" (-1))
+  bus.publish #[event (payload ++ payload)]
+  check ((← IO.getTaskState waiting.changed) == .finished) "oversized event left a long poll asleep"
+  expectApiError (← bus.poll owner.id "oversize" (-1))
+    { status := 400, code := "BAD_EVENT_QUEUE_ID", msg := "Bad event queue ID: oversize" }
 
 private def withStore (url : String) (test : Store → IO Unit) : IO Unit := do
   let store ← Store.open url initial
@@ -232,8 +297,10 @@ private def withStore (url : String) (test : Store → IO Unit) : IO Unit := do
 
 def main (args : List String) : IO Unit := do
   let url ← Lip.Test.parseDatabaseUrl args
+  eventBytes
   withStore url (competingStartup url)
   withStore url rollbackFailure
+  withStore url revisions
   withStore url messageIsolation
   withStore url privateChannel
   withStore url passwords

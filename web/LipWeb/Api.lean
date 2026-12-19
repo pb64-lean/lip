@@ -34,22 +34,27 @@ def pollClient : Web.Http.Client := {
   timeoutMs := 45000
 }
 
+-- Match Lip.Http.maximumBodyBytes so a 16 MiB file fits with multipart framing.
+def uploadClient : Web.Http.Client := { apiClient with requestByteLimit := 20 * 1024 * 1024 }
+
 inductive ApiFailure where
   | unauthorized
   | badEventQueue
+  | payloadLimit
   | message (text : String)
   deriving BEq, Repr
 
 def failureText : ApiFailure → String
   | .unauthorized => "Session expired. Please sign in again."
   | .badEventQueue => "Event queue expired; reconnecting…"
+  | .payloadLimit => "Payload exceeded size limit"
   | .message text => text
 
 private def transportError : Remote.TransportFailure → ApiFailure
   | .timeout => .message "Request timed out"
   | .cancelled => .message "Request cancelled"
   | .network msg => .message (if msg.isEmpty then "Network error" else msg)
-  | .responseLimit _ | .limit _ => .message "Payload exceeded size limit"
+  | .responseLimit _ | .limit _ => .payloadLimit
   | .policy msg => .message (if msg.isEmpty then "Request policy error" else msg)
 
 private def parseJsonResponse (resp : Web.Http.Response) : Except ApiFailure Json := do
@@ -110,6 +115,7 @@ def pollEvents (queueId : String) (lastEventId : Int) (dontBlock : Bool := false
       | .ok j => .ok (JsonCodec.getArr j "events")
 
 def narrowJson : ViewRoute → Json
+  | .near id => Json.arr #[Json.mkObj [("operator", toJson "with"), ("operand", toJson id)]]
   | .channel sid _ => Json.arr #[Json.mkObj [("operator", toJson "channel"), ("operand", toJson sid)]]
   | .topic sid topic _ => Json.arr #[
       Json.mkObj [("operator", toJson "channel"), ("operand", toJson sid)],
@@ -138,7 +144,7 @@ def fetchMessages (narrow : Json) (anchor : String := "newest")
       | .error err => .error err
       | .ok j => (JsonCodec.decodeMessagesResponse j).mapError .message
 
-def fetchMessagesByIds (ids : Array Nat) : Task AppEffects (Except ApiFailure (Array Message)) :=
+def fetchMessagesByIds (ids : Array Nat) : Task AppEffects (Except ApiFailure MessagesResponse) :=
   let params := [
     ("message_ids", (toJson ids).compress),
     ("apply_markdown", "true"),
@@ -147,7 +153,7 @@ def fetchMessagesByIds (ids : Array Nat) : Task AppEffects (Except ApiFailure (A
   (sendJson apiClient "GET" "/json/messages" "" params).bind fun res =>
     .pure <| match res with
       | .error err => .error err
-      | .ok j => .ok ((JsonCodec.getArr j "messages").filterMap (JsonCodec.decodeMessage ·))
+      | .ok j => (JsonCodec.decodeMessagesResponse j).mapError .message
 
 def fetchRawMessage (msgId : Nat) : Task AppEffects (Except ApiFailure String) :=
   let params := [("apply_markdown", "false"), ("allow_empty_topic_name", "true")]
@@ -160,15 +166,9 @@ def fetchRawMessage (msgId : Nat) : Task AppEffects (Except ApiFailure String) :
         | .error _ => .ok (JsonCodec.getStr j "raw_content")
 
 def fetchChannelTopics (streamId : Nat) : Task AppEffects (Except ApiFailure (Array String)) :=
-  let params := [("allow_empty_topic_name", "true")]
-  (sendJson apiClient "GET" s!"/json/users/me/{streamId}/topics" "" params).bind fun res =>
-    .pure <| match res with
-      | .error err => .error err
-      | .ok j =>
-        let names := (JsonCodec.getArr j "topics").filterMap fun t =>
-          let n := JsonCodec.getStr t "name"
-          if n.isEmpty then none else some n
-        .ok names
+  -- Use the server's nonempty display name for general chat.
+  (sendJson apiClient "GET" s!"/json/users/me/{streamId}/topics" "").bind fun res =>
+    .pure <| res.bind fun j => (JsonCodec.decodeChannelTopics j).mapError .message
 
 def sendChannelMessage (csrf : String) (streamId : Nat) (topic content : String) :
     Task AppEffects (Except ApiFailure Nat) :=
@@ -197,7 +197,7 @@ def updateMessageContent (csrf : String) (msgId : Nat) (content : String) :
     .pure <| res.map (fun _ => ())
 
 def moveMessage (csrf : String) (msgId : Nat) (streamId : Option Nat) (topic propagateMode : String) :
-    Task AppEffects (Except ApiFailure Unit) :=
+    Task AppEffects (Except ApiFailure (Nat × Option Nat)) :=
   let base := [
     ("topic", topic),
     ("propagate_mode", propagateMode),
@@ -208,7 +208,10 @@ def moveMessage (csrf : String) (msgId : Nat) (streamId : Option Nat) (topic pro
     | some sid => ("stream_id", toString sid) :: base
     | none => base
   (sendJson apiClient "PATCH" s!"/json/messages/{msgId}" csrf params).bind fun res =>
-    .pure <| res.map (fun _ => ())
+    .pure <| res.bind fun j => do
+      let rev := JsonCodec.getNat j "rev"
+      if rev == 0 then throw (.message "Missing or invalid message revision")
+      return (rev, JsonCodec.getOptNat j "stream_id")
 
 def deleteMessage (csrf : String) (msgId : Nat) : Task AppEffects (Except ApiFailure Unit) :=
   (sendJson apiClient "DELETE" s!"/json/messages/{msgId}" csrf).bind fun res =>
@@ -407,7 +410,7 @@ def logout (csrf : String) : Task AppEffects (Except ApiFailure Unit) :=
           .error (.message s!"HTTP {resp.status}")
         else .ok ()
 
-/-- Read a browser FileHandle in chunks (up to 16 MiB) and release it. -/
+/-- The batch owns the file handles until completion or cancellation. -/
 private def readBrowserFile (handle : LeanWasm.Browser.Handle) :
     Task AppEffects (Except String ByteArray) := do
   let chunkSize : UInt64 := 512 * 1024
@@ -416,24 +419,23 @@ private def readBrowserFile (handle : LeanWasm.Browser.Handle) :
   let mut offset : UInt64 := 0
   for _ in [:33] do
     match ← liftBrowser (Web.Wasm.Browser.fileRead handle offset chunkSize) with
-    | .error err =>
-      let _ ← liftBrowser (Web.Wasm.Browser.fileRelease handle)
-      return .error err.message
+    | .error err => return .error err.message
     | .ok chunk =>
       if chunk.isEmpty then break
       acc := acc ++ chunk
       offset := offset + chunk.size.toUInt64
       if acc.size >= maxTotal || chunk.size.toUInt64 < chunkSize then break
-  let _ ← liftBrowser (Web.Wasm.Browser.fileRelease handle)
   return .ok acc
 
 def uploadSingleFile (csrf : String) (file : Forms.File) (seq : Nat) :
     Task AppEffects (Except ApiFailure String) := do
+  if file.size > 16 * 1024 * 1024 then return .error (.message "File exceeds the upload limit")
   let some fh := file.handle | return .error (.message "Selected file has no browser handle")
   match ← readBrowserFile ⟨fh.slot, fh.generation⟩ with
   | .error err => return .error (.message err)
   | .ok bytes =>
-    let boundary := s!"----LipWasmBoundary{seq}7a9f3e"
+    if bytes.size != file.size then return .error (.message "Could not read the complete file")
+    let boundary := Util.multipartBoundary seq bytes
     let body := Util.buildMultipartFile boundary file.name file.mediaType bytes
     let req : HttpLean.Request := {
       method := "POST"
@@ -445,7 +447,10 @@ def uploadSingleFile (csrf : String) (file : Forms.File) (seq : Nat) :
       ]
       body
     }
-    match ← liftHttp (apiClient.send req) with
+    -- Wasm checks the declared limit even for small bodies. Its default Fetch
+    -- budget is 16 MiB, so request extra headroom only when framing needs it.
+    let send := if body.size > apiClient.requestByteLimit then uploadClient.send req else apiClient.send req
+    match ← liftHttp send with
     | .error fail => return .error (transportError fail)
     | .ok resp =>
       match parseJsonResponse resp with
@@ -457,17 +462,10 @@ def uploadSingleFile (csrf : String) (file : Forms.File) (seq : Nat) :
         let md := if Util.isImageFile label then s!"![{label}]({url})" else s!"[{label}]({url})"
         return .ok md
 
-def uploadFiles (csrf : String) (files : List Forms.File) (seq : Nat) :
-    Task AppEffects (Except ApiFailure String) := do
-  let mut links : Array String := #[]
-  let mut idx := seq
-  for f in files do
-    match ← uploadSingleFile csrf f idx with
-    | .error err => return .error err
-    | .ok md =>
-      links := links.push md
-      idx := idx + 1
-  return .ok (String.intercalate "\n" links.toList)
+def releaseFiles (files : List Forms.File) : Task AppEffects Unit := do
+  for file in files do
+    if let some fh := file.handle then
+      discard <| liftBrowser (Web.Wasm.Browser.fileRelease ⟨fh.slot, fh.generation⟩)
 
 -- Browser window & DOM helpers (`Web.Wasm.Window` + `Web.Wasm.Dom`)
 

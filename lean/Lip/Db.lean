@@ -175,8 +175,8 @@ private def mkDraft (id userId : Int64) (recipientKind : LipDb.Types.LipRecipien
 private def mkScheduled (id userId : Int64) (recipientKind : LipDb.Types.LipRecipientKind)
     (channelId : Option Int64) (directUserIds : LipDb.Types.PgCatalogInt8)
     (topic content : String) (deliveryAt : Int64) (client : String)
-    (readBySender failed : Bool) (origin : Option String) : IO ScheduledMessage := do
-  let recipient ← IO.ofExcept ((decodeRecipient recipientKind channelId directUserIds).mapError IO.userError)
+    (readBySender failed : Bool) (origin : Option String) : Option ScheduledMessage := do
+  let recipient ← (decodeRecipient recipientKind channelId directUserIds).toOption
   return {
     id := fromInt64 id
     userId := fromInt64 userId
@@ -758,19 +758,32 @@ def listMessagesWithReactions (db : DbConn) : Async (Array Message) := do
     mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
       m.content m.renderedContent m.timestamp m.client m.deliveredTo m.metadata
 
-def listMessagesForAttachment (db : DbConn) (path : String) : Async (Array Message) := do
+def listMissingAttachmentPaths (db : DbConn) (afterId : Nat) : Async (Array (Nat × String)) := do
+  let rows ← unwrap "list_missing_attachment_paths"
+    (← LipDb.Queries.ListMissingAttachmentPaths.run db { afterId := ← toInt64 afterId })
+  return rows.map fun row => (fromInt64 row.val.id, row.val.content)
+
+def updateAttachmentPaths (db : DbConn) (id : Nat) (paths : List String) : Async Unit := do
+  exec "update_attachment_paths" (LipDb.Queries.UpdateAttachmentPaths.run db {
+    id := ← toInt64 id, paths := (toJson paths).compress
+  })
+
+def listMessagesForAttachment (db : DbConn) (path : String) (legacyPaths : String → List String) :
+    Async (Array Message) := do
   let rows ← unwrap "list_messages_for_attachment"
     (← LipDb.Queries.ListMessagesForAttachment.run db { path })
-  rows.mapM fun row =>
+  rows.filterMapM fun row => do
     let m := row.val
-    mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
+    if m.attachmentPaths.isNone && !(legacyPaths m.content).contains path then return none
+    some <$> mkMessage m.id m.senderId m.recipientKind m.channelId m.directUserIds m.topic
       m.content m.renderedContent m.timestamp m.client m.deliveredTo m.metadata
 
 def listUnrenderedMessages (db : DbConn) : Async (Array (Nat × String)) := do
   let rows ← unwrap "list_unrendered_messages" (← LipDb.Queries.ListUnrenderedMessages.run db {})
   return rows.map fun row => (fromInt64 row.val.id, row.val.content)
 
-def upsertMessage (db : DbConn) (m : Message) : Async Unit := do
+def upsertMessage (db : DbConn) (m : Message) (attachmentPaths : Option (List String) := none) :
+    Async Unit := do
   let (recipientKind, channelId, directUserIds) ← encodeRecipient m.recipient
   exec "upsert_message" (LipDb.Queries.UpsertMessage.run db {
     id := ← toInt64 m.id
@@ -789,6 +802,7 @@ def upsertMessage (db : DbConn) (m : Message) : Async Unit := do
     editHistory := (toJson m.editHistory).compress
     reactions := (toJson m.reactions).compress
     flags := (toJson m.flags).compress
+    attachmentPaths := attachmentPaths.map fun paths => (toJson paths).compress
   })
 
 def updateMessageRenderedContent (db : DbConn) (id : Nat) (renderedContent : String) : Async Unit := do
@@ -837,38 +851,63 @@ def deleteDraft (db : DbConn) (id : Nat) : Async Unit := do
 
 -- Scheduled Messages & Reminders
 
+/-- Keep the generated contract and decoder, but isolate bad values in each row.
+Connection errors, schema drift and other query failures must still propagate. -/
+private def scheduledRows (spec : Pgx.Typed.QuerySpec LipDb.database α β card) :
+    Pgx.Typed.QuerySpec LipDb.database α (Option β) card :=
+  { spec with
+    decode := fun catalog columns values =>
+      match spec.decode catalog columns values with
+      | .ok row => .ok (some row)
+      | .error (.decode _) | .error (.constraintViolation _) => .ok none
+      | .error err => .error err
+    preparedDecode := none
+    preparedSpanDecode := none
+    preparedSpanDecoderBundle := none }
+
 def listUserScheduledMessages (db : DbConn) (userId : Nat) : Async (Array ScheduledMessage) := do
   let rows ← unwrap "list_user_scheduled_messages"
-    (← LipDb.Queries.ListUserScheduledMessages.run db { userId := ← toInt64 userId })
-  rows.mapM fun row =>
-    let s := row.val
+    (← Pgx.Typed.fetchMany (scheduledRows LipDb.Queries.ListUserScheduledMessages.spec) db
+      { userId := ← toInt64 userId })
+  return rows.filterMap fun row => do
+    let s := (← row).val
     mkScheduled s.id s.userId s.recipientKind s.channelId s.directUserIds s.topic s.content
       s.deliveryAt s.client s.readBySender s.failed s.origin
 
-def listDueScheduledMessages (db : DbConn) (now : Nat) : Async (Array ScheduledMessage) := do
+structure DueCursor where
+  time : Int64 := Int64.minValue
+  id : Int64 := 0
+
+def listDueScheduledMessageIds (db : DbConn) (now : Nat) (cursor : DueCursor) : Async (Array DueCursor) := do
   let rows ← unwrap "list_due_scheduled_messages"
-    (← LipDb.Queries.ListDueScheduledMessages.run db { now := ← toInt64 now })
-  rows.mapM fun row =>
-    let s := row.val
-    mkScheduled s.id s.userId s.recipientKind s.channelId s.directUserIds s.topic s.content
-      s.deliveryAt s.client s.readBySender s.failed s.origin
+    (← LipDb.Queries.ListDueScheduledMessages.run db {
+      now := ← toInt64 now, afterTime := cursor.time, afterId := cursor.id })
+  return rows.map fun row => { time := row.val.deliveryAt, id := row.val.id }
 
 def listScheduledMessages (db : DbConn) : Async (Array ScheduledMessage) := do
-  let rows ← unwrap "list_scheduled_messages" (← LipDb.Queries.ListScheduledMessages.run db {})
-  rows.mapM fun row =>
-    let s := row.val
+  let rows ← unwrap "list_scheduled_messages"
+    (← Pgx.Typed.fetchMany (scheduledRows LipDb.Queries.ListScheduledMessages.spec) db {})
+  return rows.filterMap fun row => do
+    let s := (← row).val
     mkScheduled s.id s.userId s.recipientKind s.channelId s.directUserIds s.topic s.content
       s.deliveryAt s.client s.readBySender s.failed s.origin
 
-def getScheduledMessageById (db : DbConn) (id : Nat) : Async (Option ScheduledMessage) := do
+def getScheduledMessageById (db : DbConn) (id : Nat) (quarantineDueAt : Option Nat := none) :
+    Async (Option ScheduledMessage) := do
   let some id := toInt64? id | return none
-  match ← unwrap "get_scheduled_message_by_id"
-      (← LipDb.Queries.GetScheduledMessageById.run db { id }) with
-  | none => return none
-  | some row =>
+  let some row ← unwrap "get_scheduled_message_by_id"
+      (← Pgx.Typed.fetchOptional (scheduledRows LipDb.Queries.GetScheduledMessageById.spec) db { id })
+    | return none
+  let item := row.bind fun row =>
     let s := row.val
-    return some (← mkScheduled s.id s.userId s.recipientKind s.channelId s.directUserIds s.topic
-      s.content s.deliveryAt s.client s.readBySender s.failed s.origin)
+    mkScheduled s.id s.userId s.recipientKind s.channelId s.directUserIds s.topic
+      s.content s.deliveryAt s.client s.readBySender s.failed s.origin
+  if item.isNone then
+    if let some now := quarantineDueAt then
+      exec "fail_malformed_scheduled_message" (LipDb.Queries.FailMalformedScheduledMessage.run db {
+        id, now := ← toInt64 now
+      })
+  return item
 
 def upsertScheduledMessage (db : DbConn) (s : ScheduledMessage) : Async Unit := do
   let (recipientKind, channelId, directUserIds) ← encodeRecipient s.recipient
@@ -889,12 +928,11 @@ def listUserReminders (db : DbConn) (userId : Nat) : Async (Array Reminder) := d
     { id := fromInt64 r.id, userId := fromInt64 r.userId, messageId := fromInt64 r.messageId
       scheduledAt := fromInt64 r.scheduledAt, note := r.note, failed := r.failed }
 
-def listDueReminders (db : DbConn) (now : Nat) : Async (Array Reminder) := do
-  let rows ← unwrap "list_due_reminders" (← LipDb.Queries.ListDueReminders.run db { now := ← toInt64 now })
-  return rows.map fun row =>
-    let r := row.val
-    { id := fromInt64 r.id, userId := fromInt64 r.userId, messageId := fromInt64 r.messageId
-      scheduledAt := fromInt64 r.scheduledAt, note := r.note, failed := r.failed }
+def listDueReminderIds (db : DbConn) (now : Nat) (cursor : DueCursor) : Async (Array DueCursor) := do
+  let rows ← unwrap "list_due_reminders"
+    (← LipDb.Queries.ListDueReminders.run db {
+      now := ← toInt64 now, afterTime := cursor.time, afterId := cursor.id })
+  return rows.map fun row => { time := row.val.scheduledAt, id := row.val.id }
 
 def listReminders (db : DbConn) : Async (Array Reminder) := do
   let rows ← unwrap "list_reminders" (← LipDb.Queries.ListReminders.run db {})

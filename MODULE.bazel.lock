@@ -1027,7 +1027,7 @@
     "@@lean-wasm+//bazel/lean_wasm:extensions.bzl%lean_wasm": {
       "general": {
         "bzlTransitiveDigest": "Ft3b/oqrJY+aMPU7JYOXsf5JwVhoTYVa2Fks3/xFjOI=",
-        "usagesDigest": "9vBEuRuS+3hd7JVA8MfAIQc+ACp9w2Tsvr89qHaf0FI=",
+        "usagesDigest": "P5xQaj24vuhgZQppIuddJ/Q6GMsx5iuNkOUuLCE5uYM=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -1041,13 +1041,13 @@
                 "@@lean-wasm+//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
                 "@@lean-wasm+//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
                 "@@lean-wasm+//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+                "@@lean-wasm+//bazel/lean_wasm:patches/0010-http-duplex.patch",
+                "@@lean-wasm+//bazel/lean_wasm:patches/0011-http-upgrade.patch",
+                "@@lean-wasm+//bazel/lean_wasm:patches/0012-signal-selector.patch",
                 "@@lean-wasm+//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
                 "@@lean-wasm+//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
                 "@@lean-wasm+//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
                 "@@lean-wasm+//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
-                "@@lean-wasm+//bazel/lean_wasm:patches/0010-http-duplex.patch",
-                "@@lean-wasm+//bazel/lean_wasm:patches/0011-http-upgrade.patch",
-                "@@lean-wasm+//bazel/lean_wasm:patches/0012-signal-selector.patch",
                 "@@lean-wasm+//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch"
               ],
               "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
@@ -1640,7 +1640,7 @@
     },
     "@@rules_lean+//lean:extensions.bzl%lean": {
       "general": {
-        "bzlTransitiveDigest": "Nc4sTS2xxDYjEi2y/DLAyUTNfGMIu0VPT1wupiClfWk=",
+        "bzlTransitiveDigest": "UOokcPcOR4nfwpBM/tgP6D/I9RcBhRmM+LdfIBiEKb4=",
         "usagesDigest": "e4Ny53OqPFeVB5aZKfrWIWwZUsreMZqvAOTfDSF5X4U=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},

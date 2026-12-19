@@ -1,4 +1,5 @@
 import Lip.Api
+import Lip.Realm
 import Lip.Scheduled
 import Lip.Store
 import Test.PgHelper
@@ -6,7 +7,7 @@ import Test.PgHelper
 open Lean Lip
 
 private def alice : User := { id := 1, email := "alice@example.test", fullName := "Alice" }
-private def bob : User := { id := 2, email := "bob@example.test", fullName := "Bob" }
+private def bob : User := { id := 2, email := "lip-notifications-3@lip.invalid", fullName := "Bob" }
 private def base : ChatState := {
   users := #[alice, bob]
   nextUserId := 3
@@ -67,6 +68,43 @@ private def verifyScheduledUpload (store : Store) : IO Unit := do
     after.scheduledMessages.any fun item => item.id == id && item.failed && item.content == retained)
     "delivery published a scheduled message with a now-unavailable upload"
 
+private def verifyMalformedDelivery (url : String) (store : Store) : IO Unit := do
+  let now ← unixSeconds
+  discard <| Lip.Test.queryRawSql url
+    "INSERT INTO lip.scheduled_messages (id, user_id, recipient_kind, channel_id, content, delivery_at)
+     VALUES (999, 1, 'channel', NULL, 'malformed', 1);
+     INSERT INTO lip.scheduled_messages (id, user_id, recipient_kind, direct_user_ids, content, delivery_at)
+     SELECT i, 1, 'direct', ARRAY[[1,2]]::bigint[], 'bad array', 1 FROM generate_series(1000,1100) i"
+  let .ok () ← store.withTx (fun db => do
+    Db.upsertScheduledMessage db {
+      id := ← Db.allocScheduledMessageId db, userId := alice.id, recipient := .channel 1
+      topic := "Delivery", content := "valid scheduled", deliveryAt := now }
+    Db.upsertReminder db {
+      id := ← Db.allocReminderId db, userId := bob.id, messageId := 1, scheduledAt := now
+      note := "valid reminder" }
+    return .ok ()) | throw (IO.userError "could not seed mixed queues")
+  let presence ← Std.Mutex.new (0, {})
+  let .ok data ← Realm.register store presence "https://chat.example.test"
+      { method := "POST", path := ["register"] } alice
+    | throw (IO.userError "malformed scheduled row blocked registration")
+  for result in [data, ← call store alice "GET" ["scheduled_messages"]] do
+    check ((arrayFor result "scheduled_messages").map (jget (α := String) · "content") ==
+      #[some "valid scheduled"]) "malformed row hid valid scheduled messages"
+  -- The first 100 IDs are all malformed. The same tick must reach the valid row.
+  Scheduled.runDue store
+  check (← store.read).reminders.isEmpty "full malformed batch blocked reminders"
+  check (← store.read).scheduledMessages.isEmpty "valid scheduled message starved behind quarantined rows"
+  let #[rows] ← Lip.Test.queryRawSql url
+    "SELECT count(*) = 102 AND bool_and(failed) FROM lip.scheduled_messages WHERE id >= 999"
+    | throw (IO.userError "missing malformed scheduled rows")
+  check ((rows.get (α := Bool) 0 0).toOption == some true) "malformed recipient still due"
+  Scheduled.runDue store
+  let saved ← store.read
+  check (saved.scheduledMessages.isEmpty && saved.reminders.isEmpty &&
+    (saved.messages.filter (·.content == "valid scheduled")).size == 1 &&
+    (saved.messages.filter (·.content.endsWith "valid reminder")).size == 1)
+    "malformed scheduled row stalled or duplicated a valid delivery"
+
 def main (args : List String) : IO Unit := do
   let databaseUrl ← Lip.Test.parseDatabaseUrl args
   let store ← Store.open databaseUrl base
@@ -118,6 +156,8 @@ def main (args : List String) : IO Unit := do
       | throw (IO.userError "could not advance reminder fixture")
     Scheduled.runDue store
     let state ← store.read
+    check ((state.user? 3).any fun bot => bot.isBot && bot.email != "lip-notifications-3@lip.invalid")
+      "bot collided with a reserved-looking user email"
     check (state.messages.size == 2 && state.reminders.isEmpty &&
       state.canReadMessage bob.id state.messages[1]! &&
       !state.canReadMessage alice.id state.messages[1]!) "reminder private delivery"
@@ -129,7 +169,41 @@ def main (args : List String) : IO Unit := do
     let state ← reloaded.read
     check (state.messages.size == 2 && state.scheduledMessages.isEmpty && state.reminders.isEmpty)
       "scheduled deliveries did not persist in PostgreSQL"
+    verifyMalformedDelivery databaseUrl reloaded
     verifyScheduledUpload reloaded
+    let now ← unixSeconds
+    let _ ← reloaded.register bob.id "failed-reminder"
+    let .ok () ← reloaded.withTx (fun db => do
+      for i in [:101] do
+        Db.upsertScheduledMessage db {
+          id := ← Db.allocScheduledMessageId db, userId := alice.id, recipient := .channel 1
+          topic := "Delivery", content := if i < 100 then "blocked" else "deliver me", deliveryAt := now }
+        Db.upsertReminder db {
+          id := ← Db.allocReminderId db, userId := bob.id, messageId := 1, scheduledAt := now
+          note := if i < 100 then "blocked" else "reminder 101" }
+      Db.upsertReminder db {
+        id := ← Db.allocReminderId db, userId := bob.id, messageId := 1, scheduledAt := now
+        note := "[unavailable](/user_uploads/1/missing.txt)" }
+      return .ok ()) | throw (IO.userError "failed to seed queue")
+    discard <| Lip.Test.queryRawSql databaseUrl
+      "ALTER TABLE lip.messages ADD CONSTRAINT reject_one CHECK (content NOT LIKE '%blocked')"
+    try
+      let .error err ← (Scheduled.runDue reloaded).toBaseIO | throw (IO.userError "delivery error hidden")
+      check (err.toString.contains "reject_one") "unexpected queue failure"
+      let saved ← reloaded.read
+      let .ok events ← reloaded.poll bob.id "failed-reminder" (-1) | throw (IO.userError "missing reminder queue")
+      let some update := events.find? fun e => jget e "type" == some "reminders" && jget e "op" == some "update"
+        | throw (IO.userError "missing reminder failure notification")
+      check ((saved.reminders.filter (·.failed)).size == 1 &&
+        jget (update.getObjValD "reminder") "failed" == some true) "failed reminder persisted or published as pending"
+      check ((saved.messages.filter (·.content == "deliver me")).size == 1 &&
+        (saved.scheduledMessages.filter fun m => !m.failed && m.content == "blocked").size == 100)
+        "retryable failures blocked scheduled message 101 or were not left pending"
+      check ((saved.messages.filter (·.content.endsWith "reminder 101")).size == 1 &&
+        (saved.reminders.filter fun r => !r.failed && r.note == "blocked").size == 100)
+        "retryable failures blocked reminder 101 or were not left pending"
+    finally
+      discard <| Lip.Test.queryRawSql databaseUrl "ALTER TABLE lip.messages DROP CONSTRAINT reject_one"
   finally
     reloaded.close
   IO.println "Lip scheduling and reminders PostgreSQL smoke passed"

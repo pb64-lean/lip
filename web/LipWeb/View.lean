@@ -635,7 +635,7 @@ private def viewMessageRow (model : Model) (msg : Message) (showSender : Bool) (
         ] else []))
       else .fragment []
     ])
-  ] [attr "data-message-id" (toString msg.id)]
+  ] [attr "data-message-id" (toString msg.id), attr "tabindex" "-1"]
 
 -- Composer Box (Main or Thread, matching reference split-toolbar & thread card layouts)
 private def viewComposer (model : Model) (target identitySuffix placeholder : String)
@@ -648,8 +648,14 @@ private def viewComposer (model : Model) (target identitySuffix placeholder : St
   let fileId := if isMain then "main-file-upload" else "thread-file-upload"
   let textVal := editingText state
   let canSend := !sending && !(Util.trimStr textVal).isEmpty
+  let modifiers : List Immediate.FieldTest := if model.enterSends then []
+    else [.any [.equals .controlKey "true", .equals .metaKey "true"]]
   let keyDownSend : EventBinding Msg := {
     eventType := .keyDown
+    -- The browser must cancel the textarea edit synchronously, before Wasm
+    -- dispatches the send. Shift+Enter and IME confirmation remain native.
+    immediate := .rules [.make .preventDefault (fun _ => none) {
+      all := [.equals .key "Enter", .equals .composing "false", .equals .shiftKey "false"] ++ modifiers }]
     handle := fun ev =>
       if ev.key == "Enter" && !ev.composing && !ev.modifiers.shiftKey &&
           (model.enterSends || ev.modifiers.controlKey || ev.modifiers.metaKey) then
@@ -734,7 +740,7 @@ private def viewComposer (model : Model) (target identitySuffix placeholder : St
       -- Bottom action bar
       div "nyc-compose-bottom-bar" ([
         btn "nyc-attach-btn" (.triggerUpload target) [iconPlus]
-          [attr "title" (if model.uploading then "Uploading…" else "Upload files"), attr "aria-label" "Upload files"],
+          [attr "title" (if !model.uploading.isEmpty then "Uploading…" else "Upload files"), attr "aria-label" "Upload files"],
         btn "nyc-fmt-btn" (.toggleEmojiInsert target) [iconSmile] [attr "title" "Add emoji", attr "aria-label" "Add emoji"] true,
         btn "nyc-fmt-btn nyc-desktop-only-btn" (.openScheduleModal (!isMain)) [iconClock]
           [attr "title" "Schedule send", attr "aria-label" "Schedule send", attr "data-action" "schedule-send",
@@ -815,7 +821,7 @@ private def viewNewMessageBar (model : Model) (isEmpty : Bool) : Html Msg :=
 private def viewConversationFeed (model : Model) : Html Msg :=
   let visible := State.visibleFeedMessages model
   let showContext := match model.route with
-    | .mentions | .saved | .search _ => true
+    | .near _ | .mentions | .saved | .search _ => true
     | _ => false
   let openThreadRootId : Option Nat := model.threadPanel.bind fun tp =>
     tp.rootMessageId.or (tp.messages[0]?.map (·.id))
@@ -856,11 +862,22 @@ private def viewConversationFeed (model : Model) : Html Msg :=
     | _ => .fragment []
   let rows : List (String × Html Msg) := Id.run do
     let mut acc : List (String × Html Msg) := []
+    let newer := ("newer", div "nyc-load-older" [
+      btn "nyc-btn-subtle" .loadNewerHistory
+        [.text (if model.feedLoad == .newer then "Loading…" else "Load newer messages")]
+        [boolAttr "disabled" model.feedLoading]
+    ])
+    let mut gap := if model.feedFoundNewest then none else model.newestHistoryAnchor
     let mut prevDay : Option Nat := none
     let mut prevSender : Option Nat := none
     let mut prevTs : Nat := 0
     let mut prevHadSummary : Bool := false
     for msg in visible do
+      -- Keep the gap visible before any out-of-order live deliveries.
+      if gap.any (· < msg.id) then
+        acc := newer :: acc
+        gap := none
+        prevSender := none
       let dKey := Util.dayKey msg.timestamp model.tzOffsetMinutes
       let showDivider := match prevDay with
         | some pd => pd != dKey
@@ -879,12 +896,12 @@ private def viewConversationFeed (model : Model) : Html Msg :=
             let chName := (State.findChannel model sid).map (·.name) |>.getD msg.displayRecipientName
             div "nyc-msg-context" [
               btn "" (.navigate (.channel sid (some msg.id))) [.text s!"# {chName}"],
-              if !msg.subject.isEmpty then
+              if !model.isEmptyTopic msg.subject then
                 .fragment [.text " › ", btn "" (.openThread sid msg.subject (some msg.id)) [.text msg.subject]]
               else .fragment []
             ]
           | none =>
-            let dmIds := Util.dmOtherIds model.selfUserId msg.dmUserIds
+            let dmIds := Util.normalizeDmIds model.selfUserId msg.dmUserIds
             div "nyc-msg-context" [
               btn "" (.navigate (.dm dmIds)) [.text s!"DM · {State.dmLabel model dmIds}"]
             ]
@@ -901,20 +918,23 @@ private def viewConversationFeed (model : Model) : Html Msg :=
       prevSender := some msg.senderId
       prevTs := msg.timestamp
       prevHadSummary := summary?.isSome
+    if gap.isSome then acc := newer :: acc
     return acc.reverse
   div "nyc-feed" [
-    if !model.feedFoundOldest && !model.feedMessageIds.isEmpty then
+    if !model.feedFoundOldest && model.feedHistoryAnchor.isSome then
       div "nyc-load-older" [
-        btn "nyc-btn-subtle" .loadOlderFeed [.text (if model.feedLoading then "Loading…" else "Load earlier messages")]
+        btn "nyc-btn-subtle" .loadOlderFeed
+          [.text (if model.feedLoad == .older then "Loading…" else "Load earlier messages")]
+          [boolAttr "disabled" model.feedLoading]
       ]
     else .fragment [],
     channelIntro,
     if !model.feedError.isEmpty then
       div "nyc-load-older" [span "nyc-compose-error" model.feedError]
     else .fragment [],
-    if model.feedLoading && visible.isEmpty then
+    if model.feedLoading && rows.isEmpty then
       div "nyc-load-older" [span "nyc-card-meta" "Loading messages…"]
-    else if visible.isEmpty then
+    else if rows.isEmpty && model.feedError.isEmpty then
       div "nyc-load-older" [
         span "nyc-card-meta" (match model.route with
           | .mentions => "No mentions yet."
@@ -1050,6 +1070,9 @@ private def viewChannelsPage (model : Model) (tab : String) : Html Msg :=
         ])
   ]
 
+private def deliveryStatus (failed : Bool) : Html Msg :=
+  if failed then span "nyc-compose-error" "Delivery failed" else span "nyc-card-meta" "Pending"
+
 private def viewDraftsPage (model : Model) : Html Msg :=
   div "nyc-page-scroll" [
     el "h3" [] [] [.text s!"Drafts ({model.drafts.size})"],
@@ -1084,9 +1107,10 @@ private def viewDraftsPage (model : Model) : Html Msg :=
         div "nyc-card" [
           div "" [
             div "nyc-card-title" [.text s!"{targetName} · {Util.formatShortDateTime sm.scheduledDeliveryTimestamp model.tzOffsetMinutes}"],
+            deliveryStatus sm.failed,
             div "nyc-card-meta" [.text sm.content]
           ],
-          btn "nyc-btn-subtle" (.deleteScheduled sm.id) [.text "Cancel"]
+          btn "nyc-btn-subtle" (.deleteScheduled sm.id) [.text (if sm.failed then "Remove" else "Cancel")]
         ]),
     el "h3" [attr "style" "margin-top:24px"] [] [.text s!"Reminders ({model.reminders.size})"],
     if model.reminders.isEmpty then
@@ -1096,6 +1120,7 @@ private def viewDraftsPage (model : Model) : Html Msg :=
         div "nyc-card" [
           div "" [
             div "nyc-card-title" [.text (Util.formatShortDateTime r.scheduledDeliveryTimestamp model.tzOffsetMinutes)],
+            deliveryStatus r.failed,
             div "nyc-card-meta" [.text r.content]
           ],
           btn "nyc-btn-subtle" (.deleteReminder r.id) [.text "Remove"]
@@ -1321,7 +1346,7 @@ private def viewModal (model : Model) : Html Msg :=
           btn ("nyc-theme-pill" ++ if ch.id == sid then " is-active" else "") (.moveModalStream ch.id) [.text s!"#{ch.name}"])
       ],
       div "nyc-field" [
-        el "label" [attr "for" "move-topic-input"] [] [.text "Thread topic (leave empty for general chat)"],
+        el "label" [attr "for" "move-topic-input"] [] [.text s!"Thread topic (leave empty for {model.emptyTopicDisplayName})"],
         Forms.textInput { identity := "move-topic-input", state := topic, handle := some ∘ .moveModalTopic } [idAttr "move-topic-input"]
       ],
       div "nyc-field" [
@@ -1419,6 +1444,7 @@ private def viewMainPane (model : Model) : Html Msg :=
         let dmIcon := el "span" [cls "nyc-header-dm-icon"] []
           [if ids.size >= 2 then iconGroupHeader else iconUserHeader]
         ([dmIcon, .text (State.dmHeaderLabel model ids)], "", none)
+      | .near _ => ([.text "Message context"], "", none)
       | .mentions => ([.text "Activity"], "", none)
       | .saved => ([.text "Saved"], "", none)
       | .search q => ([.text "Search results"], s!"Query: {q}", none)
@@ -1440,7 +1466,7 @@ private def viewMainPane (model : Model) : Html Msg :=
       | _ => "Write a message…"
   let typingTarget := match model.route with
     | .channel sid _ => s!"stream:{sid}:"
-    | .topic sid t _ => s!"stream:{sid}:{t.toLower}"
+    | .topic sid t _ => s!"stream:{sid}:{model.topicKey t}"
     | .dm ids => s!"dm:{Util.dmKey ids}"
     | _ => ""
   let typingTxt := if typingTarget.isEmpty then none else State.currentTypingText model typingTarget

@@ -1,5 +1,7 @@
 import Forms.Model
 import Lean.Data.Json
+import Std.Data.HashMap
+import Std.Data.HashSet
 
 namespace LipWeb
 
@@ -50,6 +52,7 @@ structure Channel where
   description : String := ""
   renderedDescription : String := ""
   isPrivate : Bool := false
+  isArchived : Bool := false
   color : String := "#0c5988"
   isMuted : Bool := false
   pinToTop : Bool := false
@@ -121,6 +124,7 @@ structure ScheduledMessage where
   content : String := ""
   renderedContent : String := ""
   scheduledDeliveryTimestamp : Nat := 0
+  failed : Bool := false
   deriving BEq, Repr, Inhabited
 
 structure Reminder where
@@ -128,6 +132,7 @@ structure Reminder where
   content : String := ""
   renderedContent : String := ""
   scheduledDeliveryTimestamp : Nat := 0
+  failed : Bool := false
   deriving BEq, Repr, Inhabited
 
 structure UserPresence where
@@ -169,7 +174,13 @@ inductive RailTab where
   | drafts
   deriving BEq, DecidableEq, Repr, Inhabited
 
+inductive Conversation where
+  | topic (streamId : Nat) (name : String)
+  | dm (participants : Array Nat)
+  deriving BEq, Repr
+
 inductive ViewRoute where
+  | near (messageId : Nat)
   | channel (streamId : Nat) (near : Option Nat := none)
   | topic (streamId : Nat) (topic : String) (near : Option Nat := none)
   | dm (userIds : Array Nat) -- sorted other user IDs (or [selfId] for self)
@@ -182,6 +193,15 @@ inductive ViewRoute where
   deriving BEq, Repr
 
 instance : Inhabited ViewRoute := ⟨.channels "available"⟩
+
+def ViewRoute.anchor? : ViewRoute → Option Nat
+  | .channel _ anchor | .topic _ _ anchor => anchor
+  | .near id => some id
+  | _ => none
+
+def ViewRoute.hasFeed : ViewRoute → Bool
+  | .channels _ | .drafts | .settings => false
+  | _ => true
 
 def textEditing (value : String := "") : Forms.EditingState :=
   { snapshot := { draft := .text value } }
@@ -208,14 +228,36 @@ def clearFiles (state : Forms.EditingState) : Forms.EditingState :=
     revision := state.externalRevision + 1
   }
 
+structure RenameHop where
+  conversation : Conversation
+  rev : Nat
+  messageIds : Array Nat
+  deriving BEq, Repr
+
 structure ThreadPanelState where
   panelId : Nat := 0
   streamId : Nat
   topic : String
   rootMessageId : Option Nat := none
   messages : Array Message := #[]
+  -- Destination history can remove the last row before its change_all event.
+  prunedMovedIds : Array Nat := #[]
+  -- A partial move and a later return can both precede the cached body.
+  panelLeftRev : Std.HashMap Nat Nat := {}
+  panelReturnRev : Std.HashMap Nat Nat := {}
+  emptyAtRev : Option Nat := none
+  -- History can already show the end of a rename chain split across polls.
+  pendingRenameHops : Array RenameHop := #[]
   loading : Bool := true
   loadingEarlier : Bool := false
+  loadingRoot : Bool := false
+  historyRequestGen : Nat := 0
+  historyChanges : Array Json := #[]
+  -- Auto-reads issued while this page was in flight.
+  handledReadIds : Array Nat := #[]
+  -- Explicit unreads follow this panel across history loads and renames.
+  suppressedReadIds : Array Nat := #[]
+  historyAnchor : Option Nat := none
   foundOldest : Bool := true
   error : String := ""
   composer : Forms.EditingState := textEditing ""
@@ -249,11 +291,15 @@ inductive ModalState where
   | deleteConfirm (messageId : Nat)
   | help
 
+def defaultEmptyTopicDisplayName := "general chat"
+
 structure BootstrapData where
   csrfToken : String
   realmName : String
   realmDescription : String
+  emptyTopicDisplayName : String := defaultEmptyTopicDisplayName
   queueId : String
+  snapshotRev : Nat
   lastEventId : Int
   selfUserId : Nat
   selfEmail : String
@@ -273,8 +319,11 @@ structure BootstrapData where
   recentDms : Array RecentDm
   unreadIds : Array Nat
   unreadStreamEntries : Array (Nat × Array Nat) := #[]
+  unreadTopics : Std.HashMap Nat String := {}
   unreadDmEntries : Array (String × Array Nat) := #[]
   unreadMentionIds : Array Nat := #[]
+  unreadWildcards : Std.HashMap Nat (Nat × String) := {}
+  topicPolicies : Std.HashMap (Nat × String) Nat := {}
   starredIds : Array Nat
   drafts : Array Draft
   scheduledMessages : Array ScheduledMessage
@@ -283,11 +332,32 @@ structure BootstrapData where
   deriving Repr
 
 structure MessagesResponse where
+  snapshotRev : Nat := 0
   messages : Array Message
   foundAnchor : Bool
   foundOldest : Bool
   foundNewest : Bool
+  historyLimited : Bool := false
   deriving Repr
+
+inductive FeedLoad where
+  | idle | initial | older | newer
+  deriving BEq, Repr
+
+inductive AbsenceScope where
+  | global
+  | stream (id : Option Nat) (topic : Option String)
+  | direct
+  deriving BEq, Repr
+
+structure PendingStar where
+  id : Nat
+  requiredRev : Nat
+  requiredConv : Option Conversation
+  deriving BEq, Repr
+
+-- 100 BIGINT IDs with encoded commas keep the request target under 2.4 KiB.
+def messageIdBatchSize := 100
 
 structure Model where
   bootstrapped : Bool := false
@@ -295,7 +365,9 @@ structure Model where
   csrfToken : String := ""
   realmName : String := "Lean Chat in Lean"
   realmDescription : String := ""
+  emptyTopicDisplayName : String := defaultEmptyTopicDisplayName
   queueId : String := ""
+  queueEpoch : Nat := 0
   lastEventId : Int := -1
   pollingActive : Bool := false
   selfUserId : Nat := 0
@@ -312,21 +384,74 @@ structure Model where
   enterSends : Bool := true
   users : Array UserProfile := #[]
   channels : Array Channel := #[]
+  -- Archive events can precede a channel's creation or outlive its removal.
+  archivedChannels : Std.HashMap Nat Bool := {}
+  channelArchiveRev : Std.HashMap Nat Nat := {}
   presence : Array (Nat × UserPresence) := #[]
   statuses : Array (Nat × UserStatus) := #[]
   messages : Array Message := #[]
+  queueSnapshotRev : Nat := 0
+  messageRev : Std.HashMap Nat Nat := {}
+  -- Keep the owner at messageRev even when a scoped miss evicts the row.
+  lastConversation : Std.HashMap Nat Conversation := {}
+  provisionalContentIds : Array Nat := #[]
+  starredRev : Std.HashMap Nat Nat := {}
+  -- A source removal rules out all earlier versions, but only that source at equality.
+  deletedRev : Std.HashMap Nat Nat := {}
+  deletedScopes : Std.HashMap Nat (Array (AbsenceScope × Nat)) := {}
+  absentRev : Std.HashMap Nat (Array (AbsenceScope × Nat)) := {}
+  -- Complete pages also rule out rows first seen in delayed history.
+  completeTopicSnapshots : Std.HashMap (Nat × String) (Array (Nat × Array Nat)) := {}
   feedMessageIds : Array Nat := #[]
-  feedLoading : Bool := false
+  -- Saved and Mentions rows hidden by archive, keyed by ID with their covering page revision.
+  archiveEvictedFeedIds : Std.HashMap Nat Nat := {}
+  -- The initial page and each extension have separate coverage. Store the
+  -- exclusive request anchor and revision, most recent extension first.
+  feedSnapshotRev : Nat := 0
+  olderSnapshots : List (Nat × Nat) := []
+  newerSnapshots : List (Nat × Nat) := []
+  -- An anchored read only establishes absence inside its narrow.
+  outsideAnchor : Option (Message × Nat) := none
+  -- The conversation that owns the centered page and its pagination anchors.
+  nearConversation : Option Conversation := none
+  -- A confirmed move destination or fixed DM participants while the center loads.
+  nearPreview : Option Conversation := none
+  historyRequestGen : Nat := 0
+  feedLoad : FeedLoad := .idle
+  feedChanges : Array Json := #[]
+  -- Auto-reads issued while this page was in flight.
+  feedHandledReadIds : Array Nat := #[]
+  -- Explicit unreads persist until a read or a change of route.
+  suppressedReadIds : Array Nat := #[]
+  feedHistoryAnchor : Option Nat := none
+  newestHistoryAnchor : Option Nat := none
   feedFoundOldest : Bool := true
   feedFoundNewest : Bool := true
   feedError : String := ""
+  unreadRev : Std.HashMap Nat Nat := {}
+  allReadRev : Nat := 0
   unreadIds : Array Nat := #[]
   unreadStreamEntries : Array (Nat × Array Nat) := #[]
+  unreadTopics : Std.HashMap Nat String := {}
   unreadDmEntries : Array (String × Array Nat) := #[]
   unreadMentionIds : Array Nat := #[]
+  unreadWildcards : Std.HashMap Nat (Nat × String) := {}
+  topicPolicies : Std.HashMap (Nat × String) Nat := {}
   starredIds : Array Nat := #[]
   recentDms : Array RecentDm := #[]
-  dmPreviews : Array (Nat × Message) := #[]
+  previewGen : Nat := 0
+  dmPreviewChanges : Option (Array Json) := none
+  savedGen : Nat := 0
+  -- Thread history can satisfy every pending star before the ID lookup returns.
+  savedInFlight : Bool := false
+  savedBatchLimit : Nat := messageIdBatchSize
+  -- A GET can confirm a star at a newer snapshot than the event that
+  -- made it visible outside the current Saved page.
+  liveStars : Std.HashMap Nat PendingStar := {}
+  -- A scoped omission hides the star until a full row confirms its owner.
+  omittedLiveStars : Std.HashMap Nat PendingStar := {}
+  pendingStars : Array PendingStar := #[]
+  savedChanges : Array Json := #[]
   drafts : Array Draft := #[]
   scheduledMessages : Array ScheduledMessage := #[]
   reminders : Array Reminder := #[]
@@ -358,7 +483,7 @@ structure Model where
   modal : ModalState := .none
   statusBanner : Option String := none
   typingUsers : Array TypingEntry := #[]
-  uploading : Bool := false
+  uploading : List Forms.FileHandle := []
   localSeq : Nat := 0
   serverTimestamp : Nat := 0
   tzOffsetMinutes : Int := 0
@@ -368,6 +493,28 @@ structure Model where
   settingsNewPw : Forms.EditingState := textEditing ""
   settingsMessage : String := ""
   channelTopicsCache : Array (Nat × Array String) := #[]
+
+def Model.feedLoading (model : Model) : Bool := model.feedLoad != .idle
+
+def Model.feedOldestRev (model : Model) : Nat :=
+  (model.olderSnapshots.head?.map Prod.snd).getD model.feedSnapshotRev
+
+def Model.feedNewestRev (model : Model) : Nat :=
+  (model.newerSnapshots.head?.map Prod.snd).getD model.feedSnapshotRev
+
+def Model.feedRevAt (model : Model) (id : Nat) : Nat :=
+  if model.newestHistoryAnchor.any (· < id) then
+    if model.feedFoundNewest then model.feedNewestRev else 0
+  else if model.feedHistoryAnchor.any (id < ·) then
+    if model.feedFoundOldest then model.feedOldestRev else 0
+  else
+    let page := (model.olderSnapshots.find? (id < ·.1)).or (model.newerSnapshots.find? (·.1 < id))
+    (page.map Prod.snd).getD model.feedSnapshotRev
+
+def Model.hasLiveStar (model : Model) (id : Nat) : Bool :=
+  let covered := max model.feedSnapshotRev (model.feedRevAt id)
+  model.route == .saved && model.starredRev.getD id 0 > covered &&
+    model.liveStars[id]?.any (·.requiredRev > covered)
 
 /-- All scroll positions within a conversation share a draft. -/
 def Model.composerRoute (model : Model) : ViewRoute :=

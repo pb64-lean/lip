@@ -25,65 +25,187 @@ private def handleFailure (model : Model) (err : ApiFailure) : Step AppEffects M
     { state := { model with statusBanner := some "Session expired. Redirecting to sign in…" }
       plan := .single (runTask "redirect-login" (taskUnit (Api.hostRedirect "/login/"))) }
   | .badEventQueue =>
-    { state := { model with pollingActive := false, statusBanner := some "Reconnecting live event stream…" }
+    { state := { State.replaceQueue model "" with
+        pollingActive := false, statusBanner := some "Reconnecting live event stream…" }
       plan := .single (runTask "reregister" ((Api.registerQueue model.csrfToken).bind fun r => .pure (.reRegisterDone r))) }
-  | .message text =>
-    .stay { model with statusBanner := some text }
+  | .message _ | .payloadLimit =>
+    .stay { model with statusBanner := some (Api.failureText err) }
 
 private def startPollDirective (model : Model) : List (Directive AppEffects Msg) :=
   if model.queueId.isEmpty then []
   else [runTask "events-poll" ((Api.pollEvents model.queueId model.lastEventId).bind fun r => .pure (.pollDone r))]
 
-private def loadFeedDirective (route : ViewRoute) (anchor : String := "newest")
-    (numBefore : Nat := 200) (numAfter : Nat := 0) (includeAnchor : Bool := true) (prepend : Bool := false) :
+-- Retry inside the same task so the anchor, generation and pending live changes
+-- still belong to the original request. Never open an unrequested direction.
+private def fetchHistory (narrow : Json) (anchor : String) (numBefore numAfter : Nat) (includeAnchor : Bool) :
+    Task AppEffects (Except ApiFailure MessagesResponse) :=
+  (Api.fetchMessages narrow anchor numBefore numAfter includeAnchor).bind fun result =>
+    match result with
+    | .error .payloadLimit =>
+      let halve (n : Nat) := if n > 1 then n / 2 else n
+      let before := halve numBefore
+      let after := halve numAfter
+      if _ : before + after < numBefore + numAfter then
+        fetchHistory narrow anchor before after includeAnchor
+      else .pure result
+    | _ => .pure result
+termination_by numBefore + numAfter
+
+private def loadFeedDirective (model : Model) (anchor : String := "newest")
+    (numBefore : Nat := 200) (numAfter : Nat := 0) (includeAnchor : Bool := true) :
     List (Directive AppEffects Msg) :=
-  match route with
-  | .channel _ _ | .topic _ _ _ | .dm _ | .mentions | .saved | .search _ =>
-    [runTask "load-feed" ((Api.fetchMessages (Api.narrowJson route) anchor numBefore numAfter includeAnchor).bind
-      fun r => .pure (.feedLoaded route prepend r))]
-  | _ => []
+  let route := model.route
+  if !route.hasFeed then []
+  else
+    [runTask "load-feed" ((fetchHistory (Api.narrowJson route) anchor numBefore numAfter includeAnchor).bind
+      fun r => .pure (.feedLoaded model.queueEpoch model.historyRequestGen route r))]
 
-private def loadDmPreviewsDirective (model : Model) : List (Directive AppEffects Msg) :=
+private def initialFeed (model : Model) : List (Directive AppEffects Msg) :=
+  match model.route.anchor? with
+  | some id => loadFeedDirective model (toString id) 100 100
+  | none => loadFeedDirective model
+
+private def withFeedReload (before : Model) (step : Step AppEffects Model Msg Unit) : Step AppEffects Model Msg Unit :=
+  if before.historyRequestGen == step.state.historyRequestGen then step
+  else { step with plan := ⟨step.plan.directives ++ initialFeed step.state⟩ }
+
+private def paginateFeed (model : Model) (newer : Bool) : Step AppEffects Model Msg Unit :=
+  let anchor := if newer then model.newestHistoryAnchor else model.feedHistoryAnchor
+  let foundEnd := if newer then model.feedFoundNewest else model.feedFoundOldest
+  if model.feedLoading || foundEnd then .stay model
+  else match anchor with
+  | none => .stay model
+  | some id =>
+    let next := { model with
+      historyRequestGen := model.historyRequestGen + 1
+      feedLoad := if newer then FeedLoad.newer else .older
+      feedError := if model.feedError == State.unavailableAnchorError then model.feedError else "" }
+    let dirs := if newer then loadFeedDirective next (toString id) 0 200 false
+      else loadFeedDirective next (toString id) 200 0 false
+    { state := next, plan := ⟨dirs⟩ }
+
+-- ID pages are sorted ascending and can stop at the byte limit.
+private def batchRemaining (batch : List Nat) (result : Except ApiFailure MessagesResponse) : List Nat :=
+  match result with
+  | .error _ => batch
+  | .ok resp =>
+    if !resp.historyLimited then [] else
+    match resp.messages.back? with
+    | some last => batch.filter (· > last.id)
+    | none => batch
+
+private def previewBatch (step : Step AppEffects Model Msg Unit) (ids : List Nat) : Step AppEffects Model Msg Unit :=
+  let model := step.state
+  let gen := model.previewGen + 1
+  let batch := ids.take messageIdBatchSize
+  let rest := ids.drop messageIdBatchSize
+  let fetch := runTask "dm-previews" ((Api.fetchMessagesByIds batch.toArray).bind fun r =>
+    -- A failed preview must still release the batch and let later previews load.
+    let remaining := if r.isOk then batchRemaining batch r ++ rest else rest
+    .pure (.dmPreviewsLoaded model.queueEpoch gen remaining r))
+  { step with state := { model with previewGen := gen }, plan := ⟨step.plan.directives ++ [fetch]⟩ }
+
+private def savedBatch (step : Step AppEffects Model Msg Unit) (retry : Array Nat := #[]) :
+    Step AppEffects Model Msg Unit := Id.run do
+  let mut model := step.state
+  let mut pendingStars := #[]
+  let mut satisfied := #[]
+  for req in model.pendingStars do
+    if State.starInvalidated model req.id req.requiredRev then continue
+    if let some m := (State.findMessage model req.id).filter (State.satisfiesStar model req) then
+      let bodyRev := model.messageRev.getD m.id 0
+      model := State.confirmSavedStars model #[m] bodyRev
+      if model.feedMessageIds.contains m.id || model.hasLiveStar m.id ||
+          (State.inFeedWindow model m.id && bodyRev > model.feedRevAt m.id) then
+        satisfied := satisfied.push m.id
+    else
+      pendingStars := pendingStars.push req
+  if model.route == .saved && !satisfied.isEmpty then
+    model := (State.reconcileFeed model satisfied).1
+  -- Keep fresh IDs in FIFO order and try the second half of a failed batch first.
+  let mut limit := model.savedBatchLimit
+  if !retry.isEmpty then
+    let (retried, fresh) := pendingStars.partition (fun req => retry.contains req.id)
+    let mid := max 1 (retried.size / 2)
+    pendingStars := fresh ++ retried.drop mid ++ retried.take mid
+    if !fresh.isEmpty then limit := min limit fresh.size
+  let batch := (pendingStars.take limit).map (·.id)
+  let gen := model.savedGen + 1
+  let next := { model with savedGen := gen, savedInFlight := !batch.isEmpty, pendingStars, savedChanges := #[] }
+  if batch.isEmpty then return { step with state := { next with savedBatchLimit := messageIdBatchSize } }
+  let request := Api.fetchMessagesByIds batch
+  let request := if retry.isEmpty then request else (Api.sleepMs 2500).bind fun _ => request
+  let fetch := runTask "saved-messages" (request.bind fun r =>
+    .pure (.savedMessagesLoaded model.queueEpoch gen batch r))
+  return { step with state := next, plan := ⟨step.plan.directives ++ [fetch]⟩ }
+
+private def withDmPreviews (step : Step AppEffects Model Msg Unit) : Step AppEffects Model Msg Unit :=
+  let model := step.state
+  if model.dmPreviewChanges.isSome then step else
   let missing := model.recentDms.filterMap fun d =>
-    if d.maxMessageId == 0 || model.messages.any (·.id == d.maxMessageId) ||
-        model.dmPreviews.any (·.1 == d.maxMessageId) then none
+    if d.maxMessageId == 0 || model.messages.any (·.id == d.maxMessageId) then none
     else some d.maxMessageId
-  if missing.isEmpty then []
-  else [runTask "dm-previews" ((Api.fetchMessagesByIds missing).bind fun r => .pure (.dmPreviewsLoaded r))]
+  if missing.isEmpty then step
+  else previewBatch { step with state := { model with dmPreviewChanges := some #[] } } missing.toList
 
-private def loadThreadDirective (streamId : Nat) (topic : String)
+private def loadThreadDirective (tp : ThreadPanelState)
     (anchor : String := "newest") (numBefore : Nat := 200) (includeAnchor : Bool := true) (prepend : Bool := false) :
     Directive AppEffects Msg :=
-  let narrow := Api.narrowJson (.topic streamId topic none)
-  runTask "load-thread" ((Api.fetchMessages narrow anchor numBefore 0 includeAnchor).bind
-    fun r => .pure (.threadLoaded streamId topic prepend r))
+  let narrow := Api.narrowJson (.topic tp.streamId tp.topic none)
+  runTask "load-thread" ((fetchHistory narrow anchor numBefore 0 includeAnchor).bind
+    fun r => .pure (.threadLoaded tp.panelId tp.historyRequestGen prepend r))
 
-private def loadThreadRootDirective (streamId : Nat) (topic : String) : Directive AppEffects Msg :=
-  let narrow := Api.narrowJson (.topic streamId topic none)
+private def loadThreadRootDirective (tp : ThreadPanelState) : Directive AppEffects Msg :=
+  let narrow := Api.narrowJson (.topic tp.streamId tp.topic none)
   runTask "load-thread-root" ((Api.fetchMessages narrow "oldest" 0 1 true).bind
-    fun r => .pure (.threadRootLoaded streamId topic r))
+    fun r => .pure (.threadRootLoaded tp.panelId tp.historyRequestGen r))
 
-private def markRouteReadDirective (model : Model) (msgs : Array LipWeb.Message) : List (Directive AppEffects Msg) :=
-  let unread : Array LipWeb.Message := match model.route with
-    | .channel _ _ =>
-      -- Slack mode: opening a channel marks general-chat (`subject == ""`) messages read, not thread replies
-      msgs.filter fun (m : LipWeb.Message) => m.subject.isEmpty && model.unreadIds.contains m.id
-    | .topic _ _ _ | .dm _ =>
-      msgs.filter fun (m : LipWeb.Message) => model.unreadIds.contains m.id
-    | _ => #[]
-  let ids := unread.map LipWeb.Message.id
-  if ids.isEmpty || model.csrfToken.isEmpty then []
-  else [runTask "mark-read" ((Api.updateMessageFlags model.csrfToken ids "read" "add").bind
-    fun r => .pure (.apiDone none r))]
+private def initialHistory (model : Model) : List (Directive AppEffects Msg) :=
+  initialFeed model ++ model.threadPanel.toList.map (fun tp => loadThreadDirective tp)
+
+private def isPausedByThread (model : Model) (m : LipWeb.Message) : Bool :=
+  model.threadPanel.any fun tp => tp.markReadPaused &&
+    State.conversation model m == some (.topic tp.streamId (model.topicKey tp.topic))
+
+-- The runtime replaces a task with the same key. Only identical batches
+-- can safely replace one another. Return the IDs so the other view can defer.
+private def markReadDirective (model : Model) (name : String) (msgs : Array LipWeb.Message) :
+    Array Nat × List (Directive AppEffects Msg) :=
+  let eligible := msgs.filter fun m => State.isUnreadFor model m && !State.isReadSuppressed model m.id
+  let ids := Util.sortDedupNat (eligible.map (·.id))
+  if ids.isEmpty || model.csrfToken.isEmpty then (#[], []) else
+  let key := name ++ ":" ++ String.intercalate "," (ids.toList.map toString)
+  (ids, [runTask key ((Api.updateMessageFlags model.csrfToken ids "read" "add").bind
+    fun r => .pure (.apiDone none r))])
+
+private def markRouteReadDirective (model : Model) (msgs : Array LipWeb.Message) :
+    Array Nat × List (Directive AppEffects Msg) :=
+  let eligible (m : LipWeb.Message) := match model.route with
+    | .channel .. => model.isEmptyTopic m.subject
+    | .topic .. | .dm _ => true
+    | _ => false
+  markReadDirective model "mark-read" (msgs.filter fun m => eligible m && !isPausedByThread model m)
 
 private def markThreadReadDirective (model : Model) (tp : ThreadPanelState) (msgs : Array LipWeb.Message) :
-    List (Directive AppEffects Msg) :=
-  if tp.markReadPaused || model.csrfToken.isEmpty then []
-  else
-    let ids := (msgs.filter fun m => model.unreadIds.contains m.id).map (·.id)
-    if ids.isEmpty then []
-    else [runTask "mark-thread-read" ((Api.updateMessageFlags model.csrfToken ids "read" "add").bind
-      fun r => .pure (.apiDone none r))]
+    Array Nat × List (Directive AppEffects Msg) :=
+  if tp.markReadPaused then (#[], []) else markReadDirective model "mark-thread-read" msgs
+
+private def rememberFeedReads (model : Model) (ids : Array Nat) : Model :=
+  if model.feedLoading && !ids.isEmpty then
+    { model with feedHandledReadIds := Util.sortDedupNat (model.feedHandledReadIds ++ ids) }
+  else model
+
+private def rememberThreadReads (tp : ThreadPanelState) (ids : Array Nat) : ThreadPanelState :=
+  if (tp.loading || tp.loadingEarlier || tp.loadingRoot) && !ids.isEmpty then
+    { tp with handledReadIds := Util.sortDedupNat (tp.handledReadIds ++ ids) }
+  else tp
+
+private def finishThreadPage (model : Model) (tp : ThreadPanelState) (page : Array LipWeb.Message) :
+    Model × List (Directive AppEffects Msg) :=
+  let (ids, reads) := markThreadReadDirective model tp (page.filter (!tp.handledReadIds.contains ·.id))
+  -- The initial page and its root lookup share the same outstanding reads.
+  let tp := if tp.loadingRoot then rememberThreadReads tp ids else { tp with handledReadIds := #[] }
+  (rememberFeedReads { model with threadPanel := some tp } ids, reads)
 
 private def navigateTo (model : Model) (route : ViewRoute) (updateHash : Bool := true)
     (keepNewMessage : Bool := false) : Step AppEffects Model Msg Unit :=
@@ -94,19 +216,15 @@ private def navigateTo (model : Model) (route : ViewRoute) (updateHash : Bool :=
     | .saved => .saved
     | .drafts => .drafts
     | _ => model.railTab
-  let shouldLoad := match route with
-    | .channel _ _ | .topic _ _ _ | .dm _ | .mentions | .saved | .search _ => true
-    | _ => false
   let next : Model := {
-    model with
-    route
+    State.resetFeed model route with
+    suppressedReadIds := if route == model.route then model.suppressedReadIds else #[]
+    -- Only DMs have a stable conversation across cache reads.
+    nearPreview := match route with
+      | .near id => ((State.findMessage model id).filter (·.msgType == "private")).bind (State.conversation model)
+      | _ => none
     railTab
     mobileShowSidebar := false
-    feedLoading := shouldLoad
-    feedError := ""
-    feedMessageIds := #[]
-    feedFoundOldest := true
-    feedFoundNewest := true
     composerError := ""
     composerPreview := none
     openActionMenu := none
@@ -119,15 +237,17 @@ private def navigateTo (model : Model) (route : ViewRoute) (updateHash : Bool :=
   let hashDir := if updateHash then
     [runTask "set-hash" (taskUnit (Api.hostSetHash (Util.routeHash route next.channels) false))]
   else []
-  let feedDirs := match route with
-    | .channel _ (some nearId) => loadFeedDirective route (toString nearId) 100 100 true false
-    | .topic _ _ (some nearId) => loadFeedDirective route (toString nearId) 100 100 true false
-    | _ => loadFeedDirective route "newest" 200 0 true false
-  let dmDirs := if railTab == .dms then loadDmPreviewsDirective next else []
+  let feedDirs := initialFeed next
   let oauthDirs := match route with
     | .settings => [runTask "oauth-status" (Api.fetchOAuthStatus.bind fun r => .pure (.oauthStatusLoaded r))]
     | _ => []
-  { state := next, plan := ⟨hashDir ++ feedDirs ++ dmDirs ++ oauthDirs⟩ }
+  let step : Step AppEffects Model Msg Unit := { state := next, plan := ⟨hashDir ++ feedDirs ++ oauthDirs⟩ }
+  if railTab == .dms then withDmPreviews step else step
+
+private def addNewMessageRecipient (model : Model) (userId : Nat) : Step AppEffects Model Msg Unit :=
+  let recips := Util.normalizeDmIds model.selfUserId (model.newMessageRecipients.push userId)
+  let next := { model with newMessageRecipients := recips, newMessageInput := replaceText model.newMessageInput "" }
+  navigateTo next (.dm recips) true (keepNewMessage := true)
 
 private def hashSubscription : Subscription AppEffects Msg :=
   Api.liftEvents <| Web.Wasm.Window.hashChanges .hashChanged (fun _ => .noop)
@@ -145,8 +265,8 @@ def activate (_ : Unit) (_ : Model) : Plan AppEffects Msg :=
 
 private def openThreadPanel (model : Model) (streamId : Nat) (topic : String) (rootId : Option Nat) :
     Step AppEffects Model Msg Unit :=
-  let cached := (model.messages.filter fun m =>
-    m.msgType == "stream" && m.streamId == some streamId && m.subject.toLower == topic.toLower)
+  let owner := Conversation.topic streamId (model.topicKey topic)
+  let cached := (model.messages.filter fun m => State.conversation model m == some owner)
     |>.qsort (·.id < ·.id)
   let tp : ThreadPanelState := {
     panelId := model.localSeq + 1
@@ -154,6 +274,7 @@ private def openThreadPanel (model : Model) (streamId : Nat) (topic : String) (r
     topic
     rootMessageId := rootId.or (cached[0]?.map (·.id))
     messages := cached
+    panelReturnRev := State.panelRowRevs model cached
     loading := true
     foundOldest := true
   }
@@ -166,7 +287,7 @@ private def openThreadPanel (model : Model) (streamId : Nat) (topic : String) (r
   }
   { state := next
     plan := ⟨[
-      loadThreadDirective streamId topic "newest" 200 true false,
+      loadThreadDirective tp,
       runTask "focus-thread" (taskUnit (Api.hostFocus "#thread-compose-input"))
     ]⟩ }
 
@@ -223,6 +344,44 @@ private def confirmSubmission (model : Model) (submitted : ComposerSubmission) :
         newMessageRecipients := #[]
         newMessageInput := replaceText model.newMessageInput "" }
 
+-- Commit each successful link to the original draft before starting the next
+-- file. The cancellation message owns exactly the same outstanding handles.
+private def uploadNext (model : Model) (target : ComposerSubmission) (files : List Forms.File) :
+    Step AppEffects Model Msg Unit :=
+  match files with
+  | [] => .stay model
+  | file :: _ =>
+    let seq := model.localSeq + 1
+    let finish := fun result => Msg.uploadDone target result files
+    { state := { model with localSeq := seq }
+      plan := .single (.start ⟨s!"upload-{seq}"⟩ {
+        task := finish <$> Api.uploadSingleFile model.csrfToken file seq
+        cancelled := some (finish (.error (.message "Upload cancelled"))) }) }
+
+-- Both input and change observe the same selection and retain the same handles.
+private def startUploads (model : Model) (target : ComposerSubmission) (files : List Forms.File) :
+    Step AppEffects Model Msg Unit :=
+  let fresh := files.filter fun f => !f.handle.any model.uploading.contains
+  uploadNext { model with uploading := fresh.filterMap (·.handle) ++ model.uploading } target fresh
+
+private def releaseDirective (seq : Nat) (files : List Forms.File) : Directive AppEffects Msg :=
+  runTask s!"release-files-{seq}" (taskUnit (Api.releaseFiles files))
+
+private def uploadResult (model : Model) (target : ComposerSubmission) (result : Except ApiFailure String) :
+    Model :=
+  if let some tp := model.threadPanel.filter fun tp =>
+      target.panelId == some tp.panelId && (threadSubmission tp).route == target.route then
+    let tp := match result with
+      | .ok md => { tp with composer := appendText tp.composer md "\n" }
+      | .error err => { tp with error := Api.failureText err }
+    { model with threadPanel := some tp }
+  else match result with
+    | .ok md => model.setComposerAt target.route (appendText (model.composerAt target.route) md "\n")
+    | .error err =>
+      if target.panelId.isNone && model.composerRoute == target.route then
+        { model with composerError := Api.failureText err }
+      else { model with statusBanner := some (Api.failureText err) }
+
 def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Unit :=
   match msg with
   | .noop => .stay model
@@ -241,9 +400,8 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
        runTask "presence-ping" ((Api.sendPresence next.csrfToken "active").bind fun r => .pure (.presenceDone r)),
        runTask "presence-timer" ((Api.sleepMs 60000).bind fun _ => .pure .presenceTick)] ++
       startPollDirective next ++
-      loadFeedDirective next.route "newest" 200 0 true false ++
-      loadDmPreviewsDirective next
-    { state := next, plan := ⟨dirs⟩ }
+      initialHistory next
+    withDmPreviews { state := next, plan := ⟨dirs⟩ }
 
   | .reRegisterDone (.error err) =>
     match err with
@@ -253,58 +411,64 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
         plan := .single (runTask "poll-retry" ((Api.sleepMs 3000).bind fun _ => .pure .pollRetryTick)) }
 
   | .reRegisterDone (.ok data) =>
-    let next : Model := {
-      model with
-      queueId := data.queueId
-      lastEventId := data.lastEventId
-      pollingActive := true
-      users := data.users
-      channels := data.channels
-      presence := data.presence
-      statuses := data.statuses
-      recentDms := data.recentDms
-      unreadIds := data.unreadIds
-      unreadStreamEntries := data.unreadStreamEntries
-      unreadDmEntries := data.unreadDmEntries
-      unreadMentionIds := data.unreadMentionIds
-      starredIds := data.starredIds
-      drafts := data.drafts
-      scheduledMessages := data.scheduledMessages
-      reminders := data.reminders
-      statusBanner := none
-    }
-    { state := next, plan := ⟨startPollDirective next ++ loadFeedDirective next.route⟩ }
+    let next := { State.installRegistration model data with pollingActive := true, statusBanner := none }
+    withDmPreviews { state := next, plan := ⟨startPollDirective next ++ initialHistory next⟩ }
 
   | .pollDone (.error err) =>
     match err with
     | .unauthorized => handleFailure model .unauthorized
-    | .badEventQueue => handleFailure model .badEventQueue
+    | .badEventQueue | .payloadLimit => handleFailure model .badEventQueue
     | .message _ =>
       { state := { model with pollingActive := false }
         plan := .single (runTask "poll-retry" ((Api.sleepMs 2500).bind fun _ => .pure .pollRetryTick)) }
 
   | .pollDone (.ok events) =>
-    let prevCount := model.feedMessageIds.size
-    let prevThreadCount := (model.threadPanel.map (·.messages.size)).getD 0
+    let priorIds := Std.HashSet.ofArray model.feedMessageIds
     let next := State.applyEvents model events
-    let feedDirs :=
-      if next.feedMessageIds.size > prevCount then
-        let newMsgs := (next.feedMessageIds.extract prevCount next.feedMessageIds.size).filterMap (State.findMessage next)
-        [runTask "scroll-feed" (taskUnit (Api.hostScrollToBottom "#message_feed_container"))] ++
-          markRouteReadDirective next newMsgs
-      else []
-    let threadDirs := match next.threadPanel with
-      | some tp =>
-        if tp.messages.size > prevThreadCount then
-          [runTask "scroll-thread" (taskUnit (Api.hostScrollToBottom "#slack-thread-messages"))] ++
-            markThreadReadDirective next tp tp.messages
+    -- applyEvent already reset each history at the move and kept later events in this poll.
+    let reloadDirs := match model.threadPanel, next.threadPanel with
+      | some old, some tp => if old.historyRequestGen != tp.historyRequestGen then [loadThreadDirective tp] else []
+      | _, _ => []
+    let reloadFeed := next.historyRequestGen != model.historyRequestGen
+    -- History can reveal a destination before the queue transfers its unread.
+    let feedArrivals := if reloadFeed then #[] else next.feedMessageIds.filterMap fun id => do
+      let added := !priorIds.contains id
+      guard (added || model.unreadRev[id]? != next.unreadRev[id]?)
+      guard (!model.feedHandledReadIds.contains id)
+      let m ← State.findMessage next id
+      guard (State.messageMatchesRoute next m && (added || !State.isUnreadFor model m))
+      return m
+    let (feedReadIds, reads) := markRouteReadDirective next feedArrivals
+    let feedDirs := if reloadFeed then initialFeed next else
+      let scroll := if next.feedFoundNewest && next.feedMessageIds.any (!priorIds.contains ·) then
+          [runTask "scroll-feed" (taskUnit (Api.hostScrollToBottom "#message_feed_container"))]
         else []
-      | none => []
+      scroll ++ reads
+    let (threadReadIds, threadDirs) : Array Nat × List (Directive AppEffects Msg) := match next.threadPanel with
+      | some tp =>
+        let previous := (model.threadPanel.map ThreadPanelState.messages).getD #[]
+        let scroll := if tp.messages.size > previous.size then
+            [runTask "scroll-thread" (taskUnit (Api.hostScrollToBottom "#slack-thread-messages"))]
+          else []
+        let prior := Std.HashSet.ofArray (previous.map LipWeb.Message.id)
+        let arrivals := tp.messages.filter fun (m : LipWeb.Message) =>
+          let added := !prior.contains m.id
+          (added || model.unreadRev[m.id]? != next.unreadRev[m.id]?) &&
+            !tp.handledReadIds.contains m.id && next.unreadIds.contains m.id && (added || !State.isUnreadFor model m)
+        let (threadReadIds, reads) := markThreadReadDirective next tp (arrivals.filter (!feedReadIds.contains ·.id))
+        (threadReadIds, scroll ++ reads)
+      | none => (#[], [])
+    -- A candidate rejected by the unread ownership check may become eligible on a later poll.
+    let handled := feedReadIds ++ threadReadIds
+    let next := rememberFeedReads next handled
+    let next := { next with threadPanel := next.threadPanel.map (rememberThreadReads · handled) }
     let themeDirs :=
       if next.colorScheme != model.colorScheme then
         [runTask "apply-theme" (taskUnit (Api.hostApplyColorScheme next.colorScheme))]
       else []
-    { state := next, plan := ⟨startPollDirective next ++ feedDirs ++ threadDirs ++ themeDirs⟩ }
+    let step : Step AppEffects Model Msg Unit :=
+      { state := next, plan := ⟨startPollDirective next ++ feedDirs ++ reloadDirs ++ threadDirs ++ themeDirs⟩ }
+    if !next.savedInFlight && !next.pendingStars.isEmpty then savedBatch step else step
 
   | .pollRetryTick =>
     if !model.bootstrapped then .stay model
@@ -337,7 +501,7 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
   | .hashChanged rawHash =>
     if !model.bootstrapped then .stay model
     else
-      match Util.parseHash rawHash with
+      match Util.parseHash rawHash model.selfUserId with
       | none =>
         let defRoute := State.defaultRoute model
         if defRoute == model.route then .stay model else navigateTo model defRoute true
@@ -360,17 +524,14 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
     | .dms =>
       if model.mobileShowSidebar then
         let next := { model with railTab := .dms, mobileSearchOpen := false }
-        { state := next, plan := ⟨loadDmPreviewsDirective next⟩ }
+        withDmPreviews (.stay next)
       else
         let next := { model with railTab := .dms, mobileShowSidebar := false }
         match model.recentDms[0]? with
-        | some recent =>
-          let step := navigateTo next (.dm recent.userIds) true
-          { step with plan := ⟨step.plan.directives ++ loadDmPreviewsDirective step.state⟩ }
+        | some recent => navigateTo next (.dm recent.userIds) true
         | none =>
           -- Open DM sidebar + New Message if no DMs yet
-          { state := { next with newMessageActive := true, newMessageRecipients := #[] }
-            plan := ⟨loadDmPreviewsDirective next⟩ }
+          .stay { next with newMessageActive := true, newMessageRecipients := #[] }
     | .mentions => navigateTo { model with railTab := .mentions } .mentions true
     | .saved => navigateTo { model with railTab := .saved } .saved true
     | .drafts => navigateTo { model with railTab := .drafts } .drafts true
@@ -424,52 +585,139 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
     | .search _ => navigateTo cleared (State.defaultRoute cleared) true
     | _ => .stay cleared
 
-  | .feedLoaded route prepend result =>
-    if route != model.route then .stay model
+  | .feedLoaded epoch gen route result =>
+    if epoch != model.queueEpoch || gen != model.historyRequestGen || route != model.route ||
+        !model.feedLoading then .stay model
     else match result with
     | .error err =>
       match err with
       | .unauthorized => handleFailure model .unauthorized
-      | _ => .stay { model with feedLoading := false, feedError := Api.failureText err }
-    | .ok resp =>
-      let messages := State.mergeMessages model.messages resp.messages
-      let incomingIds := (resp.messages.qsort (·.id < ·.id)).map (·.id)
-      let feedMessageIds :=
-        if prepend then
-          let combined := incomingIds ++ model.feedMessageIds.filter (fun id => !incomingIds.contains id)
-          combined
-        else incomingIds
-      let next : Model := {
-        model with
-        messages
-        feedMessageIds
-        feedLoading := false
-        feedError := ""
-        feedFoundOldest := resp.foundOldest
-        feedFoundNewest := if prepend then model.feedFoundNewest else resp.foundNewest
-      }
-      let scrollDir := if !prepend then [runTask "scroll-feed" (taskUnit (Api.hostScrollToBottom "#message_feed_container"))] else []
-      let readDir := markRouteReadDirective next resp.messages
-      { state := next, plan := ⟨scrollDir ++ readDir⟩ }
+      | _ =>
+        let feedError := if model.feedError.isEmpty then Api.failureText err else model.feedError
+        .stay { model with
+          feedLoad := .idle, nearPreview := none, outsideAnchor := none
+          feedChanges := #[], feedHandledReadIds := #[], feedError }
+    | .ok resp => Id.run do
+      let initial := model.feedLoad == .initial
+      let replay := State.reconcileHistory model route resp model.feedChanges
+      let omitted := route.anchor?.filter fun id =>
+        initial && !resp.foundAnchor && !resp.messages.any (·.id == id)
+      let accepted := match omitted with
+        | some id => State.recordMissingAnchor replay.cache id resp.snapshotRev
+        | none => replay.cache
+      if accepted.historyRequestGen != model.historyRequestGen then
+        return withFeedReload model (.stay accepted)
+      -- A "with" narrow resolves the center afresh on each request. Never
+      -- join pages from two different conversations.
+      let mut nearConversation := model.nearConversation
+      if let .near id := route then
+        let center := (State.findMessage accepted id).bind (State.conversation accepted)
+        let mismatch := if initial then
+            center != ((resp.messages.find? (·.id == id)).bind (State.conversation model))
+          else resp.messages.any fun m =>
+            nearConversation.isNone || State.conversation model m != nearConversation
+        if mismatch then
+          let preview := if initial then center else none
+          let next := { State.resetFeed model route preview with feedError := model.feedError }
+          return { state := next, plan := ⟨initialFeed next⟩ }
+        if initial then nearConversation := center
+      let lo := resp.messages[0]?.map (·.id)
+      let hi := resp.messages.back?.map (·.id)
+      let visible := if initial then {} else Std.HashSet.ofArray model.feedMessageIds
+      let current : Model := { accepted with
+        nearConversation, nearPreview := none, feedLoad := .idle
+        feedSnapshotRev := if initial then resp.snapshotRev else model.feedSnapshotRev
+        olderSnapshots := if model.feedLoad == .older then
+            (model.feedHistoryAnchor.getD 0, resp.snapshotRev) :: model.olderSnapshots else model.olderSnapshots
+        newerSnapshots := if model.feedLoad == .newer then
+            (model.newestHistoryAnchor.getD 0, resp.snapshotRev) :: model.newerSnapshots else model.newerSnapshots
+        outsideAnchor := none, feedChanges := #[], feedHandledReadIds := #[]
+        feedHistoryAnchor := if model.feedLoad == FeedLoad.newer then model.feedHistoryAnchor else lo.or model.feedHistoryAnchor
+        newestHistoryAnchor := if model.feedLoad == FeedLoad.older then model.newestHistoryAnchor else hi.or model.newestHistoryAnchor
+        feedFoundOldest := if model.feedLoad == FeedLoad.newer then model.feedFoundOldest else resp.foundOldest
+        feedFoundNewest := if model.feedLoad == FeedLoad.older then model.feedFoundNewest else resp.foundNewest }
+      -- Re-evaluate live rows in the range newly covered by this page.
+      let prior := if initial then #[] else accepted.feedMessageIds.filter fun id =>
+        State.inFeedWindow model id || !State.inFeedWindow current id
+      let ids := replay.feedMessages.map (·.id)
+      let (current, page) : Model × Array LipWeb.Message := match route with
+        | .search _ => ({ current with feedMessageIds := Util.sortDedupNat (prior ++ ids) }, replay.feedMessages)
+        | _ =>
+          -- Outside the server bounds the page establishes no absence, even
+          -- for events older than its snapshot. Recheck the current rows.
+          let live := (model.feedChanges.flatMap (State.liveFeedIds current)).filter (!State.inFeedWindow current ·)
+          let ids := ids.filter (State.inFeedWindow current) ++ live
+          let overlap := current.messages.filter fun (m : LipWeb.Message) =>
+            (current.hasLiveStar m.id ||
+              (current.messageRev.getD m.id 0 > current.feedRevAt m.id && State.inFeedWindow current m.id)) &&
+              State.messageMatchesRoute current m
+          State.reconcileFeed { current with feedMessageIds := prior } (Util.sortDedupNat (ids ++ overlap.map LipWeb.Message.id))
+      let current := match route, page.back? with
+        | .dm _, some latest | .near _, some latest => State.updateRecentDms current latest
+        | _, _ => current
+      let next := { current with
+        feedError := if route.anchor?.any (!current.feedMessageIds.contains ·) then State.unavailableAnchorError else "" }
+      let scrollDir := if model.feedLoad != FeedLoad.initial then [] else
+        let scroll := match route.anchor? with
+          | some id => Api.hostFocus s!"#message_feed_container [data-message-id='{id}']"
+          | none => Api.hostScrollToBottom "#message_feed_container"
+        [runTask "scroll-feed" (taskUnit scroll)]
+      let arrivals := page.filter fun m => !visible.contains m.id && !model.feedHandledReadIds.contains m.id
+      let (ids, readDir) := markRouteReadDirective next arrivals
+      let next := { next with threadPanel := next.threadPanel.map (rememberThreadReads · ids) }
+      return { state := next, plan := ⟨scrollDir ++ readDir⟩ }
 
-  | .loadOlderFeed =>
-    if model.feedLoading || model.feedFoundOldest then .stay model
-    else match model.feedMessageIds[0]? with
+  | .loadOlderFeed => paginateFeed model false
+  | .loadNewerHistory => paginateFeed model true
+
+  | .dmPreviewsLoaded epoch gen rest result =>
+    if epoch != model.queueEpoch || gen != model.previewGen then .stay model
+    else match model.dmPreviewChanges with
     | none => .stay model
-    | some oldestId =>
-      { state := { model with feedLoading := true }
-        plan := ⟨loadFeedDirective model.route (toString oldestId) 200 0 false true⟩ }
+    | some changes =>
+      let next := match result with
+        | .ok resp =>
+          let messages := resp.messages.filter fun m =>
+            m.msgType == "private" && model.recentDms.any (·.maxMessageId == m.id)
+          (State.acceptBackgroundHistory model (.dm #[]) { resp with messages } changes).1
+        | .error _ => model
+      withFeedReload model <| if rest.isEmpty then .stay { next with dmPreviewChanges := none }
+        else previewBatch (.stay next) rest
 
-  | .dmPreviewsLoaded (.ok msgs) =>
-    let merged := State.mergeMessages model.messages msgs
-    let dmPreviews := msgs.foldl (init := model.dmPreviews) fun acc m =>
-      (acc.filter (·.1 != m.id)).push (m.id, m)
-    .stay { model with messages := merged, dmPreviews }
-
-  | .dmPreviewsLoaded (.error _) => .stay model
+  | .savedMessagesLoaded epoch gen batch result =>
+    -- History can satisfy the pending stars before a newer lookup arrives.
+    if epoch != model.queueEpoch || gen != model.savedGen || model.route != .saved then .stay model else
+    let model := { model with savedInFlight := false }
+    let unfinished := batchRemaining batch.toList result
+    let next := match result with
+      | .ok resp =>
+        let messages := resp.messages.filter (fun (m : LipWeb.Message) => batch.contains m.id)
+        let model := State.confirmSavedStars model messages resp.snapshotRev
+        let next := (State.acceptBackgroundHistory model .saved { resp with messages } model.savedChanges).1
+        let omitted := batch.filter fun id => !unfinished.contains id && !messages.any (·.id == id)
+        if omitted.isEmpty then next else
+        let affected := omitted.filter next.feedMessageIds.contains
+        let next := omitted.foldl (fun m id => State.recordGlobalAbsence m id resp.snapshotRev) next
+        (State.reconcileFeed next affected).1
+      | .error _ => model
+    let remaining := next.pendingStars.filter fun req =>
+      !batch.contains req.id || unfinished.contains req.id ||
+        result.toOption.any (·.snapshotRev < req.requiredRev)
+    let progress := result.isOk && batch.any (fun id => !remaining.any (·.id == id))
+    let savedBatchLimit :=
+      if remaining.isEmpty then messageIdBatchSize
+      else if result.isOk && unfinished.isEmpty then model.savedBatchLimit
+      else max 1 (min model.savedBatchLimit (batch.size / 2))
+    let next := { next with pendingStars := remaining, savedBatchLimit }
+    let step := match result with
+      | .error err => if remaining.isEmpty then .stay next else handleFailure next err
+      | .ok _ => .stay next
+    savedBatch step (retry := if progress then #[] else batch)
 
   | .composerInput input =>
-    .stay { model.setComposer (Forms.reduce {} model.composer input) with composerError := "" }
+    let editor := Forms.reduce {} model.composer input
+    let changed := editingText editor != editingText model.composer
+    .stay { model.setComposer editor with composerError := if changed then "" else model.composerError }
 
   | .composerFormat kind =>
     let nextText := Util.applyMarkdownFormat kind (editingText model.composer)
@@ -522,41 +770,31 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
   | .composerFilesInput input =>
     let nextFiles := Forms.reduce {} model.composerFileInput input
     match nextFiles.snapshot.draft with
-    | .files files =>
-      if files.isEmpty then .stay { model with composerFileInput := nextFiles }
-      else
-        let seq := model.localSeq + 1
-        let target := mainSubmission model
-        { state := { model with composerFileInput := clearFiles nextFiles, uploading := true, localSeq := seq, composerError := "" }
-          plan := .single (runTask "upload-main" ((Api.uploadFiles model.csrfToken files seq).bind fun r => .pure (.uploadDone target r))) }
+    | .files (files@(_ :: _)) =>
+      startUploads { model with composerFileInput := clearFiles nextFiles, composerError := "" }
+        (mainSubmission model) files
     | _ => .stay { model with composerFileInput := nextFiles }
 
   | .threadFilesInput input =>
-    match model.threadPanel with
-    | none => .stay model
-    | some tp =>
-      let nextFiles := Forms.reduce {} tp.fileInput input
-      match nextFiles.snapshot.draft with
-      | .files files =>
-        if files.isEmpty then .stay { model with threadPanel := some { tp with fileInput := nextFiles } }
-        else
-          let seq := model.localSeq + 1
-          let target := threadSubmission tp
-          { state := { model with threadPanel := some { tp with fileInput := clearFiles nextFiles, error := "" }, uploading := true, localSeq := seq }
-            plan := .single (runTask "upload-thread" ((Api.uploadFiles model.csrfToken files seq).bind fun r => .pure (.uploadDone target r))) }
-      | _ => .stay { model with threadPanel := some { tp with fileInput := nextFiles } }
+    let nextFiles := Forms.reduce {} (model.threadPanel.map (·.fileInput) |>.getD filesEditing) input
+    match nextFiles.snapshot.draft, model.threadPanel with
+    | .files (files@(_ :: _)), some tp =>
+      let tp := { tp with fileInput := clearFiles nextFiles, error := "" }
+      startUploads { model with threadPanel := some tp } (threadSubmission tp) files
+    | .files (files@(_ :: _)), none =>
+      let seq := model.localSeq + 1
+      let fresh := files.filter fun f => !f.handle.any model.uploading.contains
+      { state := { model with localSeq := seq }, plan := .single (releaseDirective seq fresh) }
+    | _, _ => .stay { model with threadPanel := model.threadPanel.map fun tp => { tp with fileInput := nextFiles } }
 
-  | .uploadDone target result =>
-    let model := { model with uploading := false }
-    if let some id := target.panelId then
-      .stay { model with threadPanel := model.threadPanel.map fun tp =>
-        if tp.panelId != id || (threadSubmission tp).route != target.route then tp
-        else match result with
-          | .ok md => { tp with composer := appendText tp.composer md "\n" }
-          | .error err => { tp with error := Api.failureText err } }
-    else match result with
-      | .ok md => .stay (model.setComposerAt target.route (appendText (model.composerAt target.route) md "\n"))
-      | .error err => .stay { model with composerError := Api.failureText err }
+  | .uploadDone target result files =>
+    let seq := model.localSeq + 1
+    let (release, remaining) := if result.isOk then (files.take 1, files.drop 1) else (files, [])
+    let handles := release.filterMap (·.handle)
+    let uploading := model.uploading.filter (!handles.contains ·)
+    let model := uploadResult { model with localSeq := seq, uploading } target result
+    let next := uploadNext model target remaining
+    { next with plan := .single (releaseDirective seq release) ++ next.plan }
 
   | .sendMainMessage =>
     let submitted := mainSubmission model
@@ -627,20 +865,14 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
     | some (State.NewMsgSuggestion.channel ch) =>
       let cleared := { model with newMessageActive := false, newMessageRecipients := #[], newMessageInput := replaceText model.newMessageInput "" }
       navigateTo cleared (.channel ch.id none) true
-    | some (State.NewMsgSuggestion.user u) =>
-      let recips := Util.sortDedupNat (model.newMessageRecipients.push u.id)
-      let next := { model with newMessageRecipients := recips, newMessageInput := replaceText model.newMessageInput "" }
-      navigateTo next (.dm recips) true (keepNewMessage := true)
+    | some (State.NewMsgSuggestion.user u) => addNewMessageRecipient model u.id
     | none => .stay model
 
   | .pickNewMessageChannel streamId =>
     let cleared := { model with newMessageActive := false, newMessageRecipients := #[], newMessageInput := replaceText model.newMessageInput "" }
     navigateTo cleared (.channel streamId none) true
 
-  | .addNewMessageRecipient userId =>
-    let recips := Util.sortDedupNat (model.newMessageRecipients.push userId)
-    let next := { model with newMessageRecipients := recips, newMessageInput := replaceText model.newMessageInput "" }
-    navigateTo next (.dm recips) true (keepNewMessage := true)
+  | .addNewMessageRecipient userId => addNewMessageRecipient model userId
 
   | .removeNewMessageRecipient userId =>
     let recips := model.newMessageRecipients.filter (· != userId)
@@ -657,7 +889,7 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
       else match m.streamId with
       | none => .stay model
       | some sid =>
-        if !m.subject.isEmpty then
+        if !model.isEmptyTopic m.subject then
           openThreadPanel model sid m.subject (some m.id)
         else
           -- General chat message: fetch existing topics, generate unique topic, PATCH message, open thread!
@@ -665,24 +897,42 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
             plan := .single (runTask "thread-topics" ((Api.fetchChannelTopics sid).bind
               fun r => .pure (.channelTopicsForThread msgId sid r))) }
 
-  | .channelTopicsForThread msgId streamId result =>
-    let existing := match result with | .ok ts => ts | .error _ => #[]
+  | .channelTopicsForThread _ _ (.error err) => handleFailure model err
+
+  | .channelTopicsForThread msgId streamId (.ok existing) =>
     match State.findMessage model msgId with
     | none => .stay model
     | some m =>
-      let newTopic := Util.generateThreadTopic m.content m.senderFullName existing
-      { state := model
-        plan := .single (runTask "start-thread-move"
-          ((Api.moveMessage model.csrfToken msgId none newTopic "change_one").bind
-            fun r => .pure (.threadStarted streamId newTopic msgId r))) }
+      if m.streamId != some streamId then .stay model
+      else if !model.isEmptyTopic m.subject then openThreadPanel model streamId m.subject (some msgId)
+      else
+        let newTopic := Util.generateThreadTopic m.content m.senderFullName existing model.emptyTopicDisplayName
+        { state := model
+          plan := .single (runTask "start-thread-move"
+            ((Api.moveMessage model.csrfToken msgId none newTopic "change_one").bind
+              fun r => .pure (.threadStarted model.queueEpoch streamId newTopic msgId r))) }
 
-  | .threadStarted streamId topic msgId (.ok _) =>
-    -- Optimistically update message subject locally so thread panel immediately sees root
-    let messages := model.messages.map fun m =>
-      if m.id == msgId then { m with subject := topic } else m
-    openThreadPanel { model with messages } streamId topic (some msgId)
+  | .threadStarted epoch fallbackStreamId topic msgId (.ok (rev, ackStreamId)) => Id.run do
+    if epoch != model.queueEpoch then return .stay model
+    let canOpen := ackStreamId.filter fun sid => State.canOpenThreadAt model msgId sid topic rev
+    let before := model
+    let model := State.startThread model msgId fallbackStreamId topic rev ackStreamId
+    let target := match State.findMessage model msgId with
+      | some root =>
+        if root.msgType != "stream" || model.isEmptyTopic root.subject then none
+        else root.streamId.map (·, root.subject)
+      | none => canOpen.map (·, topic)
+    let some (sid, topic) := target | return withFeedReload before (.stay model)
+    -- Either the PATCH or the move event can arrive first. The first one
+    -- that changes the centered conversation owns its reload.
+    let destination := some (Conversation.topic sid (model.topicKey topic))
+    let opened := openThreadPanel model sid topic (some msgId)
+    if model.route != .near msgId || State.nearConversation model msgId == destination then return opened
+    let next := State.resetFeed opened.state model.route destination
+    return { opened with state := next, plan := ⟨opened.plan.directives ++ initialFeed next⟩ }
 
-  | .threadStarted _ _ _ (.error err) => handleFailure model err
+  | .threadStarted epoch _ _ _ (.error err) =>
+    if epoch == model.queueEpoch then handleFailure model err else .stay model
 
   | .openThread streamId topic rootId =>
     openThreadPanel model streamId topic rootId
@@ -690,65 +940,77 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
   | .closeThread =>
     .stay { model with threadPanel := none, openActionMenu := none }
 
-  | .threadLoaded streamId topic prepend result =>
+  | .threadLoaded panelId gen prepend result =>
     match model.threadPanel with
     | none => .stay model
     | some tp =>
-      if tp.streamId != streamId || tp.topic.toLower != topic.toLower then .stay model
+      if tp.panelId != panelId || tp.historyRequestGen != gen ||
+          !(if prepend then tp.loadingEarlier else tp.loading) then .stay model
       else match result with
       | .error err =>
-        .stay { model with threadPanel := some { tp with loading := false, loadingEarlier := false, error := Api.failureText err } }
+        .stay { model with threadPanel := some { tp with
+          loading := false, loadingEarlier := false, historyChanges := #[], handledReadIds := #[], error := Api.failureText err } }
       | .ok resp =>
-        let merged := State.mergeMessages tp.messages resp.messages
-        let allMessages := State.mergeMessages model.messages resp.messages
+        let (accepted, tp, page) := State.acceptThreadHistory model tp resp
+          (complete := !prepend && resp.foundOldest && resp.foundNewest)
         let nextTp : ThreadPanelState := {
           tp with
-          messages := merged
-          rootMessageId := merged[0]?.map (·.id) |>.or tp.rootMessageId
           loading := false
           loadingEarlier := false
+          loadingRoot := !prepend && !resp.foundOldest
+          emptyAtRev := if !prepend && resp.messages.isEmpty && tp.messages.isEmpty then some resp.snapshotRev else none
+          historyAnchor := (resp.messages[0]?.map (·.id)).or tp.historyAnchor
           foundOldest := resp.foundOldest
           error := ""
         }
-        let next := { model with messages := allMessages, threadPanel := some nextTp }
-        let readDirs := markThreadReadDirective next nextTp resp.messages
-        let rootDirs := if !prepend && !resp.foundOldest then [loadThreadRootDirective streamId topic] else []
+        let (next, readDirs) := finishThreadPage accepted nextTp page
+        let rootDirs := if nextTp.loadingRoot then [loadThreadRootDirective nextTp] else []
         let scrollDirs := if !prepend then [runTask "scroll-thread" (taskUnit (Api.hostScrollToBottom "#slack-thread-messages"))] else []
-        { state := next, plan := ⟨readDirs ++ rootDirs ++ scrollDirs⟩ }
+        withFeedReload model { state := next, plan := ⟨readDirs ++ rootDirs ++ scrollDirs⟩ }
 
-  | .threadRootLoaded streamId topic (.ok resp) =>
+  | .threadRootLoaded panelId gen result =>
     match model.threadPanel with
     | none => .stay model
     | some tp =>
-      if tp.streamId != streamId || tp.topic.toLower != topic.toLower then .stay model
-      else
-        let merged := State.mergeMessages tp.messages resp.messages
-        let rootId := resp.messages[0]?.map (·.id) |>.or tp.rootMessageId
-        .stay { model with
-          messages := State.mergeMessages model.messages resp.messages
-          threadPanel := some { tp with messages := merged, rootMessageId := rootId } }
-
-  | .threadRootLoaded _ _ (.error _) => .stay model
+      if !tp.loadingRoot || tp.panelId != panelId || tp.historyRequestGen != gen then .stay model
+      else match result with
+      | .error _ => .stay { model with threadPanel := some { tp with
+          loadingRoot := false, historyChanges := #[], handledReadIds := #[] } }
+      | .ok resp =>
+        let complete := resp.foundOldest && resp.foundNewest
+        let (accepted, tp, page) := State.acceptThreadHistory model tp resp (complete := complete)
+        let tp := { tp with
+          loadingRoot := false
+          foundOldest := tp.foundOldest || complete
+          emptyAtRev := if complete && resp.messages.isEmpty && tp.messages.isEmpty then some resp.snapshotRev else tp.emptyAtRev }
+        let (next, readDirs) := finishThreadPage accepted tp (if complete then page else #[])
+        withFeedReload model { state := next, plan := ⟨readDirs⟩ }
 
   | .loadEarlierThread =>
     match model.threadPanel with
     | none => .stay model
     | some tp =>
-      if tp.loadingEarlier || tp.foundOldest then .stay model
+      if tp.loading || tp.loadingRoot || tp.loadingEarlier || tp.foundOldest then .stay model
       else
-        -- Anchor at oldest loaded reply (index 1 if root pinned separately, else index 0)
-        let anchor? := if tp.messages.size > 1 then tp.messages[1]? else tp.messages[0]?
-        match anchor? with
-        | none => .stay model
-        | some a =>
+        let tp := { tp with historyRequestGen := tp.historyRequestGen + 1 }
+        match tp.historyAnchor with
+        | none =>
+          { state := { model with threadPanel := some { tp with
+              loading := true, prunedMovedIds := #[], panelLeftRev := {}
+              panelReturnRev := State.panelRowRevs model tp.messages
+              emptyAtRev := none, pendingRenameHops := #[] } }
+            plan := .single (loadThreadDirective tp) }
+        | some id =>
           { state := { model with threadPanel := some { tp with loadingEarlier := true } }
-            plan := .single (loadThreadDirective tp.streamId tp.topic (toString a.id) 200 false true) }
+            plan := .single (loadThreadDirective tp (toString id) 200 false true) }
 
   | .threadComposerInput input =>
     match model.threadPanel with
     | none => .stay model
     | some tp =>
-      .stay { model with threadPanel := some { tp with composer := Forms.reduce {} tp.composer input, error := "" } }
+      let composer := Forms.reduce {} tp.composer input
+      let error := if editingText composer == editingText tp.composer then tp.error else ""
+      .stay { model with threadPanel := some { tp with composer, error } }
 
   | .threadComposerFormat kind =>
     match model.threadPanel with
@@ -911,7 +1173,16 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
         let feed := State.feedMessages model
         let tail := (feed.filter (·.id >= msgId)).map (·.id)
         if tail.isEmpty then #[msgId] else tail
-    let nextTp := if inThread then model.threadPanel.map fun tp => { tp with markReadPaused := true } else model.threadPanel
+    let model := State.suppressReads model ids
+    let nextTp := model.threadPanel.map fun tp =>
+      let owner := Conversation.topic tp.streamId (model.topicKey tp.topic)
+      let sameRoute := match model.route with
+        | .topic sid topic _ => owner == .topic sid (model.topicKey topic)
+        | _ => false
+      if inThread || sameRoute || ids.any (fun id => tp.messages.any (·.id == id) ||
+          (State.findMessage model id).bind (State.conversation model) == some owner) then
+        { tp with markReadPaused := true }
+      else tp
     { state := { model with openActionMenu := none, threadPanel := nextTp }
       plan := .single (runTask "mark-unread"
         ((Api.updateMessageFlags model.csrfToken ids "read" "remove").bind
@@ -922,11 +1193,11 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
       | some m =>
         match m.streamId with
         | some sid =>
-          let slug := (State.findChannel model sid).map (fun c => Util.slugify c.name) |>.getD "channel"
-          if m.subject.isEmpty then s!"#narrow/channel/{sid}-{slug}/near/{msgId}"
-          else s!"#narrow/channel/{sid}-{slug}/topic/{Util.urlEncode m.subject}/near/{msgId}"
-        | none => s!"#narrow/dm/{Util.dmKey (Util.dmOtherIds model.selfUserId m.dmUserIds)}"
-      | none => s!"#narrow/id/{msgId}"
+          let route := if model.isEmptyTopic m.subject then ViewRoute.channel sid (some msgId)
+            else .topic sid m.subject (some msgId)
+          Util.routeHash route model.channels
+        | none => Util.routeHash (.near msgId) model.channels
+      | none => Util.routeHash (.near msgId) model.channels
     { state := { model with openActionMenu := none }
       plan := .single (runTask "copy-link" ((Api.hostCopyText link).bind fun ok => .pure (.copiedFeedback ok))) }
 
@@ -967,7 +1238,7 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
       { state := { model with modal := .none }
         plan := .single (runTask s!"move-{msgId}"
           ((Api.moveMessage model.csrfToken msgId (some sid) topicStr mode).bind
-            fun r => .pure (.apiDone (some "Message moved.") r))) }
+            fun r => .pure (.apiDone (some "Message moved.") (r.map fun _ => ())))) }
     | _ => .stay model
 
   | .openDeleteConfirm msgId =>
@@ -1066,8 +1337,8 @@ def update (_ : Unit) (model : Model) (msg : Msg) : Step AppEffects Model Msg Un
     | none => .stay { model with statusBanner := some "This draft has no destination." }
     | some id =>
       let targetRoute : ViewRoute :=
-        if draft.draftType != "stream" then .dm (Util.dmOtherIds model.selfUserId draft.to)
-        else if draft.topic.isEmpty then .channel id else .topic id draft.topic
+        if draft.draftType != "stream" then .dm (Util.normalizeDmIds model.selfUserId draft.to)
+        else if model.isEmptyTopic draft.topic then .channel id else .topic id draft.topic
       let step := navigateTo model targetRoute true
       { step with state := step.state.setComposer (replaceText step.state.composer draft.content) }
 

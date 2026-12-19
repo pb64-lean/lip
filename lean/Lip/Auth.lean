@@ -1,4 +1,5 @@
 import Lip.Store
+import Lip.Channels
 import Lip.Api
 import LipProto.Wire
 import HaclStar.ConstantTime
@@ -86,23 +87,11 @@ def person (user : User) : Json :=
     [("is_system_bot", toJson true)] else []
   (toJson wire).mergeObj (Json.mkObj (extra ++ botFields ++ systemBot))
 
-private def subscribeToDefaultsInTx (db : DbConn) (user : User) : Async Unit := do
-  if user.isGuest then return
-  let realm ← Db.getRealm db
-  if realm.defaultChannelIds.isEmpty then return
-  let channels ← Db.listChannels db
-  for channel in channels do
-    if realm.defaultChannelIds.contains channel.id && !channel.isPrivate && !channel.isArchived &&
-        !channel.subscribers.contains user.id then
-      let notifications := (channel.settings.getObjValAs? Bool "default_push_notifications").toOption.getD false
-      let settings := Json.mkObj (if notifications then [("push_notifications", toJson true)] else [])
-      Db.upsertChannel db { channel with subscribers := channel.subscribers.push user.id }
-      Db.upsertSubscription db {
-        userId := user.id
-        channelId := channel.id
-        historyStartId := realm.nextMessageId
-        settings
-      }
+private def newUserEvents (db : DbConn) (user : User) : Async (Array PendingEvent) := do
+  let event : PendingEvent := {
+    data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "add"), ("person", person user)]
+  }
+  return #[event] ++ (← Channels.subscribeToDefaultsInTx db user)
 
 def addUser (store : Store) (actor : Option Nat) (email fullName password : String)
     (role : Nat := 400) : IO (Except ApiError User) := do
@@ -133,11 +122,7 @@ def addUser (store : Store) (actor : Option Nat) (email fullName password : Stri
       role, joinedAt := now
     }
     Db.upsertUser db user
-    subscribeToDefaultsInTx db user
-    let event : PendingEvent := {
-      data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "add"), ("person", person user)]
-    }
-    return .ok (user, #[event])
+    return .ok (user, ← newUserEvents db user)
 
 def createSession (store : Store) (user : User) : IO (Except ApiError Session) := do
   let token ← randomToken
@@ -196,7 +181,8 @@ private def sanitizeAvatarUrl (url? : Option String) : Option String := do
 4. If `allowSignup` is enabled, provisions a new passwordless account (first user becomes owner). -/
 def findOrProvisionOAuthUser (store : Store) (provider : String)
     (claims : LeanAuth.OAuth.OidcClaims) (policy : OAuthProvisionPolicy := {})
-    (linkSession? : Option String := none) (grant? : Option OAuthGrant := none) :
+    (linkSession? : Option String := none)
+    (makeGrant? : Option (Nat → Option OAuthGrant → IO (Except ApiError OAuthGrant)) := none) :
     IO (Except ApiError User) := do
   let apiKey ← randomToken 16
   let now ← unixSeconds
@@ -293,19 +279,19 @@ def findOrProvisionOAuthUser (store : Store) (provider : String)
     }
     Db.upsertUser db user
     Db.upsertExternalIdentity db link
-    subscribeToDefaultsInTx db user
-    let event : PendingEvent := {
-      data := Json.mkObj [("type", toJson "realm_user"), ("op", toJson "add"), ("person", person user)]
-    }
-    return .ok (user, #[event])
+    return .ok (user, ← newUserEvents db user)
 
   store.withEventTx fun db => do
     match ← resolve db with
     | .error err => return .error err
     | .ok (user, events) =>
-      if let some grant := grant? then
-        -- The encrypted grant is bound to a specific user ID, which may have
-        -- changed since the read used to prepare it (e.g. a concurrent signup).
+      if let some makeGrant := makeGrant? then
+        -- Bind the envelope to the resolved account, under the same writer lock
+        -- as token rotation and revocation.
+        let previous ← Db.getOAuthGrant db provider user.id
+        let grant ← match ← makeGrant user.id previous with
+          | .ok grant => pure grant
+          | .error err => return .error err
         unless grant.userId == user.id && grant.provider == provider &&
             grant.issuer == claims.issuer && grant.subject == claims.subject do
           return .error { status := 409, code := "OAUTH_ACCOUNT_CHANGED", msg := "Account changed. Retry sign-in." }

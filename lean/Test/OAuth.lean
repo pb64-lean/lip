@@ -93,6 +93,7 @@ private structure LoginFixture where
   email : String
   name : String
   verified : Bool := true
+  includeRefresh : Bool := true
   picture? : Option String := none
   nonce : String := ""
 
@@ -167,7 +168,7 @@ private def verifyLinkRoute (http : HttpLean.Client) (base : String) (store : St
 
 private def verifyGrantLifecycle (databaseUrl : String) (store : Store) (svc : OAuthService)
     (alice : User) (nowRef revokeStatus : Std.Mutex Nat)
-    (revocations : Std.Mutex (Array String)) : IO Unit := do
+    (revocations : Std.Mutex (Array String)) (next : Std.Mutex LoginFixture) (fixture : LoginFixture) : IO Unit := do
   -- 2. Encrypted token vault: fresh access token, then auto-refresh after expiry, then revoke
   let .ok tok1 ← svc.getFreshAccessToken store alice.id | throw (IO.userError "getFreshAccessToken 1")
   ensure (tok1 == "at-sub-alice-1") "initial access token returned"
@@ -180,8 +181,12 @@ private def verifyGrantLifecycle (databaseUrl : String) (store : Store) (svc : O
     | .error _ => ""
   ensure (!encryptedCell.isEmpty && !encryptedCell.contains "at-sub-alice-1" && !encryptedCell.contains "rt-sub-alice")
     "tokens encrypted at rest in PostgreSQL"
+  let .ok (.signedIn again _) ← loginAs store next svc { fixture with includeRefresh := false }
+    | throw (IO.userError "repeat authorization failed")
   let some beforeRefresh := (← store.read).oauthGrant? "google" alice.id
-    | throw (IO.userError "missing initial grant")
+    | throw (IO.userError "missing repeat authorization grant")
+  let .ok renewed ← svc.getFreshAccessToken store again.id | throw (IO.userError "missing renewed access token")
+  ensure (again.id == alice.id && renewed == "at-sub-alice-2") "new access token was not saved"
   -- Advance clock past expiry and verify automatic refresh
   nowRef.atomically (set 1500)
   let .ok tok2 ← svc.getFreshAccessToken store alice.id | throw (IO.userError "getFreshAccessToken refresh")
@@ -194,6 +199,8 @@ private def verifyGrantLifecycle (databaseUrl : String) (store : Store) (svc : O
     | throw (IO.userError "missing refreshed grant")
   expectError (← Auth.deleteRevokedOAuthGrant store beforeRefresh)
     { status := 409, code := "OAUTH_GRANT_CHANGED", msg := "Google grant changed. Retry revocation." }
+  let .ok persisted ← svc.getFreshAccessToken store alice.id | throw (IO.userError "missing persisted token")
+  ensure (persisted == tok2) "refresh did not persist the replacement token"
   let wrongKeySvc ← OAuthService.create svc.client {} (some seed)
   expectError (← wrongKeySvc.revokeUserGrant store alice.id)
     { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Stored OAuth grant could not be decrypted" }
@@ -254,7 +261,7 @@ private def verifyStaleGrantTarget (store : Store) (alreadyAllocated : Nat) : IO
     identity := { issuer, subject, audience := #[mkConfig.clientId], issuedAt := 1000, expiresAt := 2000, claims := .null }
   }
   let stale : OAuthGrant := { provider := "google", issuer, subject, userId := alreadyAllocated, encryptedToken := "stale" }
-  expectError (← Auth.findOrProvisionOAuthUser store "google" claims (grant? := some stale))
+  expectError (← Auth.findOrProvisionOAuthUser store "google" claims (makeGrant? := some fun _ _ => pure (.ok stale)))
     { status := 409, code := "OAUTH_ACCOUNT_CHANGED", msg := "Account changed. Retry sign-in." }
   let saved ← store.read
   ensure (saved.users == before.users && saved.nextUserId == before.nextUserId &&
@@ -268,6 +275,7 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     picture? := some "https://lh3.googleusercontent.com/a/alice-v1"
   }
   let next ← Std.Mutex.new aliceFixture
+  let refreshVersion ← Std.Mutex.new (2 : Nat)
   let revokeStatus ← Std.Mutex.new (503 : Nat)
   let revocations ← Std.Mutex.new (#[] : Array String)
   let cfg := mkConfig
@@ -281,15 +289,20 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
           let sub := fixture.subject
           let idt := signIdToken cfg.issuer cfg.clientId sub fixture.nonce fixture.email
             fixture.verified fixture.name now (now + 600) fixture.picture?
-          let resp := Json.mkObj [
-            ("access_token", .str s!"at-{sub}-1"), ("token_type", .str "Bearer"),
-            ("expires_in", toJson (300 : Nat)), ("refresh_token", .str s!"rt-{sub}"),
+          let version := if fixture.includeRefresh then 1 else 2
+          let resp := Json.mkObj <| [
+            ("access_token", .str s!"at-{sub}-{version}"), ("token_type", .str "Bearer"),
+            ("expires_in", toJson (300 : Nat)),
             ("scope", .str "openid email profile"), ("id_token", .str idt)
-          ]
+          ] ++ if fixture.includeRefresh then [("refresh_token", .str s!"rt-{sub}")] else []
           return .ok (200, resp.compress)
         else if body.contains "grant_type=refresh_token" then
+          let version ← refreshVersion.atomically do
+            let version ← get
+            set (version + 1)
+            return version
           let resp := Json.mkObj [
-            ("access_token", .str "at-refreshed-2"), ("token_type", .str "Bearer"),
+            ("access_token", .str s!"at-refreshed-{version}"), ("token_type", .str "Bearer"),
             ("expires_in", toJson (3600 : Nat))
           ]
           return .ok (200, resp.compress)
@@ -349,7 +362,7 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     expectError (← svc.complete store tx1 { code? := some "c1", state? := some st1 })
       (ApiError.badRequest "Sign-in session expired or already used; please try again")
 
-    verifyGrantLifecycle databaseUrl store svc alice nowRef revokeStatus revocations
+    verifyGrantLifecycle databaseUrl store svc alice nowRef revokeStatus revocations next aliceFixture
     verifyReplacementRollback databaseUrl store svc next sess
     verifyStaleGrantTarget store alice.id
 
@@ -360,8 +373,12 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     let bobFixture : LoginFixture := { subject := "sub-bob", email := "bob@example.com", name := "Bob" }
     expectError (← loginAs store next svc bobFixture (wrongState := true))
       (ApiError.forbidden "Invalid sign-in state; please try again")
+    let _ ← store.register alice.id "signup"
     let .ok (.signedIn bob _) ← loginAs store next svc bobFixture | throw (IO.userError "valid state rejected")
     ensure (bob.role == 400 && bob.id != alice.id) "second Google user is member"
+    let .ok notices ← store.poll alice.id "signup" (-1) | throw (IO.userError "signup poll failed")
+    ensure (notices.any fun e => jget e "op" == some "peer_add" && jget e "user_ids" == some #[bob.id])
+      "Google signup failed to publish default membership"
 
     -- 4. Existing local user auto-linked by verified Google email (plus OpenSSL PBKDF2 hash compatibility)
     let .ok localUser ← Auth.addUser store none "carol@softshell.ai" "Carol Local" "carol-secret-pw"
@@ -433,7 +450,8 @@ private def verifyServiceFlows (databaseUrl : String) : IO Unit := do
     IO.FS.createDirAll staticRoot
     IO.FS.writeFile (staticRoot / "hello.txt") "hello-etag"
     IO.FS.writeFile outsideFile "top-secret"
-    let _ ← IO.Process.output { cmd := "ln", args := #["-s", outsideFile.toString, (staticRoot / "escape.txt").toString] }
+    let link ← IO.Process.output { cmd := "ln", args := #["-s", outsideFile.toString, (staticRoot / "escape.txt").toString] }
+    ensure (link.exitCode == 0) s!"failed to create escaping symlink: {link.stderr}"
     let logLines ← Std.Mutex.new (#[] : Array String)
     let logCapture := Loggers.Runtime.AppenderSpec.custom "capture" fun _ => pure {
       append := fun event => logLines.atomically (modify (·.push (Loggers.Format.json event)))

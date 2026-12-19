@@ -530,6 +530,11 @@
         "position": 16,
         "name": "flags",
         "nullable": false
+      },
+      {
+        "position": 17,
+        "name": "attachmentPaths",
+        "nullable": true
       }
     ]
   },
@@ -1616,6 +1621,16 @@
         "position": 1,
         "name": "now",
         "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "afterTime",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "afterId",
+        "nullable": false
       }
     ]
   },
@@ -1648,6 +1663,16 @@
       {
         "position": 1,
         "name": "now",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "afterTime",
+        "nullable": false
+      },
+      {
+        "position": 3,
+        "name": "afterId",
         "nullable": false
       }
     ]
@@ -1700,5 +1725,48 @@
     "leanName": "TotalUploadBytes",
     "cardinality": "exactlyOne",
     "parameters": []
+  },
+  "fail_malformed_scheduled_message.sql": {
+    "leanName": "FailMalformedScheduledMessage",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "now",
+        "nullable": false
+      }
+    ]
+  },
+  "list_missing_attachment_paths.sql": {
+    "leanName": "ListMissingAttachmentPaths",
+    "cardinality": "many",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "afterId",
+        "nullable": false
+      }
+    ]
+  },
+  "update_attachment_paths.sql": {
+    "leanName": "UpdateAttachmentPaths",
+    "cardinality": "execute",
+    "parameters": [
+      {
+        "position": 1,
+        "name": "id",
+        "nullable": false
+      },
+      {
+        "position": 2,
+        "name": "paths",
+        "nullable": false
+      }
+    ]
   }
 }

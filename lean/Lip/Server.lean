@@ -182,61 +182,61 @@ private def webFiles (config : Options) : IO WebConfig := do
 private def serve (config : Options) (store : Store) (host : Std.Net.IPv4Addr)
     (web : WebConfig) (oauth : Option OAuthService) : Async Unit := do
   let telemetry ← Telemetry.create (stderrJson := true)
-  let avatarCache ← AvatarCache.create
-  let (blobs, closeBlobs) ← loadBlobStore config
-  let avatarHttp ← HttpLean.Transport.create {
-    client := {
-      maximumRequestBytes := 16384
-      maximumResponseBytes := 524288
-      maximumHeaderBytes := 16384
-      maximumConnections := 4
-      maximumIdleConnections := 2
-      timeoutMs := 5000
-      redirects := .disabled
-    }
-  }
-  let app : App := {
-    store
-    staticDir := web.staticDir
-    assetsDir := web.assetsDir
-    wasmIndexHtml := web.wasmIndexHtml
-    oauth
-    avatarCache := some avatarCache
-    avatarFetcher := some (App.defaultAvatarFetcher avatarHttp)
-    origin := config.origin
-    uploads := blobs
-    presence := ← Std.Mutex.new (0, {})
-    passwordWorkers := ← Std.Semaphore.new 4
-    oauthWorkers := ← Std.Semaphore.new 8
-    avatarWorkers := ← Std.Semaphore.new 8
-    telemetry := some telemetry
-  }
-  let server ← Std.Http.Server.serve (.v4 { addr := host, port := config.port.toUInt16 }) app Http.config
   try
-    if let some address := server.localAddr then
-      IO.println s!"Lip listening on http://{address}"
-      if oauth.isSome then
-        IO.println "Google OAuth sign-in enabled"
-      (← IO.getStdout).flush
-      telemetry.logInfo "lip.server" s!"Lip listening on http://{address}"
-    repeat
-      try Scheduled.runDue store config.origin
-      catch error => telemetry.logError "lip.scheduled" s!"Scheduled delivery failed: {error}"
-      let sleep ← Selector.sleep (Std.Time.Millisecond.Offset.ofInt 1000)
-      let stopped ← Selectable.one #[⟨server.waitShutdownSelector, fun _ => pure true⟩,
-        ⟨sleep, fun _ => pure false⟩]
-      if stopped then break
-  catch error =>
-    server.shutdownAndWait
-    avatarHttp.close
-    closeBlobs
-    if let some svc := oauth then svc.close
+    let avatarCache ← AvatarCache.create
+    let (blobs, closeBlobs) ← loadBlobStore config
+    try
+      let avatarHttp ← HttpLean.Transport.create {
+        client := {
+          maximumRequestBytes := 16384
+          maximumResponseBytes := 524288
+          maximumHeaderBytes := 16384
+          maximumConnections := 4
+          maximumIdleConnections := 2
+          timeoutMs := 5000
+          redirects := .disabled
+        }
+      }
+      try
+        let app : App := {
+          store
+          staticDir := web.staticDir
+          assetsDir := web.assetsDir
+          wasmIndexHtml := web.wasmIndexHtml
+          oauth
+          avatarCache := some avatarCache
+          avatarFetcher := some (App.defaultAvatarFetcher avatarHttp)
+          origin := config.origin
+          uploads := blobs
+          presence := ← Std.Mutex.new (0, {})
+          passwordWorkers := ← Std.Semaphore.new 4
+          oauthWorkers := ← Std.Semaphore.new 8
+          avatarWorkers := ← Std.Semaphore.new 8
+          telemetry := some telemetry
+        }
+        let server ← Std.Http.Server.serve (.v4 { addr := host, port := config.port.toUInt16 }) app Http.config
+        try
+          if let some address := server.localAddr then
+            IO.println s!"Lip listening on http://{address}"
+            if oauth.isSome then
+              IO.println "Google OAuth sign-in enabled"
+            (← IO.getStdout).flush
+            telemetry.logInfo "lip.server" s!"Lip listening on http://{address}"
+          repeat
+            try Scheduled.runDue store config.origin
+            catch error => telemetry.logError "lip.scheduled" s!"Scheduled delivery failed: {error}"
+            let sleep ← Selector.sleep (Std.Time.Millisecond.Offset.ofInt 1000)
+            let stopped ← Selectable.one #[⟨server.waitShutdownSelector, fun _ => pure true⟩,
+              ⟨sleep, fun _ => pure false⟩]
+            if stopped then break
+        finally
+          server.shutdownAndWait
+      finally
+        avatarHttp.close
+    finally
+      closeBlobs
+  finally
     telemetry.close
-    throw error
-  avatarHttp.close
-  closeBlobs
-  if let some svc := oauth then svc.close
-  telemetry.close
 
 private def run (config : Options) : IO UInt32 := do
   if config.help then IO.print usage; return 0
@@ -249,17 +249,20 @@ private def run (config : Options) : IO UInt32 := do
     let some host := Std.Net.IPv4Addr.ofString config.host | throw (IO.userError "Invalid IPv4 listener address")
     let databaseUrl ← resolveDatabaseUrl config
     let web ← webFiles config
-    let store ← Store.open databaseUrl { realmName }
+    let store ← Store.open databaseUrl { realmName } (origin := config.origin)
     try
       let oauth ← OAuthService.loadGoogle? config.google config.origin config.port
-      (serve config store host web oauth).block
-      return 0
+      try
+        (serve config store host web oauth).block
+        return 0
+      finally
+        if let some svc := oauth then svc.close
     finally
       store.close
   | "add-user", [email, fullName] =>
     let some password ← IO.getEnv "LIP_PASSWORD" | throw (IO.userError "Set LIP_PASSWORD to create a user")
     let databaseUrl ← resolveDatabaseUrl config
-    let store ← Store.open databaseUrl { realmName }
+    let store ← Store.open databaseUrl { realmName } (origin := config.origin)
     try
       let existingCount ← store.withReadIO Db.countUsers
       let role := if existingCount == 0 then 100 else if config.admin then 200 else 400

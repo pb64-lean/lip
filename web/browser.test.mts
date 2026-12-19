@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import type { Page } from "playwright-core";
+import type { Browser, Page } from "playwright-core";
 
 const execFileAsync = promisify(execFile);
 
@@ -134,9 +134,31 @@ async function startLipServer(opts: { googleOAuth?: boolean; seedSql?: string } 
   const uploadsDir = join(dir, "uploads");
   const lipBin = resolveRunfile(process.env.LIP_BIN!);
   const webRoot = resolveRunfile(process.env.LIP_WEB_SITE!);
-  const pg = await startPostgres(dir);
+  let pg: Awaited<ReturnType<typeof startPostgres>> | undefined;
+  let child: ReturnType<typeof spawn> | undefined;
+  async function close() {
+    try {
+      if (child?.pid && child.exitCode === null && child.signalCode === null) {
+        const done = once(child, "exit");
+        child.kill("SIGTERM");
+        const timer = setTimeout(() => child?.kill("SIGKILL"), 5000);
+        try {
+          await done;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    } finally {
+      try {
+        await pg?.stop();
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  }
 
   try {
+    pg = await startPostgres(dir);
     await execFileAsync(lipBin, ["add-user", "--realm", "Lean Chat in Lean", "alice@nyc.lean", "Alice Admin"], {
       env: { ...process.env, LIP_DATABASE_URL: pg.databaseUrl, LIP_PASSWORD: "alice-password-123" },
     });
@@ -155,23 +177,28 @@ async function startLipServer(opts: { googleOAuth?: boolean; seedSql?: string } 
       serveEnv.LIP_OAUTH_TOKEN_KEY = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     }
 
-    const child = spawn(
+    const lip = spawn(
       lipBin,
       serveArgs,
       { env: serveEnv, stdio: ["ignore", "pipe", "pipe"] }
     );
 
+    child = lip;
     let stdout = "";
     let stderr = "";
-    child.stderr.on("data", chunk => { stderr += String(chunk); });
+    lip.stderr.on("data", chunk => { stderr += String(chunk); });
 
     const url = await new Promise<string>((resolveUrl, rejectUrl) => {
       const timer = setTimeout(() => rejectUrl(new Error(`Lip startup timed out. stdout=${stdout} stderr=${stderr}`)), 15000);
-      child.once("exit", code => {
+      lip.once("error", error => {
+        clearTimeout(timer);
+        rejectUrl(error);
+      });
+      lip.once("exit", code => {
         clearTimeout(timer);
         rejectUrl(new Error(`Lip exited early (${code}). stderr=${stderr}`));
       });
-      child.stdout.on("data", chunk => {
+      lip.stdout.on("data", chunk => {
         stdout += String(chunk);
         const m = stdout.match(/Lip listening on (http:\/\/[^\s]+)/);
         if (m) {
@@ -181,22 +208,9 @@ async function startLipServer(opts: { googleOAuth?: boolean; seedSql?: string } 
       });
     });
 
-    return {
-      url,
-      dir,
-      async close() {
-        if (child.exitCode === null) {
-          const done = once(child, "exit");
-          child.kill("SIGTERM");
-          await done;
-        }
-        await pg.stop();
-        await rm(dir, { recursive: true, force: true });
-      },
-    };
+    return { url, dir, close };
   } catch (err) {
-    await pg.stop();
-    await rm(dir, { recursive: true, force: true });
+    await close();
     throw err;
   }
 }
@@ -246,12 +260,12 @@ const TINY_PNG = Buffer.from(
 test("Lean Chat in Lean lean-wasm frontend: full multi-user E2E workflow", { timeout: 120000 }, async () => {
   const pw = await loadPlaywright();
   const server = await startLipServer();
-  const browser = await pw.chromium.launch({ headless: true });
+  let browser: Browser | undefined;
   const errors: string[] = [];
   const shotsDir = process.env.TEST_UNDECLARED_OUTPUTS_DIR || join(server.dir, "shots");
-  await mkdir(shotsDir, { recursive: true });
-
   try {
+    await mkdir(shotsDir, { recursive: true });
+    browser = await pw.chromium.launch({ headless: true });
     const aliceCtx = await browser.newContext({ viewport: { width: 1440, height: 920 } });
     const bobCtx = await browser.newContext({ viewport: { width: 1440, height: 920 } });
     const alice = await aliceCtx.newPage();
@@ -421,8 +435,11 @@ test("Lean Chat in Lean lean-wasm frontend: full multi-user E2E workflow", { tim
     assert.deepEqual(bobCsp, [], `Bob CSP violations: ${bobCsp.join(", ")}`);
     assert.deepEqual(errors, [], `Browser errors:\n${errors.join("\n")}`);
   } finally {
-    await browser.close();
-    await server.close();
+    try {
+      await browser?.close();
+    } finally {
+      await server.close();
+    }
   }
 });
 
@@ -442,12 +459,12 @@ test("Google OAuth user profile image, account popover, and Settings affordances
       VALUES ('google-e2e-session-token', '0123456789abcdef0123456789abcdef', 1, ${futureExp});
   `;
   const server = await startLipServer({ googleOAuth: true, seedSql });
-  const browser = await pw.chromium.launch({ headless: true });
+  let browser: Browser | undefined;
   const errors: string[] = [];
   const shotsDir = process.env.TEST_UNDECLARED_OUTPUTS_DIR || join(server.dir, "shots");
-  await mkdir(shotsDir, { recursive: true });
-
   try {
+    await mkdir(shotsDir, { recursive: true });
+    browser = await pw.chromium.launch({ headless: true });
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 920 } });
     const parsedUrl = new URL(server.url);
     await ctx.addCookies([{
@@ -520,16 +537,20 @@ test("Google OAuth user profile image, account popover, and Settings affordances
     assert.deepEqual(csp, [], `Google user CSP violations: ${csp.join(", ")}`);
     assert.deepEqual(errors, [], `Browser errors:\n${errors.join("\n")}`);
   } finally {
-    await browser.close();
-    await server.close();
+    try {
+      await browser?.close();
+    } finally {
+      await server.close();
+    }
   }
 });
 
 test("Wasm waits for delivery and logout confirmations", { timeout: 90000 }, async () => {
   const pw = await loadPlaywright();
   const server = await startLipServer();
-  const browser = await pw.chromium.launch({ headless: true });
+  let browser: Browser | undefined;
   try {
+    browser = await pw.chromium.launch({ headless: true });
     const page = await browser.newPage({ viewport: { width: 1440, height: 920 } });
     page.setDefaultTimeout(15000);
     await signIn(page, server.url, "alice@nyc.lean", "alice-password-123");
@@ -692,7 +713,103 @@ test("Wasm waits for delivery and logout confirmations", { timeout: 90000 }, asy
     await page.waitForURL(`${server.url}/login/`);
     assert.ok(!(await page.context().cookies()).some(cookie => cookie.name === "sessionid"));
   } finally {
-    await browser.close();
-    await server.close();
+    try {
+      await browser?.close();
+    } finally {
+      await server.close();
+    }
+  }
+});
+
+test("Enter, thread links, partial uploads and delivery status", { timeout: 90000 }, async () => {
+  const pw = await loadPlaywright();
+  const future = Math.floor(Date.now() / 1000) + 86400;
+  const server = await startLipServer({ seedSql: `
+    INSERT INTO lip.scheduled_messages (id,user_id,recipient_kind,direct_user_ids,content,delivery_at,failed)
+      VALUES (1,1,'direct',ARRAY[1,2],'Failed scheduled item',${future},TRUE),
+             (2,1,'direct',ARRAY[1,2],'Pending scheduled item',${future},FALSE);
+    INSERT INTO lip.reminders (id,user_id,message_id,scheduled_at,note,failed)
+      VALUES (1,1,1,${future},'Failed reminder item',TRUE),
+             (2,1,1,${future},'Pending reminder item',FALSE);
+  ` });
+  let browser: Browser | undefined;
+  try {
+    browser = await pw.chromium.launch({ headless: true });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 920 } });
+    page.setDefaultTimeout(15000);
+    await signIn(page, server.url, "alice@nyc.lean", "alice-password-123");
+    await page.locator('[data-rail-view="drafts"]').click();
+    for (const kind of ["scheduled", "reminder"]) {
+      for (const status of ["Failed", "Pending"]) {
+        const card = page.locator(".nyc-card").filter({ hasText: `${status} ${kind} item` });
+        await card.getByText(status === "Failed" ? "Delivery failed" : "Pending", { exact: true }).waitFor();
+        assert.equal(await card.getByText(status === "Failed" ? "Pending" : "Delivery failed", { exact: true }).count(), 0);
+      }
+    }
+    await page.locator('[data-rail-view="home"]').click();
+    await page.locator("#open-create-channel-btn").click();
+    await page.locator("#create-ch-name").fill("keyboard");
+    await page.locator("#submit-create-channel").click();
+    await page.locator("[data-channel-id]").filter({ hasText: "keyboard" }).click();
+    const main = page.locator("#main-compose-input");
+    const posts: string[] = [];
+    page.on("request", request => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === "/json/messages") {
+        posts.push(new URLSearchParams(request.postData()!).get("content")!);
+      }
+    });
+    await main.fill("hello");
+    await main.press("Shift+Enter");
+    assert.equal(await main.inputValue(), "hello\n");
+    await main.fill("hello");
+    assert.equal(await main.evaluate(el => el.dispatchEvent(new KeyboardEvent("keydown", {
+      bubbles: true, cancelable: true, key: "Enter", isComposing: true,
+    }))), true);
+    await main.press("Enter");
+    await page.locator("#message_feed_container .nyc-message-row").filter({ hasText: "hello" }).waitFor();
+    await page.waitForFunction(() => (document.querySelector("#main-compose-input") as HTMLTextAreaElement).value === "");
+    await main.press("Enter");
+    await main.fill("general chat");
+    await main.press("Enter");
+    const root = page.locator("#message_feed_container .nyc-message-row").filter({ hasText: "general chat" });
+    await root.hover();
+    await root.locator('[data-action="reply-in-thread"]').click();
+    const thread = page.locator("#thread-compose-input");
+    await thread.fill("named thread reply");
+    await thread.press("Enter");
+    const reply = page.locator("#slack-thread-messages .nyc-message-row").filter({ hasText: "named thread reply" });
+    const id = await reply.getAttribute("data-message-id");
+    assert.ok(id);
+    await page.waitForFunction(() => (document.querySelector("#thread-compose-input") as HTMLTextAreaElement).value === "");
+    assert.deepEqual(posts, ["hello", "general chat", "named thread reply"]);
+
+    let uploads = 0;
+    await page.route("**/json/user_uploads", route => {
+      uploads++;
+      return uploads === 2
+        ? route.fulfill({ status: 503, json: { result: "error", msg: "Second upload failed" } })
+        : route.continue();
+    });
+    await page.locator("#main-file-upload").setInputFiles(["first", "second", "third"].map(name =>
+      ({ name: name + ".txt", mimeType: "text/plain", buffer: Buffer.from(name) })));
+    await page.getByText("Second upload failed", { exact: true }).waitFor();
+    assert.equal(uploads, 2);
+    assert.match(await main.inputValue(), /^\[first\.txt\]\(\/user_uploads\/1\/[^)]+\)$/);
+
+    for (const hash of [`#narrow/channel/1-keyboard/topic/general%20chat%20(2)/near/${id}`, `#narrow/near/${id}`]) {
+      await page.goto("about:blank");
+      const history = page.waitForRequest(r => new URL(r.url()).pathname === "/json/messages" &&
+        new URL(r.url()).searchParams.has("anchor"));
+      await page.goto(server.url + "/" + hash);
+      assert.equal(new URL((await history).url()).searchParams.get("anchor"), id);
+      await page.locator(`#message_feed_container [data-message-id="${id}"]:focus`).filter({ hasText: "named thread reply" }).waitFor();
+      assert.equal(decodeURIComponent(new URL(page.url()).hash), decodeURIComponent(hash));
+    }
+  } finally {
+    try {
+      await browser?.close();
+    } finally {
+      await server.close();
+    }
   }
 });

@@ -1,6 +1,7 @@
 import Lip.Files
 import Lip.Messages
 import Lip.Scheduled
+import LipDb.Migrations
 import Test.PgHelper
 
 open Lip
@@ -210,10 +211,234 @@ private def retryDeletion (store : Store) : IO Unit := do
     let .ok events ← store.poll owner.id queueId (-1) | throw (IO.userError "missing events")
     check (events.size == 1 && jget events[0]! "op" == some "remove") s!"wrong removal events for {queueId}"
 
+private def multipart : IO Unit := do
+  let parseHeader := fun params => Files.multipartBoundary ("multipart/form-data; " ++ params)
+  for (params, boundary) in [("Boundary=\"a:b\"", "a:b"), ("boundary=\"a b\"", "a b"),
+      ("charset=utf-8; BOUNDARY=AbC", "AbC"), ("x=\"a;\\\"b\\\\c\"; boundary=abc", "abc")] do
+    check (parseHeader params == some boundary) s!"rejected valid parameters {params}"
+  for params in ["boundary=a:b", "boundary=a b", "boundary=\"abc \"", "boundary=\"abc",
+      "boundary=\"abc\"extra", "boundary=", "boundary=abc; BOUNDARY=abc", "boundary=a; bad",
+      "x=y; X=z; boundary=a", "boundary=a; x=\"unterminated", "boundary=a;"] do
+    check (parseHeader params).isNone s!"accepted malformed parameters {params}"
+  let header := "--bndry\r\nContent-Disposition: form-data; name=\"file\"; filename=\"item.txt\"\r\n\r\n"
+  let complete := header ++ "hello\r\n--bndry--"
+  for preamble in ["intro\r\n", "--bndryX\r\nnotes\r\n", "one\r\n--bndry-\r\n"] do
+    let some file := Files.findFile (preamble ++ complete).toUTF8 "bndry"
+      | throw (IO.userError "legal preamble rejected")
+    check (file.bytes == "hello".toUTF8) "preamble changed file"
+  for invalid in ["junk", "junk\n", "--bndry--\r\n"] do
+    check (Files.findFile (invalid ++ complete).toUTF8 "bndry").isNone "invalid opening accepted"
+  let quoted := fun b => Files.multipartBoundary s!"multipart/form-data; boundary=\"{b}\""
+  let limit := String.ofList (List.replicate 70 'a')
+  for b in ["", "abc ", "a@b", "a\tb", "é", "bad!", limit ++ "a"] do
+    check (quoted b).isNone s!"accepted invalid quoted boundary {b}"
+    check (Files.findFile (complete.replace "bndry" b).toUTF8 b).isNone "invalid boundary parsed"
+  for b in ["a", "a b'()+_,-./:=?", limit] do
+    check (quoted b == some b && (Files.findFile (complete.replace "bndry" b).toUTF8 b).isSome)
+      "valid quoted boundary rejected"
+  let parse := fun body => Files.findFile (header ++ body).toUTF8 "bndry"
+  for payload in ["hello\r\n--bndryX\r\nworld", "one\r\n--bnd\r\ntwo", "a\r\n--bndry--X\r\nb",
+      "\r\n--bndry-\r\n", "a\r\n--bndry \tb"] do
+    for suffix in ["--", "--\r\n", "-- \t\r\nepilogue",
+        " \t\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nvalue\r\n--bndry--"] do
+      let some file := parse (payload ++ "\r\n--bndry" ++ suffix)
+        | throw (IO.userError "valid multipart rejected")
+      check (file.bytes == payload.toUTF8) "partial boundary truncated payload"
+  for suffix in ["", "-", "--X", "--\r", "\r\n", "\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nvalue"] do
+    check (parse ("hello\r\n--bndry" ++ suffix)).isNone "accepted missing or incomplete multipart close"
+
+private def committedUpload (url : String) (store : Store) : IO Unit := IO.FS.withTempDir fun root => do
+  let blobs := BlobStore.localFs root
+  let bytes := "data".toUTF8
+  let key := "committed.txt"
+  let record : IO (Except IO.Error ApiResult) := do
+    let .ok () ← store.withTx (fun db => do
+      Db.upsertUpload db { upload with id := ← Db.allocUploadId db, fileName := key, path := "/user_uploads/1/" ++ key }
+      return .ok ()) | throw (IO.userError "upload transaction rejected")
+    throw (IO.userError "lost commit acknowledgement")
+  check (!(← (Files.persistBlob blobs key "text/plain" bytes record).toBaseIO).isOk) "lost commit error"
+  let reply ← Files.download store blobs owner key
+  check (reply.status == 200 && reply.body == bytes) "committed upload lost its backing blob"
+  let rejected ← Files.persistBlob blobs "rejected.txt" "text/plain" bytes do
+    store.withEventTxResult fun _ => pure (.error ApiError.unauthorized)
+  check (!rejected.isOk && (← blobs.get "rejected.txt").isNone) "rollback left an orphan"
+  let before ← store.read
+  let failed := Files.persistBlob blobs "duplicate.txt" "text/plain" bytes do
+    store.withEventTxResult fun db => do
+      -- A distinct ID with the existing path violates the real SQL unique constraint.
+      Db.upsertUpload db { upload with id := ← Db.allocUploadId db }
+      return .ok (ok [], #[])
+  let .error err ← failed.toBaseIO | throw (IO.userError "duplicate upload succeeded")
+  check (err.toString.contains "uploads_path_key" && (← blobs.get "duplicate.txt").isNone &&
+    (← store.read).nextUploadId == before.nextUploadId) "SQL rollback leaked blob or allocation"
+
+  -- A deferred constraint errors during COMMIT, beyond the rollback handler.
+  discard <| Lip.Test.queryRawSql url
+    "ALTER TABLE lip.uploads ADD CONSTRAINT check_at_commit UNIQUE (file_name) DEFERRABLE INITIALLY DEFERRED"
+  try
+    let uncertain := Files.persistBlob blobs "deferred.txt" "text/plain" bytes do
+      store.withEventTxResult fun db => do
+        Db.upsertUpload db { upload with id := ← Db.allocUploadId db, path := "/user_uploads/1/deferred.txt" }
+        return .ok (ok [], #[])
+    let .error err ← uncertain.toBaseIO | throw (IO.userError "deferred constraint succeeded")
+    check (err.toString.contains "Could not commit Lip transaction" && err.toString.contains "check_at_commit" &&
+      (← blobs.get "deferred.txt") == some bytes) "COMMIT failure unlinked blob"
+  finally
+    discard <| Lip.Test.queryRawSql url "ALTER TABLE lip.uploads DROP CONSTRAINT check_at_commit"
+
+private def uploadWithoutWriter (url : String) : IO Unit := IO.FS.withTempDir fun root => do
+  let blobs := BlobStore.localFs root
+  for exclusive in [true, false] do
+    let store ← Store.open url (exclusiveLock := exclusive) (seedIfEmpty := false)
+    if exclusive then store.close
+    try
+      let key := if exclusive then "closed.txt" else "readonly.txt"
+      let written ← IO.mkRef false
+      let save := Files.persistBlob blobs key "text/plain" "data".toUTF8 do
+        written.set ((← blobs.get key) == some "data".toUTF8)
+        store.withEventTxResult fun _ => pure (.ok (ok [], #[]))
+      let result ← save.toBaseIO
+      check ((← written.get) && !result.isOk && (← blobs.get key).isNone) s!"startup failure leaked {key}"
+    finally
+      if !exclusive then store.close
+
+private def encodedAttachment (store : Store) : IO Unit := IO.FS.withTempDir fun root => do
+  let blobs := BlobStore.localFs root
+  blobs.put "item.txt" "text/plain" "data".toUTF8
+  let stranger : User := { id := 3, email := "third@example.test", fullName := "Third" }
+  let .ok () ← store.withTx (fun db => do Db.upsertUser db stranger; return .ok ())
+    | throw (IO.userError "third user missing")
+  let some (.ok _) ← Messages.dispatch {
+    method := "POST", path := ["messages"], origin := some site
+    params := #[("type", "private"), ("to", "[2]"), ("content", "[link](/user_uploads/1/%69tem%2Etxt)")]
+  } store owner | throw (IO.userError "encoded reference rejected")
+  check ((← Files.download store blobs other "item.txt").body == "data".toUTF8) "recipient lost encoded attachment"
+  check ((← Files.download store blobs stranger "item.txt").status == 404) "private attachment exposed"
+  let some (.ok _) ← Messages.dispatch {
+    method := "PATCH", path := ["messages", "1"], origin := some site
+    params := #[("content", "[external](https://other.example.test/user_uploads/1/item.txt)")]
+  } store owner | throw (IO.userError "attachment edit rejected")
+  check ((← Files.download store blobs other "item.txt").status == 404) "stale or external link granted access"
+
+private def deferredDelivery (url : String) : IO Unit := IO.FS.withTempDir fun root => do
+  let blobs := BlobStore.localFs root
+  blobs.put "item.txt" "text/plain" "data".toUTF8
+  let stranger : User := { id := 3, email := "third@example.test", fullName := "Third" }
+  let link := "[file](https://chat.example.test/user_uploads/1/%69tem%2Etxt)"
+  let store ← Store.open url { users := #[owner, other, stranger], uploads := #[upload] }
+  try
+    let now ← unixSeconds
+    let .ok () ← store.withTx (fun db => do
+      Db.upsertScheduledMessage db {
+        id := ← Db.allocScheduledMessageId db, userId := owner.id, recipient := .direct #[1, 2]
+        topic := "", deliveryAt := now, content := link }
+      return .ok ()) | throw (IO.userError "could not schedule originless upload")
+    Scheduled.runDue store
+    let some (.ok _) ← Messages.dispatch {
+      method := "POST", path := ["messages"]
+      params := #[("type", "private"), ("to", "[1]"), ("content", "plain")]
+    } store owner | throw (IO.userError "could not seed attachment edit")
+    let some (.ok _) ← Messages.dispatch {
+      method := "PATCH", path := ["messages", "2"], params := #[("content", link)]
+    } store owner | throw (IO.userError "could not edit originless upload")
+    check ((← store.withReadIO (Db.listMissingAttachmentPaths · 0)) == #[(1, link), (2, link)])
+      "originless delivery or edit finalized deferred paths"
+    check ((← Files.download store blobs other "item.txt").status == 404) "originless delivery guessed an origin"
+  finally store.close
+  let mut firstVersion := ""
+  for restart in [false, true] do
+    let store ← Store.open url (origin := some site)
+    try
+      let #[rows] ← Lip.Test.queryRawSql url
+        "SELECT count(*) FILTER (WHERE attachment_paths = jsonb_build_array('/user_uploads/1/item.txt')) = 2,
+           string_agg(xmin::text, ',' ORDER BY id) FROM lip.messages"
+        | throw (IO.userError "missing delivery backfill")
+      check ((rows.get (α := Bool) 0 0).toOption == some true) "incorrect deferred paths"
+      let .ok version := rows.get (α := String) 0 1 | throw (IO.userError "missing delivery versions")
+      if restart then check (version == firstVersion) "restart rewrote resolved paths"
+      firstVersion := version
+      let reply ← Files.download store blobs other "item.txt"
+      check (reply.status == 200 && reply.body == "data".toUTF8) "scheduled recipient lost download"
+      check ((← Files.download store blobs stranger "item.txt").status == 404) "scheduled DM exposed"
+    finally store.close
+
+private def upgradeAttachments (databaseUrl : String) : IO Unit := IO.FS.withTempDir fun root => do
+  let url := databaseUrl.replace "/postgres?" "/lip_upgrade?"
+  check (url != databaseUrl) "expected the pg_live_test postgres URL"
+  discard <| Lip.Test.queryRawSql databaseUrl "CREATE DATABASE lip_upgrade TEMPLATE template0"
+  try
+    for sql in LipDb.Migrations.allSql.extract 0 4 do
+      discard <| Lip.Test.queryRawSql url sql
+    discard <| Lip.Test.queryRawSql url
+      "INSERT INTO lip.realm (id, realm_name, next_message_id) VALUES (1, 'Upgrade', 202);
+       INSERT INTO lip.users (id, email, full_name) VALUES
+         (1, 'owner@example.test', 'Owner'), (2, 'other@example.test', 'Other'), (3, 'third@example.test', 'Third');
+       INSERT INTO lip.uploads (id, owner_id, path, file_name, content_type, size, timestamp)
+         VALUES (1, 1, '/user_uploads/1/item.txt', 'item.txt', 'text/plain', 4, 1),
+                (2, 1, '/user_uploads/1/local.txt', 'local.txt', 'text/plain', 4, 1);
+       INSERT INTO lip.messages (id, sender_id, recipient_kind, direct_user_ids, content, timestamp, rendered_content)
+         SELECT i, 1, 'direct', ARRAY[1,2], CASE i
+           WHEN 200 THEN '[other](https://example.test/news) [relative](/user_uploads/1/%6Fther%2Etxt)'
+           WHEN 201 THEN '[file](https://chat.example.test/user_uploads/1/%69tem%2Etxt) [local](/user_uploads/1/local.txt)'
+           ELSE 'plain' END, 1, '<p>legacy</p>'
+         FROM generate_series(1,201) i"
+    let blobs := BlobStore.localFs root
+    blobs.put "item.txt" "text/plain" "data".toUTF8
+    blobs.put "local.txt" "text/plain" "data".toUTF8
+    let stranger : User := { id := 3, email := "third@example.test", fullName := "Third" }
+    -- add-user migrates the schema before serve has supplied an origin.
+    let cli ← Store.open url
+    try
+      let #[rows] ← Lip.Test.queryRawSql url
+        "SELECT attachment_paths IS NULL FROM lip.messages WHERE id = 201"
+        | throw (IO.userError "missing absolute link")
+      check ((rows.get (α := Bool) 0 0).toOption == some true) "originless startup finalized absolute link"
+      check ((← Files.download cli blobs other "item.txt").status == 404) "guessed origin granted access"
+      check ((← Files.download cli blobs other "local.txt").status == 200) "deferred row lost relative link"
+      check ((← Files.download cli blobs stranger "local.txt").status == 404) "deferred row leaked DM"
+    finally cli.close
+    let mut firstVersion := ""
+    for restart in [false, true] do
+      let store ← Store.open url (origin := some site)
+      try
+        let #[rows] ← Lip.Test.queryRawSql url
+          "SELECT count(*) = 201 AND count(attachment_paths) = 201 AND
+             count(*) FILTER (WHERE attachment_paths = '[]'::jsonb) = 199 AND
+             bool_or(id = 200 AND attachment_paths = jsonb_build_array('/user_uploads/1/other.txt')) AND
+             bool_or(id = 201 AND attachment_paths = jsonb_build_array('/user_uploads/1/item.txt', '/user_uploads/1/local.txt')),
+             string_agg(xmin::text, ',' ORDER BY id) FROM lip.messages"
+          | throw (IO.userError "missing upgrade results")
+        check ((rows.get (α := Bool) 0 0).toOption == some true) "incomplete attachment backfill"
+        let .ok version := rows.get (α := String) 0 1 | throw (IO.userError "missing row versions")
+        if restart then check (firstVersion == version) "restart rewrote backfilled messages"
+        firstVersion := version
+        let reply ← Files.download store blobs other "item.txt"
+        check (reply.status == 200 && reply.body == "data".toUTF8) "legacy recipient lost download"
+        check ((← Files.download store blobs stranger "item.txt").status == 404) "legacy DM exposed"
+        if restart then
+          let some (.ok _) ← Messages.dispatch {
+            method := "PATCH", path := ["messages", "201"], params := #[("content", "removed")]
+          } store owner | throw (IO.userError "legacy edit failed")
+          check ((← Files.download store blobs other "item.txt").status == 404) "legacy access survived edit"
+      finally store.close
+    let finalStore ← Store.open url (origin := some site)
+    try
+      check (← finalStore.withReadIO (Db.listMissingAttachmentPaths · 0)).isEmpty "restart left NULL paths"
+      check ((← Files.download finalStore blobs other "item.txt").status == 404) "restart restored revoked access"
+    finally finalStore.close
+  finally
+    discard <| Lip.Test.queryRawSql databaseUrl "DROP DATABASE lip_upgrade"
+
 def main (args : List String) : IO Unit := do
   signatures
   origins
   let url ← Lip.Test.parseDatabaseUrl args
+  multipart
+  upgradeAttachments url
+  withUpload url (committedUpload url)
+  uploadWithoutWriter url
+  withUpload url encodedAttachment
   withUpload url localDeletion
   withUpload url retryDeletion
+  deferredDelivery url
   IO.println "Lip S3 signatures, origin checks and local and S3 attachment deletion passed"

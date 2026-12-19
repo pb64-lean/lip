@@ -9,5 +9,5 @@ SELECT
     'flags', flags
   ) AS metadata
 FROM lip.messages
-WHERE recipient_kind = 'channel' AND channel_id = $1 AND LOWER(topic) = LOWER($2)
+WHERE recipient_kind = 'channel' AND channel_id = $1 AND lower(topic COLLATE "C") = lower($2::text COLLATE "C")
 ORDER BY id;

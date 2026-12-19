@@ -13,6 +13,7 @@ MIGRATIONS = [
     "migrations/0002_direct_queries.sql",
     "migrations/0003_upload_deletion.sql",
     "migrations/0004_scheduled_origin.sql",
+    "migrations/0005_topics_and_attachments.sql",
 ]
 
 exports_files(MIGRATIONS)

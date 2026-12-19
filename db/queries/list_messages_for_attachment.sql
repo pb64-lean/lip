@@ -1,6 +1,6 @@
 SELECT
   id, sender_id, recipient_kind, channel_id, direct_user_ids, topic, content,
-  rendered_content, timestamp, client, delivered_to,
+  rendered_content, timestamp, client, delivered_to, attachment_paths,
   jsonb_build_object(
     'last_edit_timestamp', last_edit_timestamp,
     'last_moved_timestamp', last_moved_timestamp,
@@ -9,5 +9,5 @@ SELECT
     'flags', flags
   ) AS metadata
 FROM lip.messages
-WHERE STRPOS(content, $1) > 0
+WHERE attachment_paths @> jsonb_build_array($1::text) OR attachment_paths IS NULL
 ORDER BY id;

@@ -20,10 +20,18 @@ lean_library(
 )
 
 lean_library(
+    name = "attachment_paths",
+    srcs = ["AttachmentPaths.lean"],
+    strip_module_prefix = "lean",
+    deps = [":http", ":markdown"],
+)
+
+lean_library(
     name = "store",
     srcs = ["Store.lean"],
     strip_module_prefix = "lean",
     deps = [
+        ":attachment_paths",
         ":db",
         ":markdown",
         ":model",
@@ -44,6 +52,7 @@ lean_library(
     strip_module_prefix = "lean",
     deps = [
         ":api",
+        ":channels",
         ":store",
         "//proto:lip_proto",
         "@lean_auth//:oauth",
@@ -82,7 +91,7 @@ lean_library(
     name = "messages",
     srcs = ["Messages.lean"],
     strip_module_prefix = "lean",
-    deps = [":api", ":http", ":markdown", ":preferences", ":store", "//proto:lip_proto"],
+    deps = [":api", ":attachment_paths", ":markdown", ":preferences", ":store", "//proto:lip_proto"],
 )
 
 lean_library(
@@ -125,7 +134,7 @@ lean_library(
     name = "files",
     srcs = ["Files.lean"],
     strip_module_prefix = "lean",
-    deps = [":blob_store", ":http", ":store"],
+    deps = [":attachment_paths", ":blob_store", ":http", ":store"],
 )
 
 lean_library(

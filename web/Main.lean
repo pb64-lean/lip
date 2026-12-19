@@ -21,6 +21,7 @@ def pageTitle (model : Model) : String :=
       | .channel sid _ => "#" ++ (((State.findChannel model sid).map Channel.name).getD "channel")
       | .topic sid t _ => "#" ++ (((State.findChannel model sid).map Channel.name).getD "channel") ++ " › " ++ t
       | .dm ids => State.dmLabel model ids
+      | .near _ => "Message context"
       | .mentions => "Activity"
       | .saved => "Saved"
       | .search q => s!"Search: {q}"

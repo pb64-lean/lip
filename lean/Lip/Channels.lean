@@ -319,6 +319,39 @@ private def loadChannelState (db : DbConn) : Async ChatState := do
     nextMessageId := r.nextMessageId
   }
 
+private def membershipEvents (state : ChatState) (updated : Channel) (added : Array Nat)
+    (firstMessages : Std.HashMap Nat Nat) : Array PendingEvent := Id.run do
+  let visible := visibleUsers state updated
+  let mut events := #[]
+  for id in added do
+    if let some member := state.user? id then
+      events := events.push (subscriptionEvent "add"
+        [("subscriptions", .arr #[subscriptionJson state member updated firstMessages])] #[id])
+  if !added.isEmpty then
+    let peerAudience := visible.filter fun id => !added.contains id && state.canReadChannel id updated
+    if !peerAudience.isEmpty then
+      events := events.push (subscriptionEvent "peer_add"
+        [("stream_ids", toJson #[updated.id]), ("user_ids", toJson added)]
+        peerAudience)
+  return events
+
+def subscribeToDefaultsInTx (db : DbConn) (user : User) : Async (Array PendingEvent) := do
+  if user.isGuest then return #[]
+  let state ← loadChannelState db
+  if state.defaultChannelIds.isEmpty then return #[]
+  let firstMessages ← Db.listChannelFirstMessages db
+  let mut events := #[]
+  for channel in state.channels do
+    if state.defaultChannelIds.contains channel.id && !channel.isPrivate && !channel.isArchived &&
+        !channel.subscribers.contains user.id then
+      let updated := { channel with subscribers := channel.subscribers.push user.id }
+      let sub := buildSubscription none updated user.id state.nextMessageId none
+      Db.upsertChannel db updated
+      Db.upsertSubscription db sub
+      let current := putSubscription (putChannel state updated) sub
+      events := events ++ membershipEvents current updated #[user.id] firstMessages
+  return events
+
 private def subscribe (req : Request) (store : Store) (user : User)
     (createOnly : Bool := false) : IO ApiResult := do
   let now ← unixSeconds
@@ -391,16 +424,7 @@ private def subscribe (req : Request) (store : Store) (user : User)
       let priorVisible := old.map (visibleUsers initial) |>.getD #[]
       let gained := visible.filter (fun id => !priorVisible.contains id)
       if !gained.isEmpty then events := events.push (creationEvent state updated gained firstMessages)
-      for id in added do
-        if let some member := state.user? id then
-          events := events.push (subscriptionEvent "add"
-            [("subscriptions", .arr #[subscriptionJson state member updated firstMessages])] #[id])
-      if !added.isEmpty then
-        let peerAudience := visible.filter fun id => !added.contains id && state.canReadChannel id updated
-        if !peerAudience.isEmpty then
-          events := events.push (subscriptionEvent "peer_add"
-            [("stream_ids", toJson #[updated.id]), ("user_ids", toJson added)]
-            peerAudience)
+      events := events ++ membershipEvents state updated added firstMessages
     if state.defaultChannelIds != initial.defaultChannelIds then
       Db.updateRealmDefaults db state.defaultChannelIds
       events := events.push (defaultEvent state.users state.defaultChannelIds)
@@ -631,21 +655,23 @@ private def topics (req : Request) (store : Store) (user : User) (rawId : String
     for (rawTopic, maxId) in rows do
       let canonical := rawTopic.toLower
       if (indexed[canonical]?.map Prod.fst |>.getD 0) < maxId then
-        let topic := if rawTopic.isEmpty && !req.bool "allow_empty_topic_name" then "general chat" else rawTopic
+        let topic ← if rawTopic.isEmpty && !req.bool "allow_empty_topic_name" then do
+            pure (emptyTopicDisplayName (← Db.getRealm db).realmSettings)
+          else pure rawTopic
         indexed := indexed.insert canonical (maxId, topic)
     let newest := (indexed.toArray.map Prod.snd).qsort (fun a b => a.1 > b.1)
     return .ok (ok [("topics", toJson (newest.map (fun (id, topic) =>
       Json.mkObj [("name", toJson topic), ("max_id", toJson id)])))])
 
-private def setTopicPreference (store : Store) (user : User) (rawId topic : String) (policy : Nat) :
+private def setTopicPreference (store : Store) (user : User) (rawId rawTopic : String) (policy : Nat) :
     IO ApiResult := do
   let now ← unixSeconds
   store.withEventTx fun db => do
     let some actor := (← Db.getUserById db user.id).filter (·.active)
       | return .error (ApiError.unauthorized "Unknown user")
     if policy > 3 then return .error (ApiError.badRequest "Invalid topic visibility policy")
+    let topic := normalizeTopic (← Db.getRealm db).realmSettings rawTopic
     if topic.length > 60 then return .error (ApiError.badRequest "Topic name is too long")
-    let topic := if topic == "general chat" then "" else topic
     let some cid := rawId.toNat? | return .error (invalidChannel rawId)
     let some channel ← Db.getChannelById db cid | return .error (invalidChannel rawId)
     let userPrefs ← Db.listUserTopicPrefs db actor.id
@@ -688,7 +714,8 @@ private def deleteTopic (req : Request) (store : Store) (user : User) (rawId : S
       | .ok c => pure c | .error err => return .error err
     unless actor.isAdministrator do return .error (ApiError.forbidden "Insufficient permission")
     let some rawTopic := req.param "topic_name" | return .error (ApiError.badRequest "Missing topic_name")
-    let topic := if rawTopic == "general chat" then "" else rawTopic
+    let topic := normalizeTopic state.realmSettings rawTopic
+    if topic.length > 60 then return .error (ApiError.badRequest "Topic name is too long")
     let topicMsgs ← Db.listMessagesByChannelTopic db channel.id topic
     let toDelete := topicMsgs.filter (state.canReadMessage actor.id)
     let remaining := topicMsgs.filter (!state.canReadMessage actor.id ·)

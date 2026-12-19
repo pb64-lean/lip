@@ -105,6 +105,7 @@ def decodeChannel (j : Json) (subscribed : Bool) : Option Channel :=
       description := getStr j "description"
       renderedDescription := getStr j "rendered_description"
       isPrivate := getBool j "invite_only" false
+      isArchived := getBool j "is_archived" false
       color := getStr j "color" "#0c5988"
       isMuted := getBool j "is_muted" false
       pinToTop := getBool j "pin_to_top" false
@@ -229,6 +230,7 @@ def decodeScheduled (j : Json) : Option ScheduledMessage :=
       content := getStr j "content"
       renderedContent := getStr j "rendered_content"
       scheduledDeliveryTimestamp := getNat j "scheduled_delivery_timestamp" 0
+      failed := getBool j "failed"
     }
 
 def decodeReminder (j : Json) : Option Reminder :=
@@ -240,6 +242,7 @@ def decodeReminder (j : Json) : Option Reminder :=
       content := w.content
       renderedContent := w.rendered_content
       scheduledDeliveryTimestamp := w.scheduled_delivery_timestamp
+      failed := getBool j "failed"
     }
   | .error _ =>
     let id := getNat j "reminder_id" 0
@@ -249,6 +252,7 @@ def decodeReminder (j : Json) : Option Reminder :=
       content := getStr j "content"
       renderedContent := getStr j "rendered_content"
       scheduledDeliveryTimestamp := getNat j "scheduled_delivery_timestamp" 0
+      failed := getBool j "failed"
     }
 
 def decodePresenceMap (j : Json) (users : Array UserProfile) : Array (Nat × UserPresence) := Id.run do
@@ -306,7 +310,7 @@ def decodeUnreadBreakdown (selfUserId : Nat) (unreadObj : Json) :
     let ids := getNatArr entry "unread_message_ids"
     allIds := allIds ++ ids
     if !parsed.isEmpty then
-      let others := Util.dmOtherIds selfUserId parsed
+      let others := Util.normalizeDmIds selfUserId parsed
       let key := Util.dmKey others
       dmBuckets := addBucketIds dmBuckets key ids
   let mentionIds := Util.sortDedupNat (getNatArr unreadObj "mentions")
@@ -379,6 +383,8 @@ def decodeBootstrap (root : Json) : Except String BootstrapData := do
   let realmName :=
     let r := getStr root "realm_name"
     if r.isEmpty then getStr stateData "realm_name" "Lean Chat in Lean" else r
+  let emptyTopicDisplayName := getStr stateData "empty_topic_display_name" defaultEmptyTopicDisplayName
+  let topicKey := (Util.topicKey · emptyTopicDisplayName)
   let users := (getArr stateData "realm_users").filterMap decodeUser
   let subs := (getArr stateData "subscriptions").filterMap (decodeChannel · true)
   let unsubs := (getArr stateData "unsubscribed").filterMap (decodeChannel · false)
@@ -410,13 +416,25 @@ def decodeBootstrap (root : Json) : Except String BootstrapData := do
     return out
   let selfUserId := getNat stateData "user_id" 0
   let recentDms := (getArr stateData "recent_private_conversations").filterMap fun item =>
-    let ids := Util.sortDedupNat (getNatArr item "user_ids")
+    let ids := Util.normalizeDmIds selfUserId (getNatArr item "user_ids")
     let maxId := getNat item "max_message_id" 0
     if ids.isEmpty then none else some { userIds := ids, maxMessageId := maxId }
   let (unreadIds, unreadStreamEntries, unreadDmEntries, unreadMentionIds) :=
     match stateData.getObjVal? "unread_msgs" with
     | .ok obj => decodeUnreadBreakdown selfUserId obj
     | .error _ => (#[], #[], #[], #[])
+  let topicPolicies := (getArr stateData "user_topics").foldl (init := ({} : Std.HashMap (Nat × String) Nat))
+    fun policies entry =>
+      policies.insert (getNat entry "stream_id", topicKey (getStr entry "topic_name")) (getNat entry "visibility_policy")
+  let streams := getArr (stateData.getObjValD "unread_msgs") "streams"
+  let unreadTopics := streams.foldl (init := ({} : Std.HashMap Nat String)) fun acc entry =>
+    match getOptStr entry "topic" with
+    | some topic => (getNatArr entry "unread_message_ids").foldl (fun m id => m.insert id (topicKey topic)) acc
+    | none => acc
+  let unreadWildcards := streams.foldl
+    (init := ({} : Std.HashMap Nat (Nat × String))) fun acc entry =>
+      let key := (getNat entry "stream_id", topicKey (getStr entry "topic"))
+      (getNatArr entry "wildcard_mention_ids").foldl (fun m id => m.insert id key) acc
   let starredIds := Util.sortDedupNat (getNatArr stateData "starred_messages")
   let drafts := (getArr stateData "drafts").filterMap decodeDraft
   let scheduledMessages := (getArr stateData "scheduled_messages").filterMap decodeScheduled
@@ -431,7 +449,9 @@ def decodeBootstrap (root : Json) : Except String BootstrapData := do
     csrfToken
     realmName
     realmDescription := getStr stateData "realm_description"
+    emptyTopicDisplayName
     queueId := getStr stateData "queue_id"
+    snapshotRev := getNat stateData "snapshot_rev"
     lastEventId := getInt stateData "last_event_id" (-1)
     selfUserId
     selfEmail := getStr stateData "email"
@@ -451,8 +471,11 @@ def decodeBootstrap (root : Json) : Except String BootstrapData := do
     recentDms
     unreadIds
     unreadStreamEntries
+    unreadTopics
     unreadDmEntries
     unreadMentionIds
+    unreadWildcards
+    topicPolicies
     starredIds
     drafts
     scheduledMessages
@@ -460,15 +483,24 @@ def decodeBootstrap (root : Json) : Except String BootstrapData := do
     serverTimestamp := getNat stateData "server_timestamp" 0
   }
 
+def decodeChannelTopics (root : Json) : Except String (Array String) := do
+  let .ok (.arr topics) := root.getObjVal? "topics" | throw "Invalid topic list"
+  topics.mapM fun topic => do
+    let .ok name := topic.getObjValAs? String "name" | throw "Invalid topic name"
+    if name.trimAscii.isEmpty || name.length > 60 then throw "Invalid topic name"
+    return name
+
 def decodeMessagesResponse (root : Json) : Except String MessagesResponse := do
   if getStr root "result" == "error" then
     throw (getStr root "msg" "Failed to load messages")
   let msgs := (getArr root "messages").filterMap (decodeMessage ·)
   return {
+    snapshotRev := getNat root "snapshot_rev"
     messages := msgs
     foundAnchor := getBool root "found_anchor" false
     foundOldest := getBool root "found_oldest" true
     foundNewest := getBool root "found_newest" true
+    historyLimited := getBool root "history_limited" false
   }
 
 end LipWeb.JsonCodec

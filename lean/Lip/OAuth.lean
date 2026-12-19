@@ -108,18 +108,30 @@ private def encryptGrant (svc : OAuthService) (key : ByteArray) (userId : Nat)
       encryptedToken := envelope, expiresAt := tokens.expiresAt?, updatedAt := ← unixSeconds
     }
 
--- The user ID is authenticated by the cipher. This lookup only prepares the
--- envelope. The write transaction resolves and authorizes the account again.
-private def prepareGrant (svc : OAuthService) (store : Store) (claims : OidcClaims)
-    (tokens : TokenSet) : IO (Except ApiError (Option OAuthGrant)) := do
-  let some key := svc.tokenKey? | return .ok none
-  let userId ← store.withReadIO fun db => do
-    if let some identity ← Db.getExternalIdentity db claims.issuer claims.subject then
-      return identity.userId
-    if let some email := claims.email? then
-      if let some user ← Db.getUserByEmail db email then return user.id
-    return (← Db.getRealm db).nextUserId
-  return (← svc.encryptGrant key userId claims.issuer claims.subject tokens).map some
+private def decryptGrant (svc : OAuthService) (grant : OAuthGrant) :
+    Except ApiError StoredTokenPayload := do
+  let some key := svc.tokenKey?
+    | throw { status := 500, code := "OAUTH_VAULT_ERROR", msg := "OAuth token vault is not configured" }
+  let aad := grantAad grant.provider grant.issuer grant.subject grant.userId
+  let .ok raw := TokenCipher.decrypt key aad grant.encryptedToken
+    | throw { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Stored OAuth grant could not be decrypted" }
+  let .ok payload := Json.parse raw >>= fromJson? (α := StoredTokenPayload)
+    | throw { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Stored OAuth grant is malformed" }
+  return payload
+
+private def prepareGrant (svc : OAuthService) (key : ByteArray) (claims : OidcClaims)
+    (tokens : TokenSet) (userId : Nat) (previous : Option OAuthGrant) :
+    IO (Except ApiError OAuthGrant) := do
+  -- The refresh token is inside the authenticated ciphertext. Only carry it
+  -- forward for the same subject, never across a replacement identity.
+  let mut tokens := tokens
+  if tokens.refreshToken?.isNone then
+    if let some old := previous then
+      if old.issuer == claims.issuer && old.subject == claims.subject then
+        match svc.decryptGrant old with
+        | .error err => return .error err
+        | .ok payload => tokens := { tokens with refreshToken? := payload.refreshToken? }
+  svc.encryptGrant key userId claims.issuer claims.subject tokens
 
 inductive Completion where
   | signedIn (user : User) (returnTo : String)
@@ -146,25 +158,12 @@ def complete (svc : OAuthService) (store : Store) (txId : String) (params : Call
   match ← svc.client.completeAuthorization tx params with
   | .error err => return .error (mapOAuthError err)
   | .ok (tokens, claims) =>
-    let grant? ← match ← svc.prepareGrant store claims tokens with
-      | .error err => return .error err
-      | .ok grant? => pure grant?
+    let grant? := svc.tokenKey?.map fun key => svc.prepareGrant key claims tokens
     match ← Auth.findOrProvisionOAuthUser store svc.providerName claims svc.policy linkSession? grant? with
     | .error err => return .error err
     | .ok user =>
       if linkSession?.isSome then return .ok .linked
       return .ok (.signedIn user tx.returnTo)
-
-private def decryptGrant (svc : OAuthService) (grant : OAuthGrant) :
-    Except ApiError StoredTokenPayload := do
-  let some key := svc.tokenKey?
-    | throw { status := 500, code := "OAUTH_VAULT_ERROR", msg := "OAuth token vault is not configured" }
-  let aad := grantAad grant.provider grant.issuer grant.subject grant.userId
-  let .ok raw := TokenCipher.decrypt key aad grant.encryptedToken
-    | throw { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Stored OAuth grant could not be decrypted" }
-  let .ok payload := Json.parse raw >>= fromJson? (α := StoredTokenPayload)
-    | throw { status := 500, code := "OAUTH_VAULT_ERROR", msg := "Stored OAuth grant is malformed" }
-  return payload
 
 /-- Retrieve a valid OAuth access token for `userId`, transparently refreshing (coalesced
 per user) and re-encrypting the stored grant if it is expiring within 60 seconds. -/

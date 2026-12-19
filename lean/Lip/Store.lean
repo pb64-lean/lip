@@ -1,3 +1,4 @@
+import Lip.AttachmentPaths
 import Lip.Db
 import Lip.Markdown
 import Lip.Model
@@ -29,6 +30,7 @@ structure PoolStats where
 private structure QueuedEvent where
   id : Nat
   data : Json
+  bytes : Nat
 
 private structure Queue where
   userId : Nat
@@ -36,6 +38,7 @@ private structure Queue where
   lastPollMs : Nat
   nextEventId : Nat := 0
   events : Array QueuedEvent := #[]
+  bufferedBytes : Nat := 0
   changed : IO.Promise Unit
 
 private structure AsyncLock where
@@ -271,6 +274,9 @@ namespace EventBus
 private def queueLifetimeMs : Nat := 20 * 60 * 1000
 private def queueLimit : Nat := 20
 private def backlogLimit : Nat := 4096
+private def backlogByteLimit : Nat := 8 * 1024 * 1024
+private def pollByteLimit : Nat := 4 * 1024 * 1024
+private def pollOverhead := (ok [("events", Json.arr #[])]).compress.utf8ByteSize
 
 private def queueMissing (queueId : String) : ApiError :=
   { status := 400, code := "BAD_EVENT_QUEUE_ID", msg := s!"Bad event queue ID: {queueId}" }
@@ -331,19 +337,28 @@ def publish (bus : EventBus) (pending : Array PendingEvent) : IO Unit := do
     let mut updated := queues
     for (queueId, queue) in queues.toArray do
       let mut events := queue.events
+      let mut bufferedBytes := queue.bufferedBytes
       let mut nextId := queue.nextEventId
+      let mut overflow := false
       for event in pending do
         if visible queue event then
           let data := (eventData queueId event).setObjValAs! "id" nextId
-          events := events.push { id := nextId, data }
+          -- Measure the actual wire representation, including escapes and the queue-local ID.
+          let bytes := data.compress.utf8ByteSize
+          bufferedBytes := bufferedBytes + bytes
+          if bytes + pollOverhead > pollByteLimit || bufferedBytes > backlogByteLimit ||
+              events.size >= backlogLimit then
+            overflow := true
+            break
+          events := events.push { id := nextId, data, bytes }
           nextId := nextId + 1
-      if nextId != queue.nextEventId then
+      if overflow || nextId != queue.nextEventId then
         queue.changed.resolve ()
-        if events.size > backlogLimit then
+        if overflow then
           updated := updated.erase queueId
         else
           let changed ← IO.Promise.new
-          updated := updated.insert queueId { queue with nextEventId := nextId, events, changed }
+          updated := updated.insert queueId { queue with nextEventId := nextId, events, bufferedBytes, changed }
     set updated
 
 def pollReady (bus : EventBus) (userId : Nat) (queueId : String) (lastEventId : Int) :
@@ -360,9 +375,17 @@ def pollReady (bus : EventBus) (userId : Nat) (queueId : String) (lastEventId : 
     if lastEventId < -1 || lastEventId ≥ Int.ofNat queue.nextEventId then
       return .error (ApiError.badRequest "Invalid last_event_id")
     let events := queue.events.filter (fun event => Int.ofNat event.id > lastEventId)
-    let updated := { queue with events, lastPollMs := now }
+    let bufferedBytes := events.foldl (fun n event => n + event.bytes) 0
+    let updated := { queue with events, bufferedBytes, lastPollMs := now }
     set (current.insert queueId updated)
-    return .ok { events := events.map (·.data), changed := queue.changed.result? }
+    -- Only the cursor acknowledges events. Leave the unreturned suffix queued.
+    let mut batch := #[]
+    let mut bytes := pollOverhead
+    for event in events do
+      bytes := bytes + event.bytes + (if batch.isEmpty then 0 else 1)
+      if bytes > pollByteLimit then break
+      batch := batch.push event.data
+    return .ok { events := batch, changed := queue.changed.result? }
 
 def poll (bus : EventBus) (userId : Nat) (queueId : String) (lastEventId : Int) :
     IO (Except ApiError (Array Json)) := do
@@ -392,6 +415,7 @@ structure Store where
   private writer : Option DbConn
   private eventBus : EventBus
   private writeGate : AsyncLock
+  private revision : IO.Ref Nat
 
 namespace Store
 
@@ -401,12 +425,6 @@ private def formatTxFailure (context : String) (failure : Pg.Transaction.Failure
   match failure.error? with
   | some err => s!"{context}: {err}"
   | none => s!"{context}: {reprStr failure}"
-
-private def resolveMentionFromUsers (users : Array User) (value : String) : Option (Nat × String) := do
-  let user ← match Markdown.mentionId value with
-    | some id => users.find? (·.id == id)
-    | none => users.find? (fun u => u.fullName == value)
-  return (user.id, user.fullName)
 
 private def bootstrapAndAttach (config : Pg.ConnectConfig) :
     Async DbConn := do
@@ -440,7 +458,7 @@ private def backfillRenderedContent (db : DbConn) : Async Unit := do
   let unrendered ← Db.listUnrenderedMessages db
   if unrendered.isEmpty then return
   let users ← Db.listUsers db
-  let resolver := resolveMentionFromUsers users
+  let resolver := Messages.resolveMention { users }
   match ← db.raw.withTransaction {} fun _ => do
     for (id, content) in unrendered do
       let rendered := Markdown.renderMessage content resolver
@@ -450,10 +468,32 @@ private def backfillRenderedContent (db : DbConn) : Async Unit := do
   | .ok () => pure ()
   | .error failure => throw (IO.userError (formatTxFailure "Could not backfill rendered_content" failure))
 
+/-- Commit one bounded page at a time under the startup writer lock. After
+an interruption the next startup visits only rows still missing paths. -/
+private def backfillAttachmentPaths (db : DbConn) (origin : Option String) : Async Unit := do
+  let mut batch ← Db.listMissingAttachmentPaths db 0
+  if batch.isEmpty then return
+  let realm ← Db.getRealm? db
+  let ctx : ChatState := {
+    users := ← Db.listUsers db
+    realmSettings := (realm.map (·.realmSettings)).getD (Json.mkObj [])
+  }
+  while !batch.isEmpty do
+    match ← db.raw.withTransaction {} fun _ => do
+      for (id, content) in batch do
+        -- A CLI startup may precede the first serve with a canonical origin.
+        if let some paths := Messages.storedUploadPaths ctx origin content then
+          Db.updateAttachmentPaths db id paths
+      return .ok ()
+    with
+    | .ok () => batch ← Db.listMissingAttachmentPaths db batch.back!.1
+    | .error failure => throw (IO.userError (formatTxFailure "Could not backfill attachment_paths" failure))
+
 /-- The writer owns the advisory lock for its entire lifetime. Read-only CLI
 instances attach to an existing schema without migrating, seeding or backfilling. -/
 def «open» (databaseUrl : String) (initial : ChatState := {})
-    (exclusiveLock : Bool := true) (seedIfEmpty : Bool := true) (poolSize : Nat := 8) :
+    (exclusiveLock : Bool := true) (seedIfEmpty : Bool := true) (poolSize : Nat := 8)
+    (origin : Option String := none) :
     IO Store := do
   let config ← match Pg.ConnectConfig.parseUri databaseUrl with
     | .ok cfg => pure cfg
@@ -463,8 +503,7 @@ def «open» (databaseUrl : String) (initial : ChatState := {})
     let db ← bootstrapAndAttach config
     try
       if (← Db.getRealm? db).isNone && seedIfEmpty then
-        let users := initial.users
-        let resolver := resolveMentionFromUsers users
+        let resolver := Messages.resolveMention initial
         let seeded : ChatState := {
           initial with
           messages := initial.messages.map fun m =>
@@ -480,6 +519,7 @@ def «open» (databaseUrl : String) (initial : ChatState := {})
         | .error failure =>
           throw (IO.userError (formatTxFailure "Could not initialize Lip realm" failure))
       backfillRenderedContent db
+      backfillAttachmentPaths db origin
       return db
     catch error =>
       try db.raw.close catch _ => pure ()
@@ -489,6 +529,7 @@ def «open» (databaseUrl : String) (initial : ChatState := {})
     writer := if exclusiveLock then some bootstrapDb else none
     eventBus := ← EventBus.create
     writeGate := ← AsyncLock.new
+    revision := ← IO.mkRef 0
   }
 
 def close (store : Store) : IO Unit := Async.block do
@@ -528,45 +569,84 @@ def withRead (store : Store) (action : DbConn → Async (Except ApiError α)) :
     IO (Except ApiError α) :=
   store.withReadIO fun db => checkArguments (action db)
 
+/-- A returned error certifies the action never ran or was rolled back. Failed rollback,
+uncertain COMMIT and post-commit publication failures still throw. -/
+private def commitWithRevision (store : Store)
+    (action : DbConn → Async (Except ApiError (α × Array PendingEvent))) :
+    IO (Except IO.Error (Except ApiError (α × Nat))) := Async.block do
+  let some db := store.writer | return .error (IO.userError "Lip database is open read-only")
+  store.writeGate.withLock do
+    try
+      if let .error err ← db.raw.exec (Pg.Transaction.beginSql {}) then
+        return .error (IO.userError s!"Could not begin Lip transaction: {err}")
+    catch err =>
+      return .error err
+    let result ← try
+      let result ← checkArguments (action db)
+      if result.isOk && (← db.raw.quiescentTransactionStatus?) != some .inTransaction then
+        throw (IO.userError "Lip transaction aborted before commit")
+      pure result
+    catch err =>
+      runRollback db
+      return .error err
+    match result with
+    | .error err =>
+      runRollback db
+      return .ok (.error err)
+    | .ok (value, events) =>
+      if let .error err ← db.raw.exec "COMMIT" then
+        db.raw.close
+        throw (IO.userError s!"Could not commit Lip transaction: {err}")
+      let rev ← store.revision.modifyGet fun r => (r + 1, r + 1)
+      store.eventBus.publish (events.map fun e => { e with data := e.data.setObjValAs! "rev" rev })
+      return .ok (.ok (value, rev))
+
+def withEventTxResult (store : Store)
+    (action : DbConn → Async (Except ApiError (α × Array PendingEvent))) :
+    IO (Except IO.Error (Except ApiError α)) := do
+  return (← store.commitWithRevision action).map (·.map Prod.fst)
+
+def withEventTxRev (store : Store)
+    (action : DbConn → Async (Except ApiError (α × Array PendingEvent))) :
+    IO (Except ApiError (α × Nat)) := do
+  IO.ofExcept (← store.commitWithRevision action)
+
 /-- Serialize the entire read-modify-write cycle and publish only after commit.
 Never replace this session or retry a write on a pool connection. Losing the
 session also releases the advisory lock, so further writes must fail. -/
 def withEventTx (store : Store)
     (action : DbConn → Async (Except ApiError (α × Array PendingEvent))) :
-    IO (Except ApiError α) := Async.block do
-  let some db := store.writer | throw (IO.userError "Lip database is open read-only")
-  store.writeGate.withLock do
-    if let .error err ← db.raw.exec (Pg.Transaction.beginSql {}) then
-      throw (IO.userError s!"Could not begin Lip transaction: {err}")
-    let result ← try checkArguments (action db) catch err =>
-      runRollback db
-      throw err
-    match result with
-    | .error err =>
-      runRollback db
-      return .error err
-    | .ok (value, events) =>
-      unless (← db.raw.quiescentTransactionStatus?) == some .inTransaction do
-        runRollback db
-        throw (IO.userError "Lip transaction aborted before commit")
-      if let .error err ← db.raw.exec "COMMIT" then
-        db.raw.close
-        throw (IO.userError s!"Could not commit Lip transaction: {err}")
-      store.eventBus.publish events
-      return .ok value
+    IO (Except ApiError α) := do
+  IO.ofExcept (← store.withEventTxResult action)
 
 def withTx (store : Store) (action : DbConn → Async (Except ApiError α)) :
     IO (Except ApiError α) :=
   store.withEventTx fun db => do
     return (← action db).map (·, #[])
 
-/-- Install an event queue and capture a PostgreSQL `REPEATABLE READ` snapshot linearized
-at the exact same commit point via `writeGate`; all snapshot SELECTs then execute concurrently. -/
-def registerWith (store : Store) (userId : Nat) (queueId : String)
-    (options : QueueOptions := {}) (load : DbConn → Async (Except ApiError α)) :
-    IO (Except ApiError (α × Int)) := Async.block do
-  let beginSnapshot (db : DbConn) : Async (Except Bool Unit) := do
+-- Inspect the session lock without acquiring it again. PostgreSQL stores a
+-- single bigint key in the two halves classid and objid, with objsubid = 1.
+private def verifyWriter (store : Store) : Async Unit := do
+  let some db := store.writer | return ()
+  try
+    let result ← db.raw.executeCached
+      "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks
+       WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND mode = 'ExclusiveLock' AND granted
+         AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = $1::bigint)"
+      #[Pg.PgEncode.encode lipAdvisoryLockKey]
+    if let .ok rows := result then
+      if (rows.get (α := Bool) 0 0).toOption == some true then return ()
+  catch _ => pure ()
+  try db.raw.close catch _ => pure ()
+  throw (IO.userError "Lip database writer no longer holds the advisory lock")
+
+/-- Pin MVCC and sample the commit counter in one critical section. Neither
+pool acquisition nor the actual read holds the writer gate. -/
+private def snapshot (store : Store) (install cleanup : IO Unit)
+    (load : DbConn → Nat → Async (Except ApiError α)) : IO (Except ApiError α) := Async.block do
+  let beginSnapshot (db : DbConn) : Async (Except Bool Nat) := do
     store.writeGate.withLock do
+      store.verifyWriter
       match ← db.raw.exec (Pg.Transaction.beginSql { isolation := .repeatableRead, readOnly := true }) with
       | .error err =>
         if isConnectionLostError err then
@@ -580,11 +660,14 @@ def registerWith (store : Store) (userId : Nat) (queueId : String)
           runRollback db
           throw (IO.userError s!"Could not pin snapshot transaction: {err}")
         | .ok _ =>
-          store.eventBus.install userId queueId options
-          return .ok ()
+          -- The writer can be terminated while the pooled reader pins MVCC.
+          store.verifyWriter
+          let rev ← store.revision.get
+          install
+          return .ok rev
 
-  let finishSnapshot (db : DbConn) : Async (Except ApiError (α × Int)) := do
-    let result ← try load db catch err =>
+  let finishSnapshot (db : DbConn) (rev : Nat) : Async (Except ApiError α) := do
+    let result ← try checkArguments (load db rev) catch err =>
       runRollback db
       throw err
     match result with
@@ -595,17 +678,17 @@ def registerWith (store : Store) (userId : Nat) (queueId : String)
       if let .error err ← db.raw.exec "COMMIT" then
         try db.raw.close catch _ => pure ()
         throw (IO.userError s!"Could not finish snapshot transaction: {err}")
-      return .ok (value, -1)
+      return .ok value
 
-  let attempt : Async (Except Bool (Except ApiError (α × Int))) :=
+  let attempt : Async (Except Bool (Except ApiError α)) :=
     store.pool.withConnection fun db => do
       match ← beginSnapshot db with
       | .error retry => return .error retry
-      | .ok () =>
+      | .ok rev =>
         -- Keep only committed registrations, even if rollback itself throws.
-        let (result, _) ← tryFinally' (finishSnapshot db) fun
+        let (result, _) ← tryFinally' (finishSnapshot db rev) fun
           | some (.ok _) => pure ()
-          | _ => store.eventBus.remove queueId
+          | _ => cleanup
         return .ok result
 
   match ← attempt with
@@ -615,6 +698,16 @@ def registerWith (store : Store) (userId : Nat) (queueId : String)
     | .ok result => return result
     | .error _ => throw (IO.userError "Could not begin snapshot transaction after reconnect")
 
+def withSnapshotRead (store : Store) (action : DbConn → Nat → Async (Except ApiError α)) :
+    IO (Except ApiError α) :=
+  store.snapshot (pure ()) (pure ()) action
+
+def registerWith (store : Store) (userId : Nat) (queueId : String)
+    (options : QueueOptions := {}) (load : DbConn → Async (Except ApiError α)) :
+    IO (Except ApiError (α × Int × Nat)) :=
+  store.snapshot (store.eventBus.install userId queueId options) (store.eventBus.remove queueId) fun db rev => do
+    return (← load db).map (·, -1, rev)
+
 /-- Load a full `ChatState` directly from PostgreSQL (never cached in RAM; intended for tests and CLI). -/
 def read (store : Store) : IO ChatState :=
   store.withReadIO Db.loadFullChatState
@@ -623,7 +716,7 @@ def read (store : Store) : IO ChatState :=
 def register (store : Store) (userId : Nat) (queueId : String)
     (options : QueueOptions := {}) : IO (ChatState × Int) := do
   match ← store.registerWith userId queueId options (fun db => .ok <$> Db.loadFullChatState db) with
-  | .ok pair => return pair
+  | .ok (state, cursor, _) => return (state, cursor)
   | .error err => throw (IO.userError s!"Could not register queue: {err.msg}")
 
 def publish (store : Store) (events : Array PendingEvent) : IO Unit :=

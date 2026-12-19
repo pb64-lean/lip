@@ -1,6 +1,9 @@
 import Lip.Api
+import Lip.Auth
 import Lip.Channels
+import Lip.Realm
 import Lip.Store
+import LipWeb.State
 import Test.PgHelper
 
 open Lip
@@ -128,9 +131,83 @@ private def verify (databaseUrl : String) : IO Unit := do
     let folders ← unwrap (← send store bob "GET" ["channel_folders"])
     ensure ((jget (α := Array Json) folders "channel_folders").getD #[] |>.isEmpty)
       "an archived folder appeared in an active folder list"
+    let _ ← unwrap (← store.withTx fun db => do
+      for topic in ["Été", "été", "ÉTé"] do
+        let id ← Db.allocMessageId db
+        Db.upsertMessage db { early with id, topic }
+      return .ok ())
+    for topic in ["Été", "été"] do
+      let _ ← unwrap (← send store bob "POST" ["user_topics"]
+        #[("stream_id", "1"), ("topic", topic), ("visibility_policy", "3")])
+    let _ ← unwrap (← send store root "POST" ["streams", "1", "delete_topic"] #[("topic_name", "Été")])
+    let after ← store.read
+    ensure (after.messages.map (·.topic) == #["Before Bob", "été"] &&
+      (after.topicPref? 2 1 "été").isSome && (after.topicPref? 2 1 "Été").isNone)
+      "topic deletion must fold ASCII case only, including preferences"
+    ensure (!(← store.withReadIO fun db => Db.checkTopicExists db 1 "Été" true root.id none))
+      "topic existence folded non-ASCII characters"
     verifyRetention store
   finally
     store.close
+
+private def verifyTopicAlias (databaseUrl aliasName : String) (fromList : Bool := false) : IO Unit := do
+  Lip.Test.resetLipTables databaseUrl
+  let settings := if aliasName == "general chat" then Json.mkObj []
+    else Json.mkObj [("empty_topic_display_name", toJson aliasName)]
+  let message (id : Nat) (topic : String) : Lip.Message := {
+    id, senderId := root.id, recipient := .channel 1, topic, content := "hello", timestamp := id
+    deliveredTo := #[root.id, bob.id], flags := #[{ userId := bob.id, flags := #["wildcard_mentioned"] }] }
+  let store ← Store.open databaseUrl { chat with
+    realmSettings := settings, channels := #[{ id := 1, name := "Public", creatorId := 1, subscribers := #[1, 2] }]
+    messages := #[message 1 "", message 2 "General Chat"], nextMessageId := 3 }
+  try
+    let presence ← Std.Mutex.new (0, {})
+    let register : IO LipWeb.Model := do
+      let data ← unwrap (← Realm.register store presence "https://chat.example.test"
+        { method := "POST", path := ["register"] } bob)
+      let .ok bootstrap := LipWeb.JsonCodec.decodeBootstrap data | throw (IO.userError "bad registration")
+      return LipWeb.State.applyBootstrap {} bootstrap ""
+    let preference (topic policy : String) := send store bob "POST" ["user_topics"]
+      #[("stream_id", "1"), ("topic", topic), ("visibility_policy", policy)]
+    let deleteTopic (topic : String) := send store root "POST" ["streams", "1", "delete_topic"] #[("topic_name", topic)]
+    let padded := s!" {aliasName} "
+    let mut live ← register
+    ensure (live.emptyTopicDisplayName == aliasName) "registration lost the empty-topic name"
+    for (policy, expected) in [("1", #[2]), ("0", #[1, 2])] do
+      discard <| unwrap (← preference padded policy)
+      let #[ev] ← unwrap (← store.poll bob.id live.queueId live.lastEventId)
+        | throw (IO.userError "missing topic preference event")
+      ensure (jget ev "type" == some "user_topic" && jget ev "topic_name" == some "")
+        "padded alias was not published as the empty topic"
+      live := LipWeb.State.applyEvent live ev
+      let fresh ← register
+      let state ← store.read
+      ensure ((state.topicPref? bob.id 1 "").isSome == (policy == "1") && (state.topicPref? bob.id 1 padded).isNone &&
+        live.unreadMentionIds == expected && fresh.unreadMentionIds == expected)
+        "stored preference, live wildcards and registration disagree"
+    discard <| unwrap (← preference " General Chat " "3")
+    discard <| unwrap (← preference padded "1")
+    let target ← if fromList then do
+        let path := ["users", "me", "1", "topics"]
+        let topics ← unwrap (← send store root "GET" path)
+        let .ok #["General Chat", listed] := LipWeb.JsonCodec.decodeChannelTopics topics
+          | throw (IO.userError "expected the named and empty topics")
+        ensure (listed == aliasName) "topic listing ignored the configured empty-topic name"
+        let raw ← unwrap (← send store root "GET" path #[("allow_empty_topic_name", "true")])
+        ensure (LipWeb.JsonCodec.getArr raw "topics" |>.any fun t =>
+          jget t "max_id" == some (1 : Nat) && jget t "name" == some "") "raw empty topic missing"
+        pure listed
+      else pure padded
+    discard <| unwrap (← deleteTopic target)
+    let after ← store.read
+    ensure (after.messages.map (·.topic) == #["General Chat"] && (after.topicPref? bob.id 1 "").isNone &&
+      (after.topicPref? bob.id 1 "General Chat").any (·.visibilityPolicy == 3))
+      "deleting the alias must remove only empty-topic messages and preferences"
+    let limit := String.ofList (List.replicate 60 'a')
+    discard <| unwrap (← preference s!" {limit} " "1")
+    ensure (((← store.read).topicPref? bob.id 1 limit).isSome && !(← preference (limit ++ "a") "1").isOk &&
+      !(← deleteTopic (limit ++ "a")).isOk) "topic length must be checked after trimming"
+  finally store.close
 
 private def verifyConcurrent (databaseUrl : String) : IO Unit := do
   Lip.Test.resetLipTables databaseUrl
@@ -174,10 +251,36 @@ def main (args : List String) : IO Unit := do
     let _ ← unwrap (← send restored root "POST" ["users", "me", "subscriptions"] #[
       ("subscriptions", "[{\"name\":\"default channel\"}]"), ("is_default_stream", "true")])
     let current ← restored.read
+    let _ ← restored.register root.id "signup"
+    let member ← unwrap (← Auth.addUser restored (some root.id) "member@example.test" "Member" "member-password")
+    let saved ← restored.read
+    ensure ((saved.channel? 2).any (·.subscribers.contains member.id) &&
+      (saved.subscription? member.id 2).any (·.historyStartId == current.nextMessageId) &&
+      (saved.subscription? member.id 1).isNone) "incorrect default subscriptions on signup"
+    let notices ← unwrap (← restored.poll root.id "signup" (-1))
+    ensure (notices.size == 2 && jget notices[0]! "type" == some "realm_user" &&
+      jget notices[1]! "type" == some "subscription" && jget notices[1]! "op" == some "peer_add" &&
+      jget notices[1]! "stream_ids" == some #[(2 : Nat)] && jget notices[1]! "user_ids" == some #[member.id])
+      "missing or out-of-order signup membership event"
     let current := current.subscribeToDefaults outsider
     ensure ((current.channel? 2).any (·.subscribers.contains outsider.id)) "new member missed a default channel"
     ensure (!(current.channel? 1).any (·.subscribers.contains outsider.id)) "subscription included a private channel"
   finally
     restored.close
+  for aliasName in ["general chat", "lobby"] do verifyTopicAlias databaseUrl aliasName
+  verifyTopicAlias databaseUrl "lobby" (fromList := true)
   verifyConcurrent databaseUrl
+  -- pg_live_test creates a C-locale cluster. Keep the generated schema intact
+  -- and repeat the deletion regression with Unicode database defaults.
+  let unicodeUrl := databaseUrl.replace "/postgres?" "/lip_unicode?"
+  ensure (unicodeUrl != databaseUrl) "expected the pg_live_test postgres URL"
+  discard <| Lip.Test.queryRawSql databaseUrl
+    "CREATE DATABASE lip_unicode TEMPLATE template0 LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'"
+  try
+    let rows ← Lip.Test.queryRawSql unicodeUrl "SELECT lower('Été') = lower('été')"
+    let some rs := rows[0]? | throw (IO.userError "missing Unicode collation probe")
+    ensure ((rs.get (α := Bool) 0 0).toOption == some true) "fixture must equate non-ASCII case pairs"
+    verify unicodeUrl
+  finally
+    discard <| Lip.Test.queryRawSql databaseUrl "DROP DATABASE lip_unicode"
   IO.println "Channel, queue, and PostgreSQL restart smoke flows passed"

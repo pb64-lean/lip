@@ -89,6 +89,7 @@ private def initialState (state : ChatState) (firstMessages : Std.HashMap Nat Na
     ("can_create_web_public_streams", toJson false), ("can_invite_others_to_realm", toJson false),
     ("realm_name", toJson state.realmName), ("realm_url", toJson baseUrl), ("realm_uri", toJson baseUrl),
     ("realm_description", toJson ((jget state.realmSettings "description" : Option String).getD "")),
+    ("empty_topic_display_name", toJson (emptyTopicDisplayName state.realmSettings)),
     ("realm_users", toJson ((state.users.filter (·.active)).map Auth.person)),
     ("realm_non_active_users", toJson ((state.users.filter (!·.active)).map Auth.person)),
     ("realm_user_groups", toJson (roleGroups state.users)),
@@ -153,9 +154,9 @@ def register (store : Store) (presence : Users.Presence) (baseUrl : String) (req
     return .ok (state, firstMessages, liveUser)
   match snapshotResult with
   | .error err => return .error err
-  | .ok ((state, firstMessages, liveUser), cursor) =>
+  | .ok ((state, firstMessages, liveUser), cursor, rev) =>
     let presence ← Users.presenceSnapshot presence
-    return .ok (initialState state firstMessages liveUser baseUrl queueId cursor presence)
+    return .ok ((initialState state firstMessages liveUser baseUrl queueId cursor presence).setObjValAs! "snapshot_rev" rev)
 
 private def poll (store : Store) (userId : Nat) (queueId : String) (lastId : Int) (immediate : Bool) :
     ContextAsync ApiResult := do
